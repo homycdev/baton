@@ -7,7 +7,8 @@ import com.homycdev.baton.MainActivity
 
 /**
  * Intents that open a screen. Used by notifications, the Quick Settings tile and deep links
- * (`baton://pair?...` from the system camera / QR scanners).
+ * (`baton://pair?...` from the system camera / QR scanners). A machine id alone (no session, no
+ * tab) opens that computer's screen.
  */
 object IntentRoutes {
     const val EXTRA_MACHINE_ID = "baton.machineId"
@@ -26,6 +27,7 @@ object IntentRoutes {
         val machineId = intent.getStringExtra(EXTRA_MACHINE_ID)
         val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
         if (!machineId.isNullOrEmpty() && !sessionId.isNullOrEmpty()) return Route.Session(machineId, sessionId)
+        if (!machineId.isNullOrEmpty() && intent.getStringExtra(EXTRA_TAB) == null) return Route.Machine(machineId)
         return when (intent.getStringExtra(EXTRA_TAB)) {
             TAB_HOME -> Route.Home
             TAB_INBOX -> Route.Inbox
@@ -41,6 +43,13 @@ object IntentRoutes {
             putExtra(EXTRA_SESSION_ID, sessionId)
         }
 
+    /** Opens one computer's screen (its chats by project). */
+    fun machineIntent(context: Context, machineId: String): Intent =
+        Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_MACHINE_ID, machineId)
+        }
+
     fun tabIntent(context: Context, tab: String): Intent =
         Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -53,6 +62,14 @@ object IntentRoutes {
             context,
             ("$machineId/$sessionId").hashCode(),
             sessionIntent(context, machineId, sessionId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+    fun machinePendingIntent(context: Context, machineId: String): PendingIntent =
+        PendingIntent.getActivity(
+            context,
+            ("machine/$machineId").hashCode(),
+            machineIntent(context, machineId),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 

@@ -96,4 +96,28 @@ class NewSessionTextTest {
         assertEquals("high", options?.effort)
         assertNull(NewSessionMemory.options("m1", Agent.Codex))
     }
+
+    @Test
+    fun samePathIgnoresATrailingSeparator() {
+        assertTrue(samePath("/Users/me/code/baton", "/Users/me/code/baton/"))
+        assertTrue(samePath("/", "/"))
+        assertFalse(samePath("/Users/me/code/baton", "/Users/me/code/bat"))
+        assertFalse(samePath(null, "/x"))
+    }
+
+    @Test
+    fun theChosenProjectIsAlwaysListed() {
+        val projects = (1..8).map { Project(path = "/w/p$it", name = "p$it", lastUsed = 100L - it) }
+        // In the first five already: unchanged.
+        assertEquals(projects.take(5), visibleProjects(projects, "/w/p2", showAll = false, limit = 5))
+        // Further down: moves to the top, the list stays five long.
+        assertEquals(
+            listOf("p7", "p1", "p2", "p3", "p4"),
+            visibleProjects(projects, "/w/p7/", showAll = false, limit = 5).map { it.name },
+        )
+        // Not a listed project (a browsed folder) or nothing chosen: the first five.
+        assertEquals(projects.take(5), visibleProjects(projects, "/elsewhere", showAll = false, limit = 5))
+        assertEquals(projects.take(5), visibleProjects(projects, null, showAll = false, limit = 5))
+        assertEquals(projects, visibleProjects(projects, "/w/p7", showAll = true, limit = 5))
+    }
 }

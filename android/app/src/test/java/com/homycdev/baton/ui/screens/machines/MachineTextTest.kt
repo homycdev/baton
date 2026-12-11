@@ -49,12 +49,12 @@ class MachineTextTest {
     @Test
     fun sessionSummaryCountsWorkAndAttention() {
         assertNull(sessionSummary(MachineSessionStats()))
-        assertEquals("1 session", sessionSummary(MachineSessionStats(total = 1)))
+        assertEquals("1 chat", sessionSummary(MachineSessionStats(total = 1)))
         assertEquals(
-            "2 working · 1 needs you · 6 sessions",
+            "2 working · 1 needs you · 6 chats",
             sessionSummary(MachineSessionStats(working = 2, needsYou = 1, live = 3, total = 6)),
         )
-        assertEquals("2 need you · 2 sessions", sessionSummary(MachineSessionStats(needsYou = 2, total = 2)))
+        assertEquals("2 need you · 2 chats", sessionSummary(MachineSessionStats(needsYou = 2, total = 2)))
     }
 
     @Test

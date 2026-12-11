@@ -30,8 +30,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CloudOff
-import androidx.compose.material.icons.rounded.DoneAll
-import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
@@ -43,7 +41,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -292,42 +289,12 @@ private fun HintRow(icon: ImageVector, text: String) {
     }
 }
 
-/** "Needs you" filter with nothing pending. */
+/**
+ * A calm centred message for empty lists: a soft MaterialShapes glyph, title, body and an
+ * optional action.
+ */
 @Composable
-internal fun CaughtUpState(modifier: Modifier = Modifier) {
-    val colors = LocalBatonColors.current
-    EmptyMessage(
-        icon = Icons.Rounded.DoneAll,
-        tint = colors.idle,
-        title = "All caught up",
-        body = "Nothing needs you right now. Approvals, questions and finished turns land here.",
-        modifier = modifier,
-    )
-}
-
-/** Working / Claude / Codex filters with nothing to show. */
-@Composable
-internal fun FilterEmptyState(filter: HomeFilter, onShowAll: () -> Unit, modifier: Modifier = Modifier) {
-    val (title, body) = when (filter) {
-        HomeFilter.Working -> "Nothing is running" to "Agents that are working right now show up here."
-        HomeFilter.Claude -> "No Claude sessions" to "Claude Code sessions from your computers show up here."
-        HomeFilter.Codex -> "No Codex sessions" to "Codex sessions from your computers show up here."
-        HomeFilter.All, HomeFilter.NeedsYou -> "Nothing here" to "Sessions from your computers show up here."
-    }
-    EmptyMessage(
-        icon = Icons.Rounded.FilterList,
-        tint = MaterialTheme.colorScheme.primary,
-        title = title,
-        body = body,
-        modifier = modifier,
-        action = {
-            TextButton(onClick = onShowAll) { Text("Show all sessions") }
-        },
-    )
-}
-
-@Composable
-private fun EmptyMessage(
+internal fun EmptyMessage(
     icon: ImageVector,
     tint: androidx.compose.ui.graphics.Color,
     title: String,

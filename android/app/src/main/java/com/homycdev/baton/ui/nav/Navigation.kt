@@ -28,6 +28,18 @@ sealed interface Route {
         override val key get() = "session/$machineId/$sessionId"
     }
 
+    /** One computer: its chats grouped by project. */
+    @Serializable @SerialName("machine")
+    data class Machine(val machineId: String) : Route {
+        override val key get() = "machine/$machineId"
+    }
+
+    /** One computer's settings (away mode, terminal approvals, Codex terminal control, forget). */
+    @Serializable @SerialName("machineSettings")
+    data class MachineSettings(val machineId: String) : Route {
+        override val key get() = "machine/$machineId/settings"
+    }
+
     @Serializable @SerialName("settings")
     data object Settings : Route { override val key get() = "settings" }
 
@@ -77,6 +89,15 @@ class Navigator(initial: List<Route>) {
         require(tab.isTab)
         backStack.clear()
         backStack.add(tab)
+    }
+
+    /**
+     * Removes every pushed screen that [matches] (e.g. a computer's screens after it was forgotten).
+     * The tab at the root always stays.
+     */
+    fun removeWhere(matches: (Route) -> Boolean) {
+        val root = backStack.first()
+        backStack.removeAll { it !== root && matches(it) }
     }
 
     fun resetTo(route: Route) {

@@ -152,12 +152,16 @@ private const val SearchThreshold = 6
 /**
  * Start a new Claude Code or Codex session: computer, agent, project folder (recent projects or a
  * folder browser), model / mode / effort, and the first prompt (typed or dictated).
+ *
+ * [preselectCwd] (with [preselectMachineId]) opens the sheet on that project folder, e.g. from a
+ * project's "+" on the computer screen.
  */
 @Composable
 fun NewSessionSheet(
     preselectMachineId: String?,
     onDismiss: () -> Unit,
     onStarted: (machineId: String, sessionId: String) -> Unit,
+    preselectCwd: String? = null,
 ) {
     val repo = LocalAppContainer.current.repository
     val haptics = LocalHaptics.current
@@ -210,7 +214,13 @@ fun NewSessionSheet(
             }
         }
     }
-    var cwd by rememberSaveable(machineId) { mutableStateOf(machineId?.let { NewSessionMemory.folders[it] }) }
+    var cwd by rememberSaveable(machineId) {
+        mutableStateOf(
+            machineId?.let { id ->
+                preselectCwd?.takeIf { it.isNotBlank() && id == preselectMachineId } ?: NewSessionMemory.folders[id]
+            },
+        )
+    }
     val projects = (projectsLoad as? ProjectsLoad.Loaded)?.projects
     LaunchedEffect(projects) {
         if (cwd == null) projects?.maxByOrNull { it.lastUsed }?.let { cwd = it.path }
@@ -685,8 +695,8 @@ private fun LazyListScope.projectItems(
         }
     }
     val filtered = filterProjects(projects, query)
-    val visible = if (showAll || query.isNotBlank()) filtered else filtered.take(ProjectsShown)
-    val custom = cwd?.takeIf { path -> projects.none { it.path == path } }
+    val visible = if (query.isNotBlank()) filtered else visibleProjects(filtered, cwd, showAll, ProjectsShown)
+    val custom = cwd?.takeIf { path -> projects.none { samePath(it.path, path) } }
     val count = (if (custom != null) 1 else 0) + visible.size + 1
     var index = 0
 
@@ -710,10 +720,10 @@ private fun LazyListScope.projectItems(
             name = p.name.ifBlank { folderName(p.path) },
             path = p.path,
             meta = listOfNotNull(
-                p.sessionCount.takeIf { it > 0 }?.let { plural(it, "session") },
+                p.sessionCount.takeIf { it > 0 }?.let { plural(it, "chat") },
                 relativeTime(p.lastUsed).takeIf { it.isNotEmpty() },
             ).joinToString(" · ").ifEmpty { null },
-            selected = p.path == cwd,
+            selected = samePath(p.path, cwd),
             shape = groupedItemShape(offset + i, count),
             onSelect = { onSelect(p.path) },
             modifier = Modifier.padding(horizontal = 16.dp).animateItem(),

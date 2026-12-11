@@ -49,6 +49,8 @@ import com.homycdev.baton.haptics.LocalHaptics
 import com.homycdev.baton.ui.nav.Navigator
 import com.homycdev.baton.ui.nav.Route
 import com.homycdev.baton.ui.nav.isTab
+import com.homycdev.baton.ui.screens.computer.ComputerScreen
+import com.homycdev.baton.ui.screens.computer.ComputerSettingsScreen
 import com.homycdev.baton.ui.screens.home.HomeScreen
 import com.homycdev.baton.ui.screens.inbox.InboxScreen
 import com.homycdev.baton.ui.screens.lab.HapticsLabScreen
@@ -87,13 +89,15 @@ fun BatonAppRoot(pendingRoutes: Flow<Route>, modifier: Modifier = Modifier) {
     val stateHolder = rememberSaveableStateHolder()
     var showNewSession by rememberSaveable { mutableStateOf(false) }
     var preselectMachine by rememberSaveable { mutableStateOf<String?>(null) }
+    var preselectCwd by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Deep links / notification taps.
     LaunchedEffect(navigator) {
         pendingRoutes.collect { route ->
             when {
                 route.isTab -> navigator.selectTab(route)
-                navigator.current == Route.Onboarding && route is Route.Session -> {
+                navigator.current == Route.Onboarding &&
+                    (route is Route.Session || route is Route.Machine || route is Route.MachineSettings) -> {
                     navigator.resetTo(Route.Home); navigator.push(route)
                 }
                 else -> navigator.push(route)
@@ -200,23 +204,53 @@ fun BatonAppRoot(pendingRoutes: Flow<Route>, modifier: Modifier = Modifier) {
             stateHolder.SaveableStateProvider(route.key) {
                 val tabModifier = Modifier.padding(bottom = inner.calculateBottomPadding())
                 val openSession: (String, String) -> Unit = { m, s -> navigator.push(Route.Session(m, s)) }
+                val openMachine: (String) -> Unit = { m -> navigator.push(Route.Machine(m)) }
+                val openMachineSettings: (String) -> Unit = { m -> navigator.push(Route.MachineSettings(m)) }
+                val newSession: (String?, String?) -> Unit = { m, cwd ->
+                    preselectMachine = m
+                    preselectCwd = cwd
+                    showNewSession = true
+                }
                 when (route) {
                     Route.Home -> HomeScreen(
                         onOpenSession = openSession,
-                        onNewSession = { machineId ->
-                            preselectMachine = machineId
-                            showNewSession = true
-                        },
+                        onNewSession = { machineId -> newSession(machineId, null) },
                         onPair = { navigator.push(Route.Pair()) },
                         onOpenSettings = { navigator.push(Route.Settings) },
                         modifier = tabModifier,
                         onOpenMachines = { navigator.selectTab(Route.Machines) },
+                        onOpenMachine = openMachine,
+                        onOpenMachineSettings = openMachineSettings,
                     )
                     Route.Inbox -> InboxScreen(onOpenSession = openSession, modifier = tabModifier)
                     Route.Machines -> MachinesScreen(
                         onPair = { navigator.push(Route.Pair()) },
                         onOpenSettings = { navigator.push(Route.Settings) },
                         modifier = tabModifier,
+                        onOpenMachine = openMachine,
+                        onOpenMachineSettings = openMachineSettings,
+                    )
+                    is Route.Machine -> ComputerScreen(
+                        machineId = route.machineId,
+                        onBack = { navigator.pop() },
+                        onOpenSession = openSession,
+                        onNewSession = newSession,
+                        onOpenSettings = { openMachineSettings(route.machineId) },
+                        onPair = { navigator.push(Route.Pair()) },
+                    )
+                    is Route.MachineSettings -> ComputerSettingsScreen(
+                        machineId = route.machineId,
+                        onBack = { navigator.pop() },
+                        onPair = { navigator.push(Route.Pair()) },
+                        onForgotten = {
+                            // Every screen of a forgotten computer leaves the back stack.
+                            val id = route.machineId
+                            navigator.removeWhere { r ->
+                                (r is Route.Machine && r.machineId == id) ||
+                                    (r is Route.MachineSettings && r.machineId == id) ||
+                                    (r is Route.Session && r.machineId == id)
+                            }
+                        },
                     )
                     is Route.Session -> SessionScreen(
                         machineId = route.machineId,
@@ -258,6 +292,7 @@ fun BatonAppRoot(pendingRoutes: Flow<Route>, modifier: Modifier = Modifier) {
                 haptics.play(HapticSignature.Spark)
                 navigator.push(Route.Session(machineId, sessionId))
             },
+            preselectCwd = preselectCwd,
         )
     }
 }

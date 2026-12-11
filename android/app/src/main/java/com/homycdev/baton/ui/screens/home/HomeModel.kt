@@ -8,19 +8,12 @@ import com.homycdev.baton.data.repo.ApprovalEntry
 import com.homycdev.baton.data.repo.LinkState
 import com.homycdev.baton.data.repo.MachineState
 import com.homycdev.baton.data.repo.SessionEntry
+import com.homycdev.baton.ui.screens.computer.needsYou
 
 /*
  * Pure triage model for the Home screen (docs/research/ux-landscape.md §2.6, docs/DESIGN.md §8).
  * No Android or Compose types, so it is covered by plain JVM unit tests.
  */
-
-internal enum class HomeFilter(val label: String) {
-    All("All"),
-    NeedsYou("Needs you"),
-    Working("Working"),
-    Claude("Claude"),
-    Codex("Codex"),
-}
 
 /** Unified session state; the order is the triage order. */
 internal enum class Triage {
@@ -67,17 +60,32 @@ internal fun triageOf(entry: SessionEntry, approvals: List<ApprovalEntry>): Tria
 internal val SessionEntry.viewOnly: Boolean
     get() = session.control == Control.Observed && !session.capabilities.nudge
 
-internal data class MachineSection(
+/** How many chats a computer card lists when it is open. */
+internal const val RecentChatsLimit = 5
+
+/** One computer on Home: identity, live counts and the chats its dropdown lists. */
+internal data class ComputerSummary(
     val machine: MachineState,
-    /** Running, waiting, idle/failed, then history from the last 24 h. */
-    val recent: List<SessionEntry>,
-    /** History older than 24 h, behind "Show older". */
-    val older: List<SessionEntry>,
-    /** Every session on this machine, including those shown under "Needs you". */
+    /** Every chat on this computer (including those under "Needs you"). */
     val total: Int,
-    val needsYou: Int,
     val working: Int,
-)
+    /** Chats with a pending approval, waiting, or with an unread finished turn. */
+    val needsYou: Int,
+    /** Up to [RecentChatsLimit] chats: working and waiting first, then the most recently active. */
+    val recent: List<SessionEntry>,
+    /** Newest activity on this computer (epoch ms), null without chats. */
+    val lastActivity: Long?,
+    /** Agents that have chats on this computer, Claude first. */
+    val agentsInUse: List<Agent>,
+) {
+    val id: String get() = machine.id
+
+    /** Cards open by themselves while something runs or waits there. */
+    val defaultExpanded: Boolean
+        get() = machine.online && recent.any {
+            it.session.status == SessionStatus.Running || it.session.status == SessionStatus.Waiting
+        }
+}
 
 internal data class HomeModel(
     /** Pending approvals, permission kinds first, then by risk (high first), then oldest first. */
@@ -86,7 +94,8 @@ internal data class HomeModel(
     val waiting: List<SessionEntry>,
     /** Unread finished turns: failed first, then most recent first. */
     val unread: List<SessionEntry>,
-    val sections: List<MachineSection>,
+    /** One card per computer: online first, then by name. */
+    val computers: List<ComputerSummary>,
     val working: Int,
     val machineCount: Int,
     val onlineMachines: Int,
@@ -95,14 +104,11 @@ internal data class HomeModel(
 ) {
     val needsYou: Int get() = approvals.size + waiting.size + unread.size
     val hasNeedsYou: Boolean get() = needsYou > 0
-    val isEmpty: Boolean get() = !hasNeedsYou && sections.all { it.recent.isEmpty() && it.older.isEmpty() }
 
     companion object {
         val Empty = HomeModel(emptyList(), emptyList(), emptyList(), emptyList(), 0, 0, 0, 0, 0)
     }
 }
-
-internal const val HistoryWindowMs: Long = 24L * 60 * 60 * 1000
 
 private fun linkRank(link: LinkState): Int = when (link) {
     LinkState.Online -> 0
@@ -111,16 +117,22 @@ private fun linkRank(link: LinkState): Int = when (link) {
     LinkState.Offline -> 3
 }
 
-private fun statusRank(status: SessionStatus): Int = when (status) {
-    SessionStatus.Running -> 0
-    SessionStatus.Waiting -> 1
-    SessionStatus.Idle, SessionStatus.Error -> 2
-    SessionStatus.Ended -> 3
-}
+private fun SessionEntry.isActiveNow(): Boolean =
+    online && (session.status == SessionStatus.Running || session.status == SessionStatus.Waiting)
 
-private fun SessionEntry.isOldHistory(now: Long): Boolean =
-    (session.status == SessionStatus.Ended || session.control == Control.History) &&
-        now - session.updatedAt > HistoryWindowMs
+/**
+ * The chats a computer card lists: what is working or waiting first (most recent first), then
+ * the most recently active ones. Statuses of an unreachable computer are stale, so its chats are
+ * ordered by recency alone.
+ */
+internal fun recentChats(sessions: List<SessionEntry>, limit: Int = RecentChatsLimit): List<SessionEntry> =
+    sessions
+        .sortedWith(
+            compareByDescending<SessionEntry> { it.isActiveNow() }
+                .thenByDescending { it.session.updatedAt }
+                .thenBy { it.session.id },
+        )
+        .take(limit)
 
 internal fun buildHomeModel(
     machines: List<MachineState>,
@@ -150,33 +162,21 @@ internal fun buildHomeModel(
             compareBy<SessionEntry>({ if (it.session.status == SessionStatus.Error) 0 else 1 }, { -it.session.updatedAt }),
         )
 
-    val inNeedsYou = HashSet<String>().apply {
-        addAll(approvalSessions)
-        waiting.forEach { add(it.key) }
-        unread.forEach { add(it.key) }
-    }
-    val needsYouByMachine = HashMap<String, Int>().apply {
-        sortedApprovals.forEach { merge(it.machineId, 1, Int::plus) }
-        waiting.forEach { merge(it.machineId, 1, Int::plus) }
-        unread.forEach { merge(it.machineId, 1, Int::plus) }
-    }
     val byMachine = sessions.groupBy { it.machineId }
 
-    val sections = machines
+    val computers = machines
         .sortedWith(compareBy<MachineState>({ linkRank(it.link) }, { it.displayName.lowercase() }, { it.id }))
         .map { m ->
             val all = byMachine[m.id].orEmpty()
-            val rest = all.filter { it.key !in inNeedsYou }
-            val (old, recent) = rest.partition { it.isOldHistory(now) }
-            MachineSection(
+            ComputerSummary(
                 machine = m,
-                recent = recent.sortedWith(
-                    compareBy<SessionEntry>({ statusRank(it.session.status) }, { -it.session.updatedAt }),
-                ),
-                older = old.sortedByDescending { it.session.updatedAt },
                 total = all.size,
-                needsYou = needsYouByMachine[m.id] ?: 0,
                 working = all.count { it.online && it.session.status == SessionStatus.Running },
+                // Chats that need the user, by the same rule as the computer screen's "Needs you" chip.
+                needsYou = all.count { it.needsYou(approvalSessions) },
+                recent = recentChats(all),
+                lastActivity = all.maxOfOrNull { it.session.updatedAt },
+                agentsInUse = Agent.entries.filter { agent -> all.any { it.session.agent == agent } },
             )
         }
 
@@ -184,45 +184,13 @@ internal fun buildHomeModel(
         approvals = sortedApprovals,
         waiting = waiting,
         unread = unread,
-        sections = sections,
+        computers = computers,
         working = sessions.count { it.online && it.session.status == SessionStatus.Running },
         machineCount = machines.size,
         onlineMachines = machines.count { it.link == LinkState.Online },
         connectingMachines = machines.count { it.link == LinkState.Connecting },
         offlineMachines = machines.count { it.link != LinkState.Online && it.link != LinkState.Connecting },
     )
-}
-
-/**
- * What a filter shows. Needs you: only the triage stack. Working: only running sessions, per
- * machine. Claude / Codex: everything of that agent. Machines with nothing to show are hidden,
- * except under All.
- */
-internal fun HomeModel.filtered(filter: HomeFilter): HomeModel = when (filter) {
-    HomeFilter.All -> this
-    HomeFilter.NeedsYou -> copy(sections = emptyList())
-    HomeFilter.Working -> copy(
-        approvals = emptyList(),
-        waiting = emptyList(),
-        unread = emptyList(),
-        sections = sections.mapNotNull { s ->
-            val running = s.recent.filter { it.online && it.session.status == SessionStatus.Running }
-            if (running.isEmpty()) null else s.copy(recent = running, older = emptyList())
-        },
-    )
-    HomeFilter.Claude, HomeFilter.Codex -> {
-        val agent = if (filter == HomeFilter.Claude) Agent.Claude else Agent.Codex
-        copy(
-            approvals = approvals.filter { it.approval.agent == agent },
-            waiting = waiting.filter { it.session.agent == agent },
-            unread = unread.filter { it.session.agent == agent },
-            sections = sections.mapNotNull { s ->
-                val recent = s.recent.filter { it.session.agent == agent }
-                val older = s.older.filter { it.session.agent == agent }
-                if (recent.isEmpty() && older.isEmpty()) null else s.copy(recent = recent, older = older)
-            },
-        )
-    }
 }
 
 /** "2 working · 1 needs you", "All quiet", "All computers offline", ... */
@@ -239,6 +207,30 @@ internal fun homeSubtitle(model: HomeModel): String {
         model.onlineMachines == 0 -> if (model.machineCount == 1) "Your computer is offline" else "All computers offline"
         else -> "All quiet"
     }
+}
+
+/**
+ * The live line of a computer card: "2 working · 1 needs you", or when nothing is going on
+ * "12 chats · last active 3h" (with [lastActive] the relative time of the newest activity).
+ */
+internal fun computerActivity(summary: ComputerSummary, lastActive: String?): String {
+    val live = buildList {
+        if (summary.working > 0) add("${summary.working} working")
+        if (summary.needsYou > 0) add(if (summary.needsYou == 1) "1 needs you" else "${summary.needsYou} need you")
+    }
+    if (live.isNotEmpty() && summary.machine.online) return live.joinToString(" · ")
+    return buildList {
+        add(
+            when (summary.total) {
+                0 -> "No chats yet"
+                1 -> "1 chat"
+                else -> "${summary.total} chats"
+            },
+        )
+        if (summary.total > 0 && !lastActive.isNullOrEmpty()) {
+            add(if (lastActive == "now") "active now" else "last active $lastActive")
+        }
+    }.joinToString(" · ")
 }
 
 /** "claude-opus-4-5-20251101" → "opus-4.5"; other ids pass through without a date suffix. */

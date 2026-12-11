@@ -109,10 +109,12 @@ class HomeModelTest {
             now,
         )
         assertEquals(listOf("waitingLong", "waitingShort"), model.waiting.map { it.session.id })
-        assertEquals(listOf("idle"), model.sections.single().recent.map { it.session.id })
-        assertEquals(4, model.sections.single().total)
-        assertEquals(3, model.sections.single().needsYou)
+        val computer = model.computers.single()
+        assertEquals(4, computer.total)
+        assertEquals(3, computer.needsYou)
         assertEquals(3, model.needsYou)
+        // The dropdown lists every chat of the computer, waiting ones first.
+        assertEquals(listOf("waitingShort", "withApproval", "waitingLong", "idle"), computer.recent.map { it.session.id })
     }
 
     @Test
@@ -126,10 +128,13 @@ class HomeModelTest {
         )
         val model = buildHomeModel(listOf(machine("m1"), machine("m2", link = LinkState.Offline)), sessions, emptyList(), now)
         assertEquals(listOf("failed", "doneNew", "doneOld"), model.unread.map { it.session.id })
-        val m1 = model.sections.first { it.machine.id == "m1" }
-        assertEquals(listOf("runningUnread"), m1.recent.map { it.session.id })
-        val m2 = model.sections.first { it.machine.id == "m2" }
+        val m1 = model.computers.first { it.machine.id == "m1" }
+        assertEquals("runningUnread", m1.recent.first().session.id)
+        assertEquals(3, m1.needsYou)
+        assertEquals(1, m1.working)
+        val m2 = model.computers.first { it.machine.id == "m2" }
         assertEquals(listOf("offlineUnread"), m2.recent.map { it.session.id })
+        assertEquals(0, m2.needsYou)
     }
 
     @Test
@@ -142,52 +147,103 @@ class HomeModelTest {
             machine("e", name = "Delta", link = LinkState.Unauthorized),
         )
         val model = buildHomeModel(machines, emptyList(), emptyList(), now)
-        assertEquals(listOf("Alpha", "beta", "Gamma", "Delta", "Zeta"), model.sections.map { it.machine.displayName })
+        assertEquals(listOf("Alpha", "beta", "Gamma", "Delta", "Zeta"), model.computers.map { it.machine.displayName })
         assertEquals(2, model.onlineMachines)
         assertEquals(1, model.connectingMachines)
         assertEquals(2, model.offlineMachines)
     }
 
     @Test
-    fun sectionsOrderByStatusAndHideOldHistory() {
+    fun recentChatsPutLiveWorkFirstThenRecencyAndStopAtFive() {
         val sessions = listOf(
-            session("history", status = SessionStatus.Ended, control = Control.History, updatedAt = now - HistoryWindowMs - 1),
-            session("recentHistory", status = SessionStatus.Ended, control = Control.History, updatedAt = now - 3_600_000),
-            session("idle", updatedAt = now - 30_000),
-            session("running", status = SessionStatus.Running, updatedAt = now - 120_000),
+            session("old", status = SessionStatus.Ended, control = Control.History, updatedAt = now - 3 * 86_400_000L),
+            session("idleNew", updatedAt = now - 10_000),
+            session("idleOlder", updatedAt = now - 20_000),
+            session("runningQuiet", status = SessionStatus.Running, updatedAt = now - 7_200_000),
+            session("waiting", status = SessionStatus.Waiting, updatedAt = now - 600_000),
+            session("idle3", updatedAt = now - 30_000),
+            session("idle4", updatedAt = now - 40_000),
         )
-        val section = buildHomeModel(listOf(machine("m1")), sessions, emptyList(), now).sections.single()
-        assertEquals(listOf("running", "idle", "recentHistory"), section.recent.map { it.session.id })
-        assertEquals(listOf("history"), section.older.map { it.session.id })
-        assertEquals(1, section.working)
+        val computer = buildHomeModel(listOf(machine("m1")), sessions, emptyList(), now).computers.single()
+        assertEquals(
+            listOf("waiting", "runningQuiet", "idleNew", "idleOlder", "idle3"),
+            computer.recent.map { it.session.id },
+        )
+        assertEquals(RecentChatsLimit, computer.recent.size)
+        assertEquals(7, computer.total)
+        assertEquals(now - 10_000, computer.lastActivity)
+        assertEquals(listOf(Agent.Claude), computer.agentsInUse)
     }
 
     @Test
-    fun filtersNarrowTheModel() {
+    fun offlineComputersOrderChatsByRecencyAlone() {
         val sessions = listOf(
-            session("claudeRunning", status = SessionStatus.Running),
-            session("codexIdle", agent = Agent.Codex),
-            session("codexWaiting", agent = Agent.Codex, status = SessionStatus.Waiting),
+            session("staleRunning", machineId = "m2", status = SessionStatus.Running, updatedAt = now - 9_000_000, online = false),
+            session("newer", machineId = "m2", updatedAt = now - 60_000, online = false),
         )
-        val model = buildHomeModel(listOf(machine("m1"), machine("m2")), sessions, emptyList(), now)
+        val computer = buildHomeModel(listOf(machine("m2", link = LinkState.Offline)), sessions, emptyList(), now)
+            .computers.single()
+        assertEquals(listOf("newer", "staleRunning"), computer.recent.map { it.session.id })
+        assertFalse(computer.defaultExpanded)
+        assertEquals(0, computer.working)
+    }
 
-        val needsYou = model.filtered(HomeFilter.NeedsYou)
-        assertTrue(needsYou.sections.isEmpty())
-        assertEquals(listOf("codexWaiting"), needsYou.waiting.map { it.session.id })
+    @Test
+    fun cardsOpenByThemselvesOnlyWhileSomethingRunsOrWaits() {
+        val busy = buildHomeModel(
+            listOf(machine("m1"), machine("m2"), machine("m3")),
+            listOf(
+                session("r", machineId = "m1", status = SessionStatus.Running),
+                session("w", machineId = "m2", status = SessionStatus.Waiting, agent = Agent.Codex),
+                session("i", machineId = "m3"),
+            ),
+            emptyList(),
+            now,
+        )
+        val byId = busy.computers.associateBy { it.id }
+        assertTrue(byId.getValue("m1").defaultExpanded)
+        assertTrue(byId.getValue("m2").defaultExpanded)
+        assertFalse(byId.getValue("m3").defaultExpanded)
+        assertEquals(listOf(Agent.Codex), byId.getValue("m2").agentsInUse)
+        val empty = buildHomeModel(listOf(machine("m1")), emptyList(), emptyList(), now).computers.single()
+        assertFalse(empty.defaultExpanded)
+        assertEquals(null, empty.lastActivity)
+        assertTrue(empty.recent.isEmpty())
+    }
 
-        val working = model.filtered(HomeFilter.Working)
-        assertFalse(working.hasNeedsYou)
-        assertEquals(listOf("claudeRunning"), working.sections.single().recent.map { it.session.id })
+    @Test
+    fun computerActivityLine() {
+        val model = buildHomeModel(
+            listOf(machine("m1"), machine("m2"), machine("m3", link = LinkState.Offline)),
+            listOf(
+                session("r", machineId = "m1", status = SessionStatus.Running),
+                session("w", machineId = "m1", status = SessionStatus.Waiting),
+                session("i", machineId = "m2"),
+                session("j", machineId = "m2"),
+                session("off", machineId = "m3", status = SessionStatus.Running, online = false),
+            ),
+            emptyList(),
+            now,
+        )
+        val byId = model.computers.associateBy { it.id }
+        assertEquals("1 working · 1 needs you", computerActivity(byId.getValue("m1"), "now"))
+        assertEquals("2 chats · last active 3m", computerActivity(byId.getValue("m2"), "3m"))
+        assertEquals("1 chat · active now", computerActivity(byId.getValue("m3"), "now"))
+        val empty = buildHomeModel(listOf(machine("m4")), emptyList(), emptyList(), now).computers.single()
+        assertEquals("No chats yet", computerActivity(empty, null))
+    }
 
-        val codex = model.filtered(HomeFilter.Codex)
-        assertEquals(listOf("codexWaiting"), codex.waiting.map { it.session.id })
-        assertEquals(listOf("codexIdle"), codex.sections.single().recent.map { it.session.id })
-
-        val claude = model.filtered(HomeFilter.Claude)
-        assertTrue(claude.waiting.isEmpty())
-        assertEquals("m1", claude.sections.single().machine.id)
-
-        assertEquals(2, model.filtered(HomeFilter.All).sections.size)
+    @Test
+    fun allChatsRowNamesTheComputer() {
+        val few = buildHomeModel(listOf(machine("m1", name = "Studio")), listOf(session("a")), emptyList(), now)
+        assertEquals("Open Studio", allChatsLabel(few.computers.single()))
+        val many = buildHomeModel(
+            listOf(machine("m1", name = "Studio")),
+            (1..7).map { session("s$it", updatedAt = now - it * 60_000L) },
+            emptyList(),
+            now,
+        )
+        assertEquals("All 7 chats on Studio", allChatsLabel(many.computers.single()))
     }
 
     @Test

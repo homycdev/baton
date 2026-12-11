@@ -1,5 +1,7 @@
 package com.homycdev.baton.ui.screens.home
 
+import android.content.ClipData
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,13 +32,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -44,25 +50,34 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import com.homycdev.baton.LocalAppContainer
 import com.homycdev.baton.data.protocol.Control
 import com.homycdev.baton.data.protocol.Session
 import com.homycdev.baton.data.protocol.SessionStatus
@@ -74,10 +89,21 @@ import com.homycdev.baton.ui.components.StatusPill
 import com.homycdev.baton.ui.components.plural
 import com.homycdev.baton.ui.components.relativeTime
 import com.homycdev.baton.ui.components.relativeTimeLong
+import com.homycdev.baton.ui.screens.computer.projectNameOf
 import com.homycdev.baton.ui.theme.BatonCode
 import com.homycdev.baton.ui.theme.LocalBatonColors
+import kotlinx.coroutines.launch
 
 internal enum class SessionQuickAction { Open, Interrupt, TakeOver, CopyResume, Rename }
+
+/** Where a session card is shown, which decides what its top line names. */
+internal enum class CardContext {
+    /** Outside any computer ("Needs you"): the top line reads "Computer › project". */
+    Triage,
+
+    /** Inside a computer's project section: the section names the project already. */
+    Project,
+}
 
 internal fun sessionDisplayTitle(session: Session): String =
     session.title.ifBlank { session.projectName.ifBlank { "Untitled session" } }
@@ -97,7 +123,7 @@ internal fun quickActionsFor(entry: SessionEntry): List<SessionQuickAction> {
     }
 }
 
-private fun SessionQuickAction.label(): String = when (this) {
+internal fun SessionQuickAction.label(): String = when (this) {
     SessionQuickAction.Open -> "Open session"
     SessionQuickAction.Interrupt -> "Interrupt"
     SessionQuickAction.TakeOver -> "Take over in Baton"
@@ -113,14 +139,67 @@ private fun SessionQuickAction.icon(): ImageVector = when (this) {
     SessionQuickAction.Rename -> Icons.Rounded.DriveFileRenameOutline
 }
 
-private val OfflineDesaturate: ColorFilter by lazy {
+/** Grey wash for things on an unreachable computer (its state is stale). */
+internal val OfflineDesaturate: ColorFilter by lazy {
     ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0.12f) })
 }
 
+/** TalkBack actions for a session (everything but Open, which is the click). */
+internal fun sessionA11yActions(
+    actions: List<SessionQuickAction>,
+    onAction: (SessionQuickAction) -> Unit,
+): List<CustomAccessibilityAction> = actions.filter { it != SessionQuickAction.Open }.map { action ->
+    CustomAccessibilityAction(action.label()) {
+        onAction(action)
+        true
+    }
+}
+
 /**
- * One session (docs/DESIGN.md §7): avatar, title, project · model · branch, status pill, last
- * activity (monospace for commands), plan progress, control badge and age. Tap opens it;
- * long-press shows quick actions. [emphasis] tints cards in the "Needs you" stack.
+ * "Studio › baton": the computer quiet, the project prominent. Either part may be missing.
+ */
+@Composable
+internal fun whereText(machineName: String?, project: String?): AnnotatedString {
+    val scheme = MaterialTheme.colorScheme
+    return buildAnnotatedString {
+        if (!machineName.isNullOrBlank()) {
+            withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append(machineName) }
+            if (!project.isNullOrBlank()) withStyle(SpanStyle(color = scheme.outline)) { append("  ›  ") }
+        }
+        if (!project.isNullOrBlank()) {
+            withStyle(SpanStyle(color = scheme.primary, fontWeight = FontWeight.SemiBold)) { append(project) }
+        }
+    }
+}
+
+/** The long-press menu of a session card or chat row. */
+@Composable
+internal fun QuickActionsMenu(
+    expanded: Boolean,
+    actions: List<SessionQuickAction>,
+    onDismiss: () -> Unit,
+    onAction: (SessionQuickAction) -> Unit,
+    offset: DpOffset = DpOffset(56.dp, 0.dp),
+) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss, offset = offset) {
+        actions.forEach { action ->
+            DropdownMenuItem(
+                text = { Text(action.label()) },
+                onClick = {
+                    onDismiss()
+                    onAction(action)
+                },
+                leadingIcon = { Icon(action.icon(), contentDescription = null) },
+            )
+        }
+    }
+}
+
+/**
+ * One session (docs/DESIGN.md §7): avatar, title, model · branch, status pill, last activity
+ * (monospace for commands), plan progress, control badge and age. Tap opens it; long-press shows
+ * quick actions. In the [CardContext.Triage] context the top line names "Computer › project";
+ * [emphasis] tints cards that need the user.
  */
 @Composable
 internal fun SessionCard(
@@ -131,6 +210,7 @@ internal fun SessionCard(
     onAction: (SessionQuickAction) -> Unit,
     modifier: Modifier = Modifier,
     emphasis: Triage? = null,
+    context: CardContext = CardContext.Triage,
 ) {
     val session = entry.session
     val colors = LocalBatonColors.current
@@ -140,8 +220,9 @@ internal fun SessionCard(
     val online = entry.online
     val badge = controlBadge(session)
     val title = sessionDisplayTitle(session)
+    val project = projectNameOf(session)
+    val showWhere = context == CardContext.Triage
     val meta = listOfNotNull(
-        session.projectName.takeIf { it.isNotBlank() && session.title.isNotBlank() },
         prettyModel(session.model),
         // "HEAD" means a detached checkout or no repository: not a branch worth showing.
         session.gitBranch?.takeIf { it.isNotBlank() && it != "HEAD" },
@@ -164,14 +245,14 @@ internal fun SessionCard(
         else -> scheme.surfaceContainer
     }
     val actions = quickActionsFor(entry)
-    val a11yActions = actions.filter { it != SessionQuickAction.Open }.map { action ->
-        CustomAccessibilityAction(action.label()) {
-            onAction(action)
-            true
-        }
-    }
+    val a11yActions = sessionA11yActions(actions, onAction)
     val spoken = buildString {
         append(session.agent.displayName).append(" session, ").append(title).append(". ")
+        if (showWhere) {
+            append("On ").append(entry.machineName)
+            if (project != null) append(", project ").append(project)
+            append(". ")
+        }
         append(spokenStatus(entry, now))
         if (entry.unread) append(", unread")
         if (meta.isNotEmpty()) append(". ").append(meta.replace(" · ", ", "))
@@ -235,26 +316,40 @@ internal fun SessionCard(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (entry.unread) {
-                        Box(
-                            Modifier
-                                .size(8.dp)
-                                .background(scheme.primary, CircleShape),
-                        )
+                        UnreadDot()
                         Spacer(Modifier.width(6.dp))
                     }
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
+                    if (showWhere) {
+                        Text(
+                            text = whereText(entry.machineName, project),
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                     Spacer(Modifier.width(8.dp))
                     if (online) {
                         StatusPill(status = session.status, since = session.turnStartedAt)
                     } else {
                         OfflinePill()
                     }
+                }
+                if (showWhere) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 if (meta.isNotEmpty()) {
                     Text(
@@ -318,27 +413,26 @@ internal fun SessionCard(
                 }
             }
         }
-        DropdownMenu(
+        QuickActionsMenu(
             expanded = menuOpen,
-            onDismissRequest = { menuOpen = false },
-            offset = DpOffset(56.dp, 0.dp),
-        ) {
-            actions.forEach { action ->
-                DropdownMenuItem(
-                    text = { Text(action.label()) },
-                    onClick = {
-                        menuOpen = false
-                        onAction(action)
-                    },
-                    leadingIcon = { Icon(action.icon(), contentDescription = null) },
-                )
-            }
-        }
+            actions = actions,
+            onDismiss = { menuOpen = false },
+            onAction = onAction,
+        )
     }
 }
 
+@Composable
+internal fun UnreadDot(modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.primary) {
+    Box(
+        modifier
+            .size(8.dp)
+            .background(color, CircleShape),
+    )
+}
+
 /** "working for 3 minutes", "needs you", "offline", ... (spoken; the pill shows the short form). */
-private fun spokenStatus(entry: SessionEntry, now: Long): String {
+internal fun spokenStatus(entry: SessionEntry, now: Long): String {
     if (!entry.online) return "Offline, last known state"
     val s = entry.session
     return when (s.status) {
@@ -409,4 +503,80 @@ internal fun RenameSessionDialog(initial: String, onDismiss: () -> Unit, onConfi
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+}
+
+/**
+ * Runs the long-press quick actions of session cards and chat rows (interrupt, take over, copy the
+ * resume command, rename) with snackbar feedback, and hosts the rename dialog. [sessions] is
+ * where the rename dialog finds its session.
+ */
+@Composable
+internal fun rememberSessionQuickActions(
+    sessions: List<SessionEntry>,
+    snackbar: SnackbarHostState,
+    onOpenSession: (machineId: String, sessionId: String) -> Unit,
+): (SessionEntry, SessionQuickAction) -> Unit {
+    val repo = LocalAppContainer.current.repository
+    val uiScope = rememberCoroutineScope()
+    val clipboard = LocalClipboard.current
+    var renameKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val open by rememberUpdatedState(onOpenSession)
+
+    renameKey?.let { key ->
+        val target = sessions.firstOrNull { it.key == key }
+        if (target == null) {
+            SideEffect { renameKey = null }
+        } else {
+            RenameSessionDialog(
+                initial = target.session.title,
+                onDismiss = { renameKey = null },
+                onConfirm = { title ->
+                    renameKey = null
+                    launchRequest(
+                        uiScope = uiScope,
+                        snackbar = snackbar,
+                        machineName = target.machineName,
+                        request = { repo.rename(target.machineId, target.session.id, title) },
+                        success = { "Renamed to “$title”" },
+                    )
+                },
+            )
+        }
+    }
+
+    return remember(repo, uiScope, clipboard, snackbar) {
+        { e, action ->
+            val s = e.session
+            val name = sessionDisplayTitle(s)
+            when (action) {
+                SessionQuickAction.Open -> open(e.machineId, s.id)
+                SessionQuickAction.Interrupt -> launchRequest(
+                    uiScope = uiScope,
+                    snackbar = snackbar,
+                    machineName = e.machineName,
+                    request = { repo.interrupt(e.machineId, s.id) },
+                    success = { "Interrupted “$name”" },
+                )
+                SessionQuickAction.TakeOver -> launchRequest(
+                    uiScope = uiScope,
+                    snackbar = snackbar,
+                    machineName = e.machineName,
+                    request = { repo.takeover(e.machineId, s.id) },
+                    success = { "“$name” now runs in Baton" },
+                    actionLabel = "Open",
+                    onAction = { taken -> open(e.machineId, taken.id) },
+                )
+                SessionQuickAction.CopyResume -> s.resumeCommand?.takeIf { it.isNotBlank() }?.let { command ->
+                    uiScope.launch {
+                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Resume command", command)))
+                        // Android 13+ confirms clipboard writes itself.
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                            snackbar.showSnackbar("Copied “$command”", withDismissAction = true)
+                        }
+                    }
+                }
+                SessionQuickAction.Rename -> renameKey = e.key
+            }
+        }
+    }
 }

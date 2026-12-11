@@ -481,6 +481,8 @@ data class Project(
     val lastUsed: WireLong = 0,
     val agents: List<String> = emptyList(),
     val sessionCount: WireInt = 0,
+    /** Claude Code workspace trust (false: project settings and hooks are not loaded for phone-started sessions). */
+    val trusted: Boolean? = null,
 )
 
 @Serializable
@@ -489,6 +491,7 @@ data class FsEntry(
     val path: String,
     val isDir: Boolean = true,
     val isProject: Boolean = false,
+    val trusted: Boolean? = null,
 )
 
 // -------------------------------------------------------------------------------------- params

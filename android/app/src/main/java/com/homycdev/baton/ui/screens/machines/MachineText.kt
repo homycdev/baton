@@ -82,13 +82,13 @@ internal fun isIdentityError(error: String?): Boolean {
 /** Session counts shown on a computer card. */
 internal data class MachineSessionStats(val working: Int = 0, val needsYou: Int = 0, val live: Int = 0, val total: Int = 0)
 
-/** "2 working · 1 needs you · 6 sessions", or null when there is nothing to say. */
+/** "2 working · 1 needs you · 6 chats", or null when there is nothing to say. */
 internal fun sessionSummary(stats: MachineSessionStats): String? {
     if (stats.total == 0) return null
     val parts = buildList {
         if (stats.working > 0) add("${stats.working} working")
         if (stats.needsYou > 0) add("${stats.needsYou} need${if (stats.needsYou == 1) "s" else ""} you")
-        add(if (stats.total == 1) "1 session" else "${stats.total} sessions")
+        add(if (stats.total == 1) "1 chat" else "${stats.total} chats")
     }
     return parts.joinToString(" · ")
 }

@@ -60,47 +60,69 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.homycdev.baton.LocalAppContainer
 import com.homycdev.baton.data.protocol.SessionStatus
 import com.homycdev.baton.data.repo.LinkState
+import com.homycdev.baton.data.repo.MachineState
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
+import com.homycdev.baton.ui.screens.computer.needsYou
+import com.homycdev.baton.ui.screens.computer.rememberComputerRenamer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * "Computers" tab: one card per paired computer (link, agents, away mode, terminal approvals,
- * Codex terminal control), pull to reconnect, and pairing.
+ * "Computers" tab: one card per paired computer (link, agents and versions, chats); a card opens
+ * the computer ([onOpenMachine]: its chats by project) and its menu renames it or opens its
+ * settings ([onOpenMachineSettings]: away mode, terminal approvals, Codex terminal control,
+ * forget). Pull to reconnect, and pairing.
  */
 @Composable
 fun MachinesScreen(
     onPair: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenMachine: ((machineId: String) -> Unit)? = null,
+    onOpenMachineSettings: ((machineId: String) -> Unit)? = null,
 ) {
     val container = LocalAppContainer.current
     val repo = container.repository
     val haptics = LocalHaptics.current
     val machines by repo.machines.collectAsStateWithLifecycle()
     val sessions by repo.sessions.collectAsStateWithLifecycle()
+    val approvals by repo.approvals.collectAsStateWithLifecycle()
     val settings by container.settings.settings.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
-    val stats = remember(sessions) {
+    val renamer = rememberComputerRenamer(snackbar)
+    val sorted = remember(machines) {
+        machines.sortedWith(
+            compareBy<MachineState>(
+                {
+                    when (it.link) {
+                        LinkState.Online -> 0
+                        LinkState.Connecting -> 1
+                        LinkState.Unauthorized, LinkState.Error -> 2
+                        LinkState.Offline -> 3
+                    }
+                },
+                { it.displayName.lowercase() },
+                { it.id },
+            ),
+        )
+    }
+    val stats = remember(sessions, approvals) {
+        val approvalKeys = approvals.mapTo(HashSet()) { "${it.machineId}/${it.approval.sessionId}" }
         sessions.groupBy { it.machineId }.mapValues { (_, list) ->
             MachineSessionStats(
-                working = list.count { it.session.status == SessionStatus.Running },
-                needsYou = list.count { it.session.status == SessionStatus.Waiting || it.session.pendingApprovals > 0 },
-                live = list.count { it.session.status != SessionStatus.Ended },
+                // An unreachable computer's states are stale: count only what is live now.
+                working = list.count { it.online && it.session.status == SessionStatus.Running },
+                // The same rule as Home and the computer screen.
+                needsYou = list.count { it.needsYou(approvalKeys) },
+                live = list.count { it.online && it.session.status != SessionStatus.Ended },
                 total = list.size,
             )
-        }
-    }
-    val showMessage: (String) -> Unit = { text ->
-        scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(text)
         }
     }
 
@@ -187,13 +209,21 @@ fun MachinesScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(machines, key = { it.id }) { machine ->
+                    items(sorted, key = { it.id }) { machine ->
                         MachineCard(
                             state = machine,
                             stats = stats[machine.id] ?: MachineSessionStats(),
-                            scope = scope,
+                            onOpen = {
+                                haptics.play(HapticSignature.Tick)
+                                (onOpenMachine ?: onOpenMachineSettings)?.invoke(machine.id)
+                            },
+                            onRename = { renamer.open(machine.id) },
+                            onOpenSettings = { (onOpenMachineSettings ?: onOpenMachine)?.invoke(machine.id) },
+                            onReconnect = {
+                                haptics.play(HapticSignature.Tick)
+                                repo.reconnectAll()
+                            },
                             onPair = onPair,
-                            onMessage = showMessage,
                             modifier = Modifier.animateItem(),
                         )
                     }

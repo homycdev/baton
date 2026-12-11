@@ -61,6 +61,26 @@ internal fun filterProjects(projects: List<Project>, query: String): List<Projec
     }
 }
 
+/** Two folder paths name the same folder (a trailing separator doesn't matter). */
+internal fun samePath(a: String?, b: String?): Boolean {
+    if (a == null || b == null) return false
+    val x = a.trim().trimEnd('/', '\\').ifEmpty { a.trim() }
+    val y = b.trim().trimEnd('/', '\\').ifEmpty { b.trim() }
+    return x == y
+}
+
+/**
+ * The projects the sheet lists: the first [limit] (or all with [showAll]), always including the
+ * chosen folder [selected] (it moves to the top when it would be hidden).
+ */
+internal fun visibleProjects(filtered: List<Project>, selected: String?, showAll: Boolean, limit: Int): List<Project> {
+    if (showAll) return filtered
+    val top = filtered.take(limit)
+    if (top.any { samePath(it.path, selected) }) return top
+    val chosen = filtered.firstOrNull { samePath(it.path, selected) } ?: return top
+    return listOf(chosen) + top.take((limit - 1).coerceAtLeast(0))
+}
+
 /** The folder that contains [path] ("/Users/me/code" for "/Users/me/code/baton"); null at a root. */
 internal fun parentPath(path: String): String? {
     val trimmed = path.trimEnd('/', '\\')
