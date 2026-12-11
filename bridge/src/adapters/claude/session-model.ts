@@ -9,14 +9,29 @@ import { versionAtLeast } from './version.js';
 /** Cross-session inbox messages need Claude Code ≥ 2.1.224 (research C.7 / E.7). */
 export const NUDGE_MIN_VERSION = '2.1.224';
 
-export function capabilitiesFor(control: Control, opts: { nudge?: boolean } = {}): SessionCapabilities {
+/**
+ * `ultracode`: the Claude Code that runs Baton's sessions supports the ultracode setting. Effort and
+ * ultracode change only on sessions Baton runs (a session setting of its own process).
+ */
+export function capabilitiesFor(control: Control, opts: { nudge?: boolean; ultracode?: boolean } = {}): SessionCapabilities {
   switch (control) {
     case 'managed':
-      return { send: true, interrupt: true, setMode: true, setModel: true, takeover: false, rename: true, stop: true, nudge: false };
+      return {
+        send: true,
+        interrupt: true,
+        setMode: true,
+        setModel: true,
+        takeover: false,
+        rename: true,
+        stop: true,
+        nudge: false,
+        setEffort: true,
+        ultracode: !!opts.ultracode,
+      };
     case 'observed':
-      return { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: !!opts.nudge };
+      return { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: !!opts.nudge, setEffort: false, ultracode: false };
     case 'history':
-      return { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: false };
+      return { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: false, setEffort: false, ultracode: false };
   }
 }
 
@@ -54,6 +69,11 @@ export interface ManagedSnapshot {
   createdAt: number;
   usage?: Usage;
   progress?: SessionProgress;
+  /** Effort the next turn runs at, when known (set by Baton or reported by the CLI). */
+  effort?: string;
+  ultracode: boolean;
+  /** When Baton last switched ultracode. */
+  ultracodeSetAt?: number;
 }
 
 export interface HookSnapshot {
@@ -75,7 +95,23 @@ export interface SessionInput {
   renamed?: string;
   provisionalTitle?: string;
   fileMtime?: number;
+  /** The Claude Code that runs managed sessions supports ultracode (AgentInfo.ultracode). */
+  ultracodeSupported?: boolean;
   now: number;
+}
+
+/** Effort and ultracode as the session shows them (none for history: nothing runs). */
+export function effortAndUltracode(input: Pick<SessionInput, 'control' | 'managed' | 'meta'>): { effort?: string; ultracode?: boolean } {
+  const { managed, meta, control } = input;
+  if (control === 'history') return {};
+  if (control === 'managed' && managed) {
+    // The transcript only speaks for this process when it wrote it (after the session started here).
+    const fresh = (at: number | undefined) => at !== undefined && at >= managed.createdAt;
+    const effort = managed.effort ?? (fresh(meta.effortAt) ? meta.effort : undefined);
+    const marker = fresh(meta.ultracodeAt) && meta.ultracodeAt! > (managed.ultracodeSetAt ?? 0) ? meta.ultracode : undefined;
+    return { ...(effort ? { effort } : {}), ultracode: marker ?? managed.ultracode };
+  }
+  return { ...(meta.effort ? { effort: meta.effort } : {}), ...(meta.ultracode !== undefined ? { ultracode: meta.ultracode } : {}) };
 }
 
 /** A transcript-derived "running" older than this is treated as idle (crashed or stale turn). */
@@ -147,7 +183,10 @@ export function buildSession(input: SessionInput): Session {
     createdAt,
     updatedAt,
     pendingApprovals: 0,
-    capabilities: capabilitiesFor(control, { nudge: control === 'observed' && canNudge(live?.messagingSocketPath, live?.version) }),
+    capabilities: capabilitiesFor(control, {
+      nudge: control === 'observed' && canNudge(live?.messagingSocketPath, live?.version),
+      ultracode: !!input.ultracodeSupported,
+    }),
   };
   if (meta.gitBranch) session.gitBranch = meta.gitBranch;
   if (model) session.model = model;
@@ -158,6 +197,9 @@ export function buildSession(input: SessionInput): Session {
   if (control === 'history') session.resumeCommand = resumeCommand(cwd || undefined, input.nativeId);
   if (waitingFor) session.waitingFor = waitingFor;
   if (progress) session.progress = progress;
+  const eu = effortAndUltracode(input);
+  if (eu.effort) session.effort = eu.effort;
+  if (eu.ultracode !== undefined) session.ultracode = eu.ultracode;
   return session;
 }
 

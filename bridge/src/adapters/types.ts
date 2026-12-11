@@ -23,6 +23,8 @@ export interface StartOptions {
   model?: string;
   mode?: string;
   effort?: string;
+  /** Turn on multi-agent orchestration from the first turn (AgentInfo.ultracode). */
+  ultracode?: boolean;
 }
 
 export interface TranscriptPage {
@@ -84,6 +86,12 @@ export interface AgentAdapter {
   stop(nativeId: string): Promise<void>;
 
   rename(nativeId: string, title: string): Promise<void>;
+
+  /** Change reasoning effort for the next turns (capabilities.setEffort). Absent = unsupported. */
+  setEffort?(nativeId: string, effort: string): Promise<void>;
+
+  /** Multi-agent orchestration on/off for the next turns (capabilities.ultracode). Absent = unsupported. */
+  setUltracode?(nativeId: string, enabled: boolean): Promise<void>;
 
   /** Recent project directories known to this agent. */
   projects(): Promise<Project[]>;

@@ -89,11 +89,27 @@ export class MdnsAdvertiser {
   private signature = '';
   private failed = false;
   private stopped = false;
+  private started = false;
+  private name: string;
+  /** Re-announcements run one after another, so no Bonjour instance is ever left behind. */
+  private chain: Promise<void> = Promise.resolve();
 
-  constructor(private readonly opts: MdnsOptions) {}
+  constructor(private readonly opts: MdnsOptions) {
+    this.name = opts.name;
+  }
+
+  /** The machine was renamed: announce the new instance name and TXT `name` (the old one says goodbye). */
+  rename(name: string): Promise<void> {
+    if (name === this.name) return this.chain;
+    this.name = name;
+    if (!this.started || this.stopped) return this.chain;
+    log.debug('machine renamed; re-announcing mDNS service');
+    return this.republish();
+  }
 
   start(): void {
     this.stopped = false;
+    this.started = true;
     this.publish();
     const getIfaces = this.opts.interfaces ?? os.networkInterfaces;
     this.signature = safe(() => ipv4Signature(getIfaces()), '');
@@ -111,6 +127,7 @@ export class MdnsAdvertiser {
     this.stopped = true;
     if (this.watchTimer) clearInterval(this.watchTimer);
     this.watchTimer = undefined;
+    await this.chain;
     await this.teardown();
   }
 
@@ -121,12 +138,12 @@ export class MdnsAdvertiser {
       this.bonjour = (this.opts.createBonjour ?? defaultBonjour)(onError);
       const host = `${(this.opts.hostname ?? os.hostname()).split('.')[0] || 'baton'}.local`;
       this.bonjour.publish({
-        name: instanceName(this.opts.name, this.opts.machineId),
+        name: instanceName(this.name, this.opts.machineId),
         type: SERVICE_TYPE,
         protocol: 'tcp',
         port: this.opts.port,
         host,
-        txt: txtRecord(this.opts),
+        txt: txtRecord({ machineId: this.opts.machineId, name: this.name, fingerprint: this.opts.fingerprint }),
         disableIPv6: true,
       });
       log.debug(`mDNS: advertising _${SERVICE_TYPE}._tcp on port ${this.opts.port}`);
@@ -135,9 +152,12 @@ export class MdnsAdvertiser {
     }
   }
 
-  private async republish(): Promise<void> {
-    await this.teardown();
-    this.publish();
+  private republish(): Promise<void> {
+    this.chain = this.chain.then(async () => {
+      await this.teardown();
+      this.publish();
+    });
+    return this.chain;
   }
 
   private teardown(): Promise<void> {

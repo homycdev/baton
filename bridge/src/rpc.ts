@@ -1,12 +1,16 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { AgentAdapter, StartOptions } from './adapters/types.js';
+import { discardWorktree, startRun, type Isolation } from './fanout.js';
 import type { Hub, HubConnection } from './hub.js';
+import { log } from './log.js';
 import {
   BatonError,
   LIMITS,
   PROTOCOL_VERSION,
   type Agent,
+  type AgentInfo,
   type AwayMode,
   type BridgeSettings,
   type Decision,
@@ -15,7 +19,9 @@ import {
   type MachineInfo,
   type MethodName,
   type Project,
+  type SessionGroup,
 } from './protocol.js';
+import { checkGroup } from './session-meta.js';
 import { wireItems, wireProject } from './wire.js';
 
 /** What the RPC layer needs from the rest of the bridge (implemented in bridge.ts). */
@@ -29,6 +35,15 @@ export interface BridgeContext {
   installHooks(): Promise<void>;
   /** Remove exactly Baton's hook entries, then broadcast `machine.updated`. */
   uninstallHooks(): Promise<void>;
+  /**
+   * `machine.rename`: validate (throws `bad_request`), persist, re-advertise over mDNS and broadcast
+   * `machine.updated`; `""` restores the host name. Absent: the method is `unsupported`.
+   */
+  renameMachine?(name: string): MachineInfo;
+  /** Where isolated fan-out runs get their git worktrees (PROTOCOL §6). Absent: isolation is `unsupported`. */
+  worktreesDir?: string;
+  /** Claude Code workspace trust of a folder, for `Project.trusted`/`FsEntry.trusted`; undefined = unknown. */
+  workspaceTrusted?(dir: string): Promise<boolean | undefined>;
 }
 
 type Params = Record<string, unknown>;
@@ -59,6 +74,57 @@ function optInt(p: Params, key: string, min: number, max: number): number | unde
   return Math.max(min, Math.min(max, Math.floor(v)));
 }
 
+function optBool(p: Params, key: string): boolean | undefined {
+  const v = p[key];
+  if (v == null) return undefined;
+  if (typeof v !== 'boolean') throw new BatonError('bad_request', `Param "${key}" must be a boolean`);
+  return v;
+}
+
+function bool(p: Params, key: string): boolean {
+  const v = optBool(p, key);
+  if (v === undefined) throw new BatonError('bad_request', `Missing boolean param "${key}"`);
+  return v;
+}
+
+function optGroup(p: Params): SessionGroup | undefined {
+  if (p.group == null) return undefined;
+  const group = checkGroup(p.group);
+  if (typeof group === 'string') throw new BatonError('bad_request', group);
+  return group;
+}
+
+function optIsolate(p: Params): Isolation {
+  const v = p.isolate;
+  if (v == null || v === 'none') return 'none';
+  if (v === 'worktree') return 'worktree';
+  throw new BatonError('bad_request', 'Param "isolate" must be "worktree" or "none"');
+}
+
+const EFFORT_MAX = 64;
+
+/** An effort for this agent: one of `AgentInfo.efforts` when the agent lists them. */
+function checkEffort(info: AgentInfo, effort: string): string {
+  if (effort.length > EFFORT_MAX) throw new BatonError('bad_request', 'Param "effort" is too long');
+  const efforts = info.efforts;
+  if (efforts?.length && !efforts.includes(effort)) {
+    throw new BatonError('bad_request', `Unknown effort "${effort}" (one of: ${efforts.join(', ')})`);
+  }
+  return effort;
+}
+
+function agentInfo(adapter: AgentAdapter): AgentInfo {
+  try {
+    return adapter.info();
+  } catch (e) {
+    return { available: false, error: e instanceof Error ? e.message : String(e), models: [], modes: [] };
+  }
+}
+
+function agentName(agent: Agent): string {
+  return agent === 'claude' ? 'Claude Code' : 'Codex';
+}
+
 const DECISIONS: Decision[] = ['allow', 'allowAlways', 'deny'];
 const AWAY_MODES: AwayMode[] = ['auto', 'on', 'off'];
 const AGENTS: Agent[] = ['claude', 'codex'];
@@ -82,7 +148,25 @@ async function isDirectory(p: string): Promise<boolean> {
   }
 }
 
-async function listDirs(dir: string): Promise<{ path: string; parent?: string; entries: FsEntry[] }> {
+/**
+ * Fill `trusted` (Claude Code workspace trust) where the bridge can tell. The first folder is checked
+ * alone so Claude Code's config is read once; the others then come from its cache.
+ */
+async function addTrust<T extends { path: string; trusted?: boolean }>(ctx: BridgeContext, items: T[]): Promise<void> {
+  if (!ctx.workspaceTrusted || items.length === 0) return;
+  const one = async (item: T): Promise<void> => {
+    try {
+      const trusted = await ctx.workspaceTrusted!(item.path);
+      if (typeof trusted === 'boolean') item.trusted = trusted;
+    } catch (e) {
+      log.debug(`workspace trust of ${item.path} unknown`, e);
+    }
+  };
+  await one(items[0]!);
+  await Promise.all(items.slice(1).map(one));
+}
+
+async function listDirs(ctx: BridgeContext, dir: string): Promise<{ path: string; parent?: string; entries: FsEntry[] }> {
   const abs = path.resolve(expandHome(dir));
   if (!(await isDirectory(abs))) throw new BatonError('not_found', `Not a directory: ${abs}`);
   const dirents = await fs.readdir(abs, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
@@ -107,17 +191,30 @@ async function listDirs(dir: string): Promise<{ path: string; parent?: string; e
     }),
   );
   entries.sort((a, b) => Number(b.isProject) - Number(a.isProject) || a.name.localeCompare(b.name));
+  await addTrust(ctx, entries.filter((e) => e.isProject));
   const parent = path.dirname(abs);
   return { path: abs, parent: parent !== abs ? parent : undefined, entries };
 }
 
-async function mergedProjects(hub: Hub): Promise<Project[]> {
+/** `dir` and, when it exists, its symlink-resolved form. */
+async function bothForms(dir: string): Promise<string[]> {
+  const resolved = path.resolve(dir);
+  const real = await fs.realpath(resolved).catch(() => undefined);
+  return real && real !== resolved ? [resolved, real] : [resolved];
+}
+
+async function mergedProjects(ctx: BridgeContext): Promise<Project[]> {
+  const hub = ctx.hub;
   const byPath = new Map<string, Project>();
   const lists = await Promise.all(
     hub.allAdapters().map((a) => a.projects().catch(() => [] as Project[])),
   );
+  // Fan-out checkouts are Baton's own folders, not projects to start new work in.
+  const hidden = ctx.worktreesDir ? await bothForms(ctx.worktreesDir) : [];
+  const isHidden = (p: string): boolean => hidden.some((root) => p === root || p.startsWith(root + path.sep));
   for (const list of lists) {
     for (const p of list) {
+      if (isHidden(p.path)) continue;
       const cur = byPath.get(p.path);
       if (!cur) {
         byPath.set(p.path, { ...p, agents: [...p.agents] });
@@ -128,10 +225,12 @@ async function mergedProjects(hub: Hub): Promise<Project[]> {
       }
     }
   }
-  return [...byPath.values()]
+  const projects = [...byPath.values()]
     .sort((a, b) => b.lastUsed - a.lastUsed)
     .slice(0, 60)
     .map(wireProject);
+  await addTrust(ctx, projects);
+  return projects;
 }
 
 /**
@@ -221,20 +320,24 @@ export async function handleRequest(
       const agent = str(p, 'agent') as Agent;
       if (!AGENTS.includes(agent)) throw new BatonError('bad_request', `Unknown agent ${agent}`);
       const adapter = hub.adapter(agent);
-      const info = adapter.info();
+      const info = agentInfo(adapter);
       if (!info.available) {
         throw new BatonError('agent_unavailable', info.error ?? `${agent} is not installed on this computer`);
       }
+      const prompt = str(p, 'prompt');
+      const effort = optStr(p, 'effort');
+      if (effort !== undefined) checkEffort(info, effort);
+      const ultracode = optBool(p, 'ultracode');
+      if (ultracode && info.ultracode !== true) {
+        throw new BatonError('unsupported', `${agentName(agent)} has no Ultracode (multi-agent orchestration) on this computer`);
+      }
+      const group = optGroup(p);
+      const isolate = optIsolate(p);
       const cwd = path.resolve(expandHome(str(p, 'cwd')));
       if (!(await isDirectory(cwd))) throw new BatonError('bad_request', `Folder does not exist: ${cwd}`);
-      const session = await adapter.start({
-        cwd,
-        prompt: str(p, 'prompt'),
-        model: optStr(p, 'model'),
-        mode: optStr(p, 'mode'),
-        effort: optStr(p, 'effort'),
-      });
-      return { session };
+      const opts: StartOptions = { cwd, prompt, model: optStr(p, 'model'), mode: optStr(p, 'mode'), effort };
+      if (ultracode !== undefined) opts.ultracode = ultracode;
+      return { session: await startRun(ctx, adapter, opts, { group, isolate }) };
     }
 
     case 'session.takeover': {
@@ -242,7 +345,10 @@ export async function handleRequest(
       const s = hub.requireSession(id);
       if (!s.capabilities.takeover) throw new BatonError('unsupported', 'This session cannot be taken over');
       const { adapter, nativeId } = hub.route(id);
-      return { session: await adapter.takeover(nativeId) };
+      const session = await adapter.takeover(nativeId);
+      // A fork continues the run: its fan-out group and worktree go with it.
+      if (session.id !== id) hub.moveSessionMeta(id, session.id);
+      return { session: hub.present(session) };
     }
 
     case 'session.setMode': {
@@ -281,6 +387,41 @@ export async function handleRequest(
       return {};
     }
 
+    case 'session.setEffort': {
+      const id = str(p, 'sessionId');
+      const effort = str(p, 'effort');
+      const s = hub.requireSession(id);
+      const { adapter, nativeId } = hub.route(id);
+      if (!adapter.setEffort) throw new BatonError('unsupported', `${agentName(s.agent)} sessions cannot change their effort`);
+      if (!s.capabilities.setEffort) throw new BatonError('not_controllable', 'Cannot change the effort of this session');
+      checkEffort(agentInfo(adapter), effort);
+      await adapter.setEffort(nativeId, effort);
+      return {};
+    }
+
+    case 'session.setUltracode': {
+      const id = str(p, 'sessionId');
+      const enabled = bool(p, 'enabled');
+      const s = hub.requireSession(id);
+      const { adapter, nativeId } = hub.route(id);
+      if (!adapter.setUltracode) throw new BatonError('unsupported', `${agentName(s.agent)} has no Ultracode (multi-agent orchestration)`);
+      if (!s.capabilities.ultracode) throw new BatonError('not_controllable', 'Cannot change Ultracode for this session');
+      await adapter.setUltracode(nativeId, enabled);
+      return {};
+    }
+
+    case 'session.discardWorktree': {
+      const id = str(p, 'sessionId');
+      await discardWorktree(ctx, id, optBool(p, 'deleteBranch') ?? false);
+      return {};
+    }
+
+    case 'machine.rename': {
+      if (typeof p.name !== 'string') throw new BatonError('bad_request', 'Missing string param "name"');
+      if (!ctx.renameMachine) throw new BatonError('unsupported', 'This bridge cannot rename the computer');
+      return { machine: ctx.renameMachine(p.name) };
+    }
+
     case 'approval.respond': {
       const decision = str(p, 'decision') as Decision;
       if (!DECISIONS.includes(decision)) throw new BatonError('bad_request', `Unknown decision ${decision}`);
@@ -299,10 +440,10 @@ export async function handleRequest(
     }
 
     case 'projects.list':
-      return { projects: await mergedProjects(hub) };
+      return { projects: await mergedProjects(ctx) };
 
     case 'fs.list':
-      return listDirs(optStr(p, 'path') ?? os.homedir());
+      return listDirs(ctx, optStr(p, 'path') ?? os.homedir());
 
     case 'settings.update': {
       const patch: Partial<BridgeSettings> = {};

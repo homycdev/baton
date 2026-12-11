@@ -6,12 +6,15 @@ import com.homycdev.baton.data.protocol.ApprovalSource
 import com.homycdev.baton.data.protocol.Decision
 import com.homycdev.baton.data.protocol.Risk
 import com.homycdev.baton.data.protocol.Session
+import com.homycdev.baton.data.repo.DiffStat
+import com.homycdev.baton.data.repo.DiffStats
 import kotlin.random.Random
 
 /*
  * What the demo's agents do next: continuations of the seeded sessions, replies to messages,
- * openings for new sessions and the occasional turn typed "at the computer". Beats are built
- * lazily, so the session's mode at play time decides which steps need approval.
+ * openings for new sessions (Ultracode workflows and fan-out runs included) and the occasional
+ * turn typed "at the computer". Beats are built lazily, so the session's mode at play time
+ * decides which steps need approval.
  */
 
 internal class DemoStories(private val rng: Random) {
@@ -503,6 +506,12 @@ internal class DemoStories(private val rng: Random) {
                     null. The UI shows a snackbar ("Studio is offline") and drops the action. Approval answers
                     from notifications retry for ~6 s, then post an error notification.
                     """.trimIndent(),
+                    subAgentRun(
+                        "Explore how requests fail while offline",
+                        label = "Explore",
+                        activity = "Grep \"offline\" in app/src/main",
+                        tokens = 23_600,
+                    ),
                 ),
                 ms = 45_000,
             ),
@@ -993,6 +1002,8 @@ internal class DemoStories(private val rng: Random) {
         val w = words(text)
         val h = hints(s.projectName)
         return when {
+            "merge" in w && s.worktree != null -> mergeStory(s)
+            s.ultracode == true && s.agent == Agent.Claude -> ultracodeTurn(s, h, text)
             listOf("test", "tests", "testing").any { it in w } -> testsStory(s, h)
             "commit" in w -> commitStory(s, h)
             listOf("revert", "undo").any { it in w } -> revertStory(s, h)
@@ -1154,6 +1165,7 @@ internal class DemoStories(private val rng: Random) {
         val t = Tools(s.agent)
         val w = words(prompt)
         if (s.agent == Agent.Claude && s.mode == "plan") return planningOpening(s, h, prompt)
+        if (s.agent == Agent.Claude && s.ultracode == true) return ultracodeTurn(s, h, prompt)
         val explore = listOf(
             Beat.Think("Getting oriented in ${s.projectName} before changing anything.", ms = 1_800),
             Beat.Use(t.search(h.searchTerm, h.searchOutput(h.searchTerm)), ms = 700),
@@ -1222,6 +1234,188 @@ internal class DemoStories(private val rng: Random) {
                 }
             },
         )
+    }
+
+
+    // ------------------------------------------------------------------------------- ultracode
+
+    /** The seeded Ultracode session: its workflow plays to the end, then Claude reports. */
+    fun ultracodeContinuation(s: Session, seeded: SeededWorkflow): List<Beat> = listOf(
+        Beat.Orchestrate(seeded.script, seeded.title, itemId = seeded.itemId, fromMs = seeded.elapsedMs, startedAt = seeded.startedAt),
+        Beat.Say(
+            """
+            Storefront is on the design tokens now:
+
+            - **214 colors** and **38 spacing values** in 61 files became references to 23 tokens.
+            - Checkout, account and the shared components were migrated in parallel, so no file was touched twice.
+            - Visual check: **48 of 50** screenshots match. The other two differ by under 1% (font anti-aliasing in the order badge).
+
+            Want me to open a PR from `${s.gitBranch ?: "chore/design-tokens"}`?
+            """.trimIndent(),
+        ),
+        Beat.Expect { text ->
+            if (affirmative(text) || "pr" in words(text)) {
+                prStory(s, s.gitBranch ?: "chore/design-tokens", "Move storefront to design tokens", 212)
+            } else {
+                null
+            }
+        },
+    )
+
+    /** A turn with Ultracode on: Claude splits the work across a small workflow of sub-agents. */
+    private fun ultracodeTurn(s: Session, h: Hints, text: String): List<Beat> {
+        val goal = oneLine(text).trimEnd('.', '!', '?').ifEmpty { h.nextStep }
+        val script = DemoWorkflows.forTask(goal, h.file, h.testFile, h.testCommand, h.searchTerm)
+        return listOf(
+            Beat.Think("This splits cleanly: explore the code and tests, change both in parallel, then run the suite.", ms = 1_600),
+            Beat.Say("Running this as a workflow: two agents explore, two make the change and add tests, one runs `${h.testCommand}`."),
+            Beat.Orchestrate(script, "Workflow: ${script.name}"),
+            Beat.Say("Workflow done: ${script.summary} ${h.testSummary.replaceFirstChar { it.uppercase() }}."),
+        )
+    }
+
+    // ------------------------------------------------------------------------------- fan-out
+
+    /**
+     * One run of a fan-out started from the phone (PROTOCOL §6). The same task goes differently depending on [outcome]:
+     * a quick minimal change, a steady one, a thorough one, or one that fails its tests.
+     */
+    fun fanOutRun(s: Session, prompt: String, outcome: RunOutcome): List<Beat> {
+        val h = hints(s.projectName)
+        val t = Tools(s.agent)
+        val goal = oneLine(prompt.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()).trimEnd('.').ifEmpty { h.nextStep }
+        val test = Beat.Gate(t.shell(h.testCommand, h.testOutput), Risk.Low, reason = "Runs the tests.", ms = 5_000, onDeny = listOf(Beat.Say("Changed, but not tested.")))
+        val noEdit = listOf(Beat.Say("Okay, no changes in this run."))
+        return when (outcome) {
+            RunOutcome.Quick -> listOf(
+                Beat.Think("Smallest change that does it: ${h.nextStep}.", ms = 1_200),
+                Beat.Use(t.search(h.searchTerm, h.searchOutput(h.searchTerm)), ms = 600),
+                Beat.Gate(t.edit(h.file, h.diff), Risk.Medium, reason = "One focused change.", ms = 800, onDeny = noEdit),
+                test,
+                Beat.Say("Done: ${h.nextStep}. ${DiffStats.of(h.diff).describe()}; ${h.testSummary}."),
+            )
+            RunOutcome.Steady -> listOf(
+                Beat.Think("Reading the code around `${h.file}` before changing it.", ms = 2_000),
+                Beat.Use(t.search(h.searchTerm, h.searchOutput(h.searchTerm)), ms = 700),
+                Beat.Use(t.read(h.file, h.excerpt), ms = 500),
+                Beat.Pause(9_000),
+                Beat.Gate(t.edit(h.file, h.diff), Risk.Medium, reason = h.nextStep.replaceFirstChar { it.uppercase() } + ".", ms = 900, onDeny = noEdit),
+                Beat.Gate(t.edit(h.testFile, h.testDiff), Risk.Medium, reason = "Covers the change with a test.", ms = 900, onDeny = noEdit),
+                test,
+                Beat.Say("Done: ${h.nextStep}, with a test. ${(DiffStats.of(h.diff) + DiffStats.of(h.testDiff)).describe()}; ${h.testSummary}."),
+            )
+            RunOutcome.Thorough -> {
+                val notes = changelogDiff(goal)
+                listOf(
+                    Beat.Think("Mapping every caller first, so the change is complete rather than quick.", ms = 2_400),
+                    Beat.Use(t.search(h.searchTerm, h.searchOutput(h.searchTerm)), ms = 700),
+                    Beat.Use(
+                        t.task(
+                            "Find every caller of ${h.searchTerm}",
+                            "List every place that depends on ${h.searchTerm} and what each expects.",
+                            "4 callers, all in ${h.file.substringBeforeLast('/')}; none depend on the current edge-case behaviour.",
+                            subAgentRun("Find every caller of ${h.searchTerm}", label = "Explore", activity = "Grep \"${h.searchTerm}\"", tokens = 17_200),
+                        ),
+                        ms = 18_000,
+                    ),
+                    Beat.Use(t.read(h.file, h.excerpt), ms = 500),
+                    Beat.Pause(12_000),
+                    Beat.Gate(t.edit(h.file, h.diff), Risk.Medium, reason = h.nextStep.replaceFirstChar { it.uppercase() } + ".", ms = 900, onDeny = noEdit),
+                    Beat.Gate(t.edit(h.testFile, h.testDiff), Risk.Medium, reason = "Covers the change with tests.", ms = 900, onDeny = noEdit),
+                    Beat.Gate(t.edit("CHANGELOG.md", notes), Risk.Medium, reason = "Notes the change for the release.", ms = 600, onDeny = noEdit),
+                    Beat.Pause(6_000),
+                    test,
+                    Beat.Say(
+                        """
+                        Done, end to end: ${h.nextStep}.
+
+                        - Checked all 4 callers first; none rely on the old behaviour.
+                        - Added tests in `${h.testFile}` and a changelog entry.
+
+                        ${(DiffStats.of(h.diff) + DiffStats.of(h.testDiff) + DiffStats.of(notes)).describe()}; ${h.testSummary}.
+                        """.trimIndent(),
+                    ),
+                )
+            }
+            RunOutcome.Fails -> {
+                val failing = t.shell(h.testCommand, failingTests(h, 2), exit = 1)
+                listOf(
+                    Beat.Think("Trying a broader rewrite of `${h.file}` instead of a patch.", ms = 1_600),
+                    Beat.Use(t.read(h.file, h.excerpt), ms = 500),
+                    Beat.Gate(t.edit(h.file, rewriteDiff(h)), Risk.Medium, reason = "Rewrites the function in one go.", ms = 900, onDeny = noEdit),
+                    Beat.Gate(failing, Risk.Low, reason = "Runs the tests.", ms = 5_000, onDeny = listOf(Beat.Say("Okay, stopping here."))),
+                    Beat.Think("Two tests fail: the rewrite changed an edge case. Restoring that branch should fix both.", ms = 2_000),
+                    Beat.Pause(8_000),
+                    Beat.Gate(t.edit(h.file, fixAttemptDiff(h)), Risk.Medium, reason = "Restores the edge case.", ms = 900, onDeny = noEdit),
+                    Beat.Gate(t.shell(h.testCommand, failingTests(h, 1), exit = 1), Risk.Low, reason = "Runs the tests again.", ms = 5_000, onDeny = listOf(Beat.Say("Okay, stopping here."))),
+                    Beat.Fail("Reached the turn limit with 1 test still failing in ${h.testFile}."),
+                )
+            }
+        }
+    }
+
+    /** "Merge your branch": the winner of a fan-out merges its worktree branch into the base branch. */
+    private fun mergeStory(s: Session): List<Beat> {
+        val t = Tools(s.agent)
+        val wt = s.worktree ?: return emptyList()
+        val base = wt.baseBranch ?: "main"
+        return listOf(
+            Beat.Use(t.shell("git status --short", ""), ms = 300),
+            Beat.Gate(
+                t.shell(
+                    "git -C ${wt.repoPath} merge --no-ff ${wt.branch}",
+                    "Merge made by the 'ort' strategy.\n ${wt.branch} -> $base",
+                ),
+                Risk.Medium,
+                reason = "Merges this run's branch into $base.",
+                ms = 1_500,
+                onDeny = listOf(Beat.Say("Okay, nothing merged. The branch `${wt.branch}` is still there.")),
+            ),
+            Beat.Say("Merged `${wt.branch}` into `$base`. This worktree isn't needed anymore; you can discard it from Baton."),
+        )
+    }
+
+    /** An observed session answers a note sent from Baton. */
+    fun nudgeReply(note: String): List<Beat> = listOf(
+        Beat.Say("Got your note from Baton: \"${oneLine(note).take(80)}\". I'll keep that in mind from here on."),
+    )
+
+    private fun changelogDiff(goal: String): String = """
+        --- a/CHANGELOG.md
+        +++ b/CHANGELOG.md
+        @@ -1,2 +1,4 @@
+         ## Unreleased
+         
+        +- ${goal.replaceFirstChar { it.uppercase() }}.
+        +
+    """.trimIndent()
+
+    private fun rewriteDiff(h: Hints): String {
+        val lines = h.excerpt.lines().filter { it.isNotBlank() }.take(3)
+        return buildString {
+            append("--- a/${h.file}\n+++ b/${h.file}\n")
+            append("@@ -1,${lines.size} +1,${lines.size + 2} @@\n")
+            lines.forEach { append('-').append(it).append('\n') }
+            append("+// Rewritten: ${h.nextStep}\n")
+            lines.forEach { append('+').append(it.trimEnd()).append('\n') }
+            append("+// Edge cases are handled by the caller now.")
+        }
+    }
+
+    private fun fixAttemptDiff(h: Hints): String = """
+        --- a/${h.file}
+        +++ b/${h.file}
+        @@ -1,1 +1,2 @@
+        -// Edge cases are handled by the caller now.
+        +// Edge cases: an empty input keeps the old behaviour.
+        +// TODO: ordering of equal items still differs from before.
+    """.trimIndent()
+
+    private fun failingTests(h: Hints, failing: Int): String = buildString {
+        append("FAIL ${h.testFile}\n")
+        append("  ✕ keeps the existing behaviour for equal items\n")
+        if (failing > 1) append("  ✕ handles an empty input\n")
+        append("\nTests: $failing failed, ${48 - failing} passed, 48 total")
     }
 
     // ------------------------------------------------------------------------------- ambient
@@ -1703,6 +1897,29 @@ internal class DemoStories(private val rng: Random) {
 private val AFFIRMATIVE = setOf(
     "yes", "yep", "yeah", "sure", "ok", "okay", "go", "do", "please", "sounds", "great", "perfect", "ship", "lgtm",
 )
+
+/** How a demo fan-out run goes: one quick, one steady, one thorough, one that fails its tests. */
+internal enum class RunOutcome { Quick, Steady, Thorough, Fails }
+
+/**
+ * The outcome of run [index] of [size] (PROTOCOL §6 group): in any group of two or more, one run fails and one is the
+ * quickest; a third is thorough (slowest, biggest change); further runs are steady.
+ */
+internal fun fanOutOutcome(index: Int, size: Int): RunOutcome {
+    val pattern = when {
+        size <= 1 -> listOf(RunOutcome.Steady)
+        size == 2 -> listOf(RunOutcome.Quick, RunOutcome.Fails)
+        else -> listOf(RunOutcome.Thorough, RunOutcome.Quick, RunOutcome.Fails)
+    }
+    return pattern.getOrElse(index) { RunOutcome.Steady }
+}
+
+internal operator fun DiffStat.plus(other: DiffStat): DiffStat =
+    DiffStat(files + other.files, added + other.added, removed + other.removed)
+
+/** "3 files changed, +27 −2" */
+internal fun DiffStat.describe(): String =
+    "$files ${if (files == 1) "file" else "files"} changed, +$added −$removed"
 
 /** Collapses whitespace (incl. newlines) so text can be interpolated into indented templates. */
 internal fun oneLine(text: String): String = text.replace(Regex("\\s+"), " ").trim()

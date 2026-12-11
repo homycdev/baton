@@ -36,22 +36,27 @@ import type { AgentAdapter, Presence, StartOptions, TranscriptPage } from '../ty
 import { ApprovalBroker, type ApprovalHost } from './approvals.js';
 import { codexChildEnv, loginShellPath, logVersionSkew, readCodexVersion, resolveCodexBinary, resolveCodexHome } from './binary.js';
 import { DeltaBuffer } from './deltas.js';
-import { CODEX_BINDINGS_VERSION, type RequestId, type ThreadSourceKind, type ThreadStartParams, type TurnStartParams } from './generated/app-server.js';
+import { CODEX_BINDINGS_VERSION, type ModelListParams, type RequestId, type ThreadSourceKind, type ThreadStartParams, type TurnStartParams } from './generated/app-server.js';
 import { activityOf, mapThreadItem, planTodos, progressOf, transcriptId } from './items.js';
 import { LockMonitor, SystemLockProbe, type LockProbe, type LockSnapshot } from './locks.js';
 import {
+  EFFORT_ULTRA,
   MODE_PLAN,
   collaborationMode,
+  effortsFor,
   isKnownMode,
   modeOptions,
   parseConfig,
   parseModels,
   planSupportedFrom,
   policyOverrides,
+  sortEfforts,
   startPolicy,
+  supportsUltra,
   type CodexDefaults,
   type ModelCatalog,
 } from './modes.js';
+import { Roster, isSpawnedAgentSource, totalTokens, type AgentHint } from './orchestration.js';
 import { OwnedThreads } from './owned.js';
 import {
   RolloutTailer,
@@ -135,6 +140,8 @@ interface ThreadState {
   turnStartedAt?: number;
   model?: string;
   effort?: string;
+  /** Last effort other than "ultra": what switching ultracode off goes back to. */
+  baseEffort?: string;
   mode?: string;
   usage?: Usage;
   progress?: SessionProgress;
@@ -155,6 +162,10 @@ interface ThreadState {
   itemTs: Map<string, number>;
   reasoningPart: Map<string, number>;
   turnDiff?: string;
+  /** Sub-agents of the latest turns (multi-agent runs), by turn id ('' = unknown turn). */
+  rosters: Map<string, Roster>;
+  /** Coalesces orchestration card updates. */
+  rosterTimer?: NodeJS.Timeout;
   // observed
   holderPid?: number;
   tailer?: RolloutTailer;
@@ -205,6 +216,14 @@ const OPT_OUT_NOTIFICATIONS = [
 const OPEN_TIMEOUT_MS = 120_000;
 const TURN_START_TIMEOUT_MS = 60_000;
 const MAX_RAW_ITEMS = 400;
+/** Rosters kept per thread (sub-agents can outlive the turn that spawned them). */
+const MAX_ROSTERS = 3;
+/** Orchestration card updates from sub-agent activity are batched this long (longer for big runs). */
+const ROSTER_FLUSH_MS = 250;
+const ROSTER_FLUSH_BIG_MS = 1000;
+const BIG_ROSTER = 20;
+const MODEL_LIST_PAGES = 5;
+const AGENT_LOOKUP_TRIES = 3;
 const SOCKET_PATH_MAX = process.platform === 'darwin' ? 103 : 107;
 const NO_HOLDER: LockSnapshot = { holders: new Map(), files: new Set(), reliable: true, at: 0 };
 
@@ -226,6 +245,10 @@ function toBatonError(e: unknown, what: string): BatonError {
 
 function isUnsupported(e: unknown): boolean {
   return e instanceof RpcError && (e.code === ERR_METHOD_NOT_FOUND || /unknown variant|method not found|unknown method/i.test(e.message));
+}
+
+function noUltra(model: string | undefined): BatonError {
+  return new BatonError('unsupported', `${model ? `Codex model ${model}` : 'This Codex version'} has no multi-agent ("ultra") effort`);
 }
 
 export class CodexAdapter implements AgentAdapter {
@@ -259,6 +282,14 @@ export class CodexAdapter implements AgentAdapter {
   private sharedNoticeShown = false;
 
   private readonly threads = new Map<string, ThreadState>();
+  /**
+   * Spawned sub-agent thread → parent thread, from the parent's collab items. Codex sends a
+   * sub-agent's notifications to its parent's subscribers without a `thread/started` (seen with
+   * 0.146), so they arrive for threads Baton has not listed yet.
+   */
+  private readonly agentParents = new Map<string, string>();
+  /** thread/read lookups of sub-agent threads (a few tries each: a just-spawned one may not be readable yet). */
+  private readonly agentLookups = new Map<string, { tries: number; busy: boolean }>();
   private readonly subscribing = new Set<string>();
   private discoveryPages = 3;
   private refreshing: Promise<void> | undefined;
@@ -322,6 +353,9 @@ export class CodexAdapter implements AgentAdapter {
       modes: modeOptions(this.defaults, this.planSupported),
     };
     if (this.catalog.efforts.length) info.efforts = [...this.catalog.efforts];
+    if (this.catalog.defaultEffort) info.defaultEffort = this.catalog.defaultEffort;
+    // Codex's multi-agent mode is the "ultra" effort (see modes.ts EFFORT_ULTRA).
+    if (this.catalog.efforts.includes(EFFORT_ULTRA)) info.ultracode = true;
     return info;
   }
 
@@ -351,6 +385,12 @@ export class CodexAdapter implements AgentAdapter {
     const prompt = opts.prompt ?? '';
     if (!prompt.trim()) throw new BatonError('bad_request', 'The first message is empty');
     if (opts.mode && !isKnownMode(opts.mode, this.planSupported)) throw new BatonError('bad_request', `Unknown Codex mode: ${opts.mode}`);
+    const requested = opts.effort?.trim() || undefined;
+    const model = opts.model ?? this.catalog.defaultModel ?? this.defaults.model;
+    if (requested) this.checkEffort(requested, model);
+    if ((opts.ultracode === true || requested === EFFORT_ULTRA) && !supportsUltra(this.catalog, model)) throw noUltra(model);
+    // Ultracode = the "ultra" effort; the effort asked for alongside it is what switching it off restores.
+    const effort = opts.ultracode === true ? EFFORT_ULTRA : requested;
     const server = await this.workServer();
     const policy = startPolicy(opts.mode);
     // "paginated" history (what the Codex CLI and desktop app use) persists every item, so the
@@ -359,7 +399,7 @@ export class CodexAdapter implements AgentAdapter {
     const params: ThreadStartParams = { cwd: opts.cwd, historyMode: 'paginated' };
     if (opts.model) params.model = opts.model;
     if (policy) Object.assign(params, policy);
-    if (opts.effort) params.config = { model_reasoning_effort: opts.effort };
+    if (effort) params.config = { model_reasoning_effort: effort };
     let res: unknown;
     try {
       try {
@@ -386,7 +426,12 @@ export class CodexAdapter implements AgentAdapter {
     t.releasedAt = undefined;
     this.applyOpen(t, res);
     if (opts.mode === MODE_PLAN) t.mode = MODE_PLAN;
-    if (opts.effort) t.effort = opts.effort;
+    if (requested && requested !== EFFORT_ULTRA) t.baseEffort = requested;
+    if (effort) {
+      this.noteEffort(t, effort);
+      // Also on the first turn/start: `effort` there is the documented switch (config is the thread default).
+      t.pendingOverrides = { ...t.pendingOverrides, effort };
+    }
     this.setControl(t, 'managed', undefined, true);
     try {
       await this.mutex.run(t.id, () => this.startTurn(t, prompt, { plan: opts.mode === MODE_PLAN }));
@@ -476,6 +521,34 @@ export class CodexAdapter implements AgentAdapter {
     await this.applySettings(await this.liveServerOf(t), t, { model });
     t.model = model;
     this.publish(t);
+  }
+
+  /**
+   * Reasoning effort for the next turns: `thread/settings/update {effort}` while idle; during a
+   * turn it rides on the next `turn/start` (or is applied when the turn ends).
+   */
+  async setEffort(nativeId: string, effort: string): Promise<void> {
+    const e = typeof effort === 'string' ? effort.trim() : '';
+    if (!e) throw new BatonError('bad_request', 'No effort given');
+    const t = this.requireManaged(nativeId);
+    const model = this.modelOf(t);
+    this.checkEffort(e, model);
+    if (e === EFFORT_ULTRA && !supportsUltra(this.catalog, model)) throw noUltra(model);
+    await this.mutex.run(t.id, () => this.applyEffort(t, e));
+  }
+
+  /** Multi-agent mode on/off: for Codex 0.146 this is the "ultra" effort (modes.ts EFFORT_ULTRA). */
+  async setUltracode(nativeId: string, enabled: boolean): Promise<void> {
+    const t = this.requireManaged(nativeId);
+    if (enabled) {
+      const model = this.modelOf(t);
+      if (!supportsUltra(this.catalog, model)) throw noUltra(model);
+      if (this.effortOf(t) === EFFORT_ULTRA) return;
+      await this.mutex.run(t.id, () => this.applyEffort(t, EFFORT_ULTRA));
+      return;
+    }
+    if (this.effortOf(t) !== EFFORT_ULTRA) return;
+    await this.mutex.run(t.id, () => this.applyEffort(t, this.effortWithoutUltra(t)));
   }
 
   async stop(nativeId: string): Promise<void> {
@@ -593,7 +666,9 @@ export class CodexAdapter implements AgentAdapter {
     for (const t of this.threads.values()) {
       this.stopTailer(t);
       if (t.tailTimer) clearTimeout(t.tailTimer);
+      if (t.rosterTimer) clearTimeout(t.rosterTimer);
       t.tailTimer = undefined;
+      t.rosterTimer = undefined;
     }
     this.broker?.dispose();
     this.deltas?.dispose();
@@ -853,9 +928,38 @@ export class CodexAdapter implements AgentAdapter {
     }
   }
 
+  /**
+   * Every model/list page, hidden models included: the model config.toml names may be hidden from
+   * the picker, and its efforts (e.g. "ultra") still matter. parseModels keeps hidden ones out of
+   * the phone's model list.
+   */
+  private async listModels(server: CodexServer): Promise<unknown> {
+    const data: unknown[] = [];
+    let cursor: string | undefined;
+    let includeHidden = true;
+    for (let page = 0; page < MODEL_LIST_PAGES; page++) {
+      const params: ModelListParams = {};
+      if (includeHidden) params.includeHidden = true;
+      if (cursor) params.cursor = cursor;
+      let res: unknown;
+      try {
+        res = await server.request<unknown>('model/list', params);
+      } catch (e) {
+        if (!includeHidden || page > 0 || !(e instanceof RpcError) || !/includeHidden|unknown field/i.test(e.message)) throw e;
+        includeHidden = false;
+        page--;
+        continue;
+      }
+      data.push(...(isRecord(res) ? arr(res.data) : []));
+      cursor = isRecord(res) ? text(res.nextCursor) : undefined;
+      if (!cursor) break;
+    }
+    return { data };
+  }
+
   private async loadCatalog(server: CodexServer): Promise<void> {
     const [models, config, collab] = await Promise.allSettled([
-      server.request('model/list', {}),
+      this.listModels(server),
       server.request('config/read', {}),
       server.request('collaborationMode/list', {}),
     ]);
@@ -865,6 +969,8 @@ export class CodexAdapter implements AgentAdapter {
     else log.debug('codex: model/list failed', errorMessage(models.reason));
     this.planSupported = collab.status === 'fulfilled' && planSupportedFrom(collab.value);
     this.catalogFrom = server;
+    // Effort / ultracode capabilities depend on the catalog (the hub skips unchanged sessions).
+    for (const t of this.threads.values()) if (t.published) this.publish(t);
   }
 
   // =========================================================================================
@@ -964,6 +1070,7 @@ export class CodexAdapter implements AgentAdapter {
         itemTurns: new Map(),
         itemTs: new Map(),
         reasoningPart: new Map(),
+        rosters: new Map(),
         lastTailAt: 0,
         watched: this.hub?.isWatched(`codex:${info.id}`) ?? false,
       };
@@ -1105,7 +1212,7 @@ export class CodexAdapter implements AgentAdapter {
     t.turnStartedAt = st.activeTurnId ? st.turnStartedAt : undefined;
     if (st.model) t.model = st.model;
     if (st.mode) t.mode = st.mode;
-    if (st.effort) t.effort = st.effort;
+    if (st.effort) this.noteEffort(t, st.effort);
     if (st.usage) t.usage = st.usage;
     t.progress = st.progress;
     if (st.lastActivity) t.lastActivity = st.lastActivity;
@@ -1140,6 +1247,7 @@ export class CodexAdapter implements AgentAdapter {
       t.tailTimer = undefined;
     }
     t.emitted.clear();
+    t.rosters.clear();
     const tailer: RolloutTailer = new RolloutTailer(file, (e) => this.onRolloutEvent(t, tailer, e));
     t.tailer = tailer;
     try {
@@ -1164,9 +1272,11 @@ export class CodexAdapter implements AgentAdapter {
     const cwd = t.info.cwd || undefined;
     switch (e.kind) {
       case 'item': {
-        const item = mapThreadItem(e.item, { turnId: e.turnId, ts: e.ts, cwd });
+        const roster = this.observeParentItem(t, e.item, e.turnId, e.ts);
+        const item = mapThreadItem(e.item, { turnId: e.turnId, ts: e.ts, cwd, roster });
         if (!item) return;
         this.emitItem(t, item);
+        if (roster?.changed) this.emitRoster(t, roster, text(e.item.id));
         const act = activityOf(item);
         if (act) t.lastActivity = act;
         if (item.kind === 'assistant' && item.text) t.lastAgentMessage = item.text;
@@ -1182,10 +1292,15 @@ export class CodexAdapter implements AgentAdapter {
         t.emitted.clear();
         this.publish(t);
         return;
-      case 'turnEnded':
+      case 'turnEnded': {
         t.status = 'idle';
         t.activeTurnId = undefined;
         t.turnStartedAt = undefined;
+        const roster = t.rosters.get(e.turnId);
+        if (roster) {
+          roster.finish(e.status, e.ts);
+          this.emitRoster(t, roster);
+        }
         if (e.status === 'interrupted') {
           this.emitItem(t, { id: transcriptId(e.turnId, 'interrupted'), kind: 'system', ts: e.ts, text: 'Interrupted', turnId: e.turnId });
         } else {
@@ -1193,6 +1308,7 @@ export class CodexAdapter implements AgentAdapter {
         }
         this.publish(t);
         return;
+      }
       case 'usage':
         t.usage = e.usage;
         this.publish(t);
@@ -1206,7 +1322,7 @@ export class CodexAdapter implements AgentAdapter {
       case 'context':
         if (e.model) t.model = e.model;
         if (e.mode) t.mode = e.mode;
-        if (e.effort) t.effort = e.effort;
+        if (e.effort) this.noteEffort(t, e.effort);
         this.publish(t);
         return;
     }
@@ -1258,10 +1374,17 @@ export class CodexAdapter implements AgentAdapter {
         break;
     }
     const t = threadId ? this.threads.get(threadId) : undefined;
-    if (!t || t.server !== server) return;
+    if (!t) {
+      // A sub-agent of one of our threads that Baton has not met as a thread yet.
+      if (threadId) this.onUnknownAgentNotification(server, threadId, method, p);
+      return;
+    }
+    if (t.server !== server) return;
     if (t.hidden) {
-      // Sub-agent threads: only their approvals matter (routed to the parent session).
+      // Sub-agent threads: their approvals go to the parent session; spawned agents' progress feeds
+      // the parent's orchestration cards.
       if (method === 'turn/completed') this.broker?.threadTurnEnded(t.id);
+      this.onChildNotification(t, method, p);
       return;
     }
     switch (method) {
@@ -1278,7 +1401,7 @@ export class CodexAdapter implements AgentAdapter {
         const s = isRecord(p.threadSettings) ? p.threadSettings : p;
         const model = text(s.model);
         if (model) t.model = model;
-        if (typeof s.effort === 'string' || s.effort === null) t.effort = text(s.effort);
+        if (typeof s.effort === 'string' || s.effort === null) this.noteEffort(t, text(s.effort));
         const mode = modeFromPolicy(s.approvalPolicy, s.collaborationMode);
         if (mode) t.mode = mode;
         this.publish(t);
@@ -1404,6 +1527,13 @@ export class CodexAdapter implements AgentAdapter {
         t.server = server;
         t.subscribed = true;
         t.control = 'managed';
+        // A delegated agent (not a review / compaction / guardian): one more agent on the parent's card.
+        if (!parent.hidden && isSpawnedAgentSource(info.source)) {
+          const r = this.rosterOf(parent, t.id) ?? this.rosterFor(parent, parent.activeTurnId);
+          r.track(t.id, Date.now());
+          r.hint(t.id, t.info.agent);
+          if (r.changed) this.scheduleRosterFlush(parent);
+        }
       }
       return;
     }
@@ -1415,6 +1545,200 @@ export class CodexAdapter implements AgentAdapter {
         else if (!t.published) void this.recomputeControl().then(() => this.publish(t)).catch(() => undefined);
       }, 300);
       timer.unref?.();
+    }
+  }
+
+  // =========================================================================================
+  // Multi-agent runs (orchestration cards; orchestration.ts)
+  // =========================================================================================
+
+  private rosterFor(t: ThreadState, turnId: string | undefined): Roster {
+    const key = turnId ?? '';
+    let r = t.rosters.get(key);
+    if (!r) {
+      r = new Roster(turnId);
+      t.rosters.set(key, r);
+      while (t.rosters.size > MAX_ROSTERS) {
+        const oldest = t.rosters.keys().next().value;
+        if (oldest === undefined) break;
+        t.rosters.delete(oldest);
+      }
+    }
+    return r;
+  }
+
+  /** The newest roster that knows this agent. */
+  private rosterOf(t: ThreadState, agentId: string): Roster | undefined {
+    let found: Roster | undefined;
+    for (const r of t.rosters.values()) if (r.agents.has(agentId)) found = r;
+    return found;
+  }
+
+  /** A parent item that spawns, waits for, messages or closes sub-agents → its turn's roster. */
+  private observeParentItem(t: ThreadState, raw: Record<string, unknown>, turnId: string | undefined, ts: number): Roster | undefined {
+    if (raw.type !== 'collabAgentToolCall' && raw.type !== 'subAgentActivity') return undefined;
+    const r = this.rosterFor(t, turnId);
+    r.observeItem(raw, ts);
+    for (const id of r.agents.keys()) {
+      const known = this.threads.get(id);
+      r.hint(id, known?.info.agent);
+      if (!known && t.control === 'managed' && t.server) {
+        this.noteAgentParent(id, t.id);
+        void this.learnAgent(t.server, t, id);
+      }
+    }
+    return r;
+  }
+
+  private noteAgentParent(agentId: string, parentId: string): void {
+    if (this.agentParents.get(agentId) === parentId) return;
+    this.agentParents.set(agentId, parentId);
+    while (this.agentParents.size > 2000) {
+      const oldest = this.agentParents.keys().next().value;
+      if (oldest === undefined) break;
+      this.agentParents.delete(oldest);
+    }
+  }
+
+  /** A notification for a thread Baton does not know: a sub-agent of one of our threads? */
+  private onUnknownAgentNotification(server: CodexServer, agentId: string, method: string, p: Record<string, unknown>): void {
+    const parentId = this.agentParents.get(agentId);
+    const parent = parentId ? this.threads.get(parentId) : undefined;
+    if (!parent || parent.hidden || parent.server !== server) return;
+    this.onAgentProgress(parent, agentId, method, p);
+    void this.learnAgent(server, parent, agentId);
+  }
+
+  /**
+   * Meet a sub-agent thread (`thread/read`): its nickname / role label the cards, and its later
+   * notifications (and approvals) take the hidden-thread path.
+   */
+  private async learnAgent(server: CodexServer, parent: ThreadState, agentId: string): Promise<void> {
+    if (this.threads.has(agentId) || this.disposed) return;
+    const look = this.agentLookups.get(agentId) ?? { tries: 0, busy: false };
+    if (look.busy || look.tries >= AGENT_LOOKUP_TRIES) return;
+    look.busy = true;
+    look.tries++;
+    this.agentLookups.set(agentId, look);
+    while (this.agentLookups.size > 2000) {
+      const oldest = this.agentLookups.keys().next().value;
+      if (oldest === undefined || oldest === agentId) break;
+      this.agentLookups.delete(oldest);
+    }
+    try {
+      const res = await server.request<unknown>('thread/read', { threadId: agentId, includeTurns: false }, { timeoutMs: 10_000 });
+      const info = isRecord(res) ? parseThread(res.thread) : undefined;
+      if (!info || this.threads.has(agentId) || parent.server !== server) return;
+      const t = this.ingest(info);
+      t.hidden = true;
+      t.parentId = parent.id;
+      t.server = server;
+      t.subscribed = true;
+      t.control = 'managed';
+      this.agentParents.delete(agentId);
+      for (const r of parent.rosters.values()) r.hint(agentId, info.agent);
+      this.scheduleRosterFlush(parent);
+    } catch (e) {
+      // Retried with its next notification.
+      log.debug('codex: could not read a sub-agent thread', errorMessage(e));
+    } finally {
+      look.busy = false;
+    }
+  }
+
+  /** Progress of a spawned agent's own thread (a hidden thread of ours). */
+  private onChildNotification(child: ThreadState, method: string, p: Record<string, unknown>): void {
+    const parent = child.parentId ? this.threads.get(child.parentId) : undefined;
+    if (!parent || parent.hidden) return;
+    this.onAgentProgress(parent, child.id, method, p);
+  }
+
+  /** A spawned agent's notification → every card of the parent that shows that agent. */
+  private onAgentProgress(parent: ThreadState, agentId: string, method: string, p: Record<string, unknown>): void {
+    const rosters = [...parent.rosters.values()].filter((r) => r.agents.has(agentId));
+    if (!rosters.length) return;
+    const now = Date.now();
+    let apply: ((r: Roster) => void) | undefined;
+    switch (method) {
+      case 'turn/started':
+        apply = (r) => r.childTurnStarted(agentId, now);
+        break;
+      case 'turn/completed': {
+        const status = isRecord(p.turn) ? p.turn.status : undefined;
+        apply = (r) => r.childTurnEnded(agentId, status, now);
+        break;
+      }
+      case 'item/started':
+      case 'item/completed': {
+        const item = mapThreadItem(p.item, { ts: now });
+        // What it is doing: a tool as it starts, its words once written.
+        if (!item || (method === 'item/started' && item.kind !== 'tool')) return;
+        const act = activityOf(item);
+        if (!act) return;
+        apply = (r) => r.childActivity(agentId, act, now);
+        break;
+      }
+      case 'thread/tokenUsage/updated': {
+        const tokens = totalTokens(p.tokenUsage);
+        apply = (r) => r.childTokens(agentId, tokens, now);
+        break;
+      }
+      case 'thread/status/changed': {
+        const type = isRecord(p.status) ? p.status.type : undefined;
+        if (type === 'active') apply = (r) => r.childTurnStarted(agentId, now);
+        else if (type === 'systemError') apply = (r) => r.childFailed(agentId, now);
+        break;
+      }
+      default:
+        return;
+    }
+    if (!apply) return;
+    for (const r of rosters) apply(r);
+    this.scheduleRosterFlush(parent);
+  }
+
+  private scheduleRosterFlush(t: ThreadState): void {
+    if (t.rosterTimer || this.disposed) return;
+    // Big runs: fewer, larger cards (each carries up to 100 agents).
+    const delay = [...t.rosters.values()].some((r) => r.size > BIG_ROSTER) ? ROSTER_FLUSH_BIG_MS : ROSTER_FLUSH_MS;
+    t.rosterTimer = setTimeout(() => {
+      t.rosterTimer = undefined;
+      for (const r of t.rosters.values()) if (r.changed) this.emitRoster(t, r);
+    }, delay);
+    t.rosterTimer.unref?.();
+  }
+
+  /**
+   * Send a roster's workflow card (item.added the first time) and re-render the spawn cards of the
+   * agents that changed. `skipItemId`: a spawn item the caller has just sent itself.
+   */
+  private emitRoster(t: ThreadState, r: Roster, skipItemId?: string): void {
+    const changed = r.takeDirty();
+    const hub = this.hub;
+    if (!hub || t.hidden || this.disposed) return;
+    const card = r.workflowItem(r.startedAt ?? Date.now());
+    if (card) {
+      if (r.emitted) hub.updateItem(t.sid, card);
+      else {
+        r.emitted = true;
+        hub.addItem(t.sid, card);
+      }
+    }
+    const done = new Set<string>(skipItemId ? [skipItemId] : []);
+    for (const id of changed) {
+      const spawn = r.agents.get(id)?.spawn;
+      if (!spawn || done.has(spawn.itemId)) continue;
+      done.add(spawn.itemId);
+      // Only cards sent live in the current turn (older ones are complete in reloaded history).
+      if (!t.emitted.has(transcriptId(r.turnId, spawn.itemId))) continue;
+      const item = mapThreadItem(spawn.raw, {
+        turnId: r.turnId,
+        ts: t.itemTs.get(spawn.itemId) ?? spawn.ts,
+        streaming: spawn.raw.status === 'inProgress',
+        cwd: t.info.cwd || undefined,
+        roster: r,
+      });
+      if (item) this.emitItem(t, item);
     }
   }
 
@@ -1492,6 +1816,11 @@ export class CodexAdapter implements AgentAdapter {
     this.hub?.cancelApprovalsForSession(t.sid, 'local');
     t.waitingFor = undefined;
     t.info.updatedAt = Date.now();
+    const roster = turnId ? t.rosters.get(turnId) : undefined;
+    if (roster) {
+      roster.finish(turn.status === 'failed' ? 'failed' : turn.status === 'interrupted' ? 'interrupted' : 'completed', Date.now());
+      this.emitRoster(t, roster);
+    }
     const project = projectName(t.info.cwd);
     if (turn.status === 'failed') {
       const message = isRecord(turn.error) ? (text(turn.error.message) ?? 'The turn failed') : 'The turn failed';
@@ -1506,6 +1835,10 @@ export class CodexAdapter implements AgentAdapter {
       this.turnNotice(t, turnId, t.lastAgentMessage);
     }
     this.publish(t);
+    // Effort (or plan effort) picked during the turn: the thread's setting from now on.
+    if (t.pendingOverrides && !t.activeTurnId) {
+      void this.mutex.run(t.id, () => this.flushPendingSettings(t)).catch((e: unknown) => log.debug('codex: pending settings', errorMessage(e)));
+    }
     if (t.queue.length) {
       const queued = t.queue.join('\n\n');
       t.queue = [];
@@ -1534,13 +1867,16 @@ export class CodexAdapter implements AgentAdapter {
     const firstTs = t.itemTs.get(itemId) ?? ts;
     t.itemTs.set(itemId, firstTs);
     const id = transcriptId(effectiveTurn, itemId);
-    const item = mapThreadItem(raw, { turnId: effectiveTurn, ts: firstTs, streaming: !completed, cwd: t.info.cwd || undefined });
+    const roster = this.observeParentItem(t, raw, effectiveTurn, firstTs);
+    const item = mapThreadItem(raw, { turnId: effectiveTurn, ts: firstTs, streaming: !completed, cwd: t.info.cwd || undefined, roster });
     if (!item) return;
     // Reasoning shows up once it has text.
     if (raw.type === 'reasoning' && !completed && !t.emitted.has(id) && !item.text) return;
     if (item.tool && t.pendingItems.has(itemId) && item.tool.status === 'running') item.tool.status = 'pending';
     if (completed) this.deltas?.finishItem(t.sid, id);
     this.emitItem(t, item);
+    // The turn's agents card goes right after the item that brought its first agent.
+    if (roster?.changed) this.emitRoster(t, roster, itemId);
     if (completed) {
       const act = activityOf(item);
       if (act) t.lastActivity = act;
@@ -1664,9 +2000,76 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   private modelFor(t: ThreadState): string {
-    const m = t.model ?? this.catalog.defaultModel ?? this.defaults.model;
+    const m = this.modelOf(t);
     if (!m) throw new BatonError('unsupported', 'Codex did not report the current model');
     return m;
+  }
+
+  private modelOf(t: ThreadState): string | undefined {
+    return t.model ?? this.catalog.defaultModel ?? this.defaults.model;
+  }
+
+  /** The effort the next turn runs at: one waiting for the next turn/start wins over the reported one. */
+  private effortOf(t: ThreadState): string | undefined {
+    const pending = t.pendingOverrides?.effort;
+    return typeof pending === 'string' && pending ? pending : t.effort;
+  }
+
+  private noteEffort(t: ThreadState, effort: string | undefined): void {
+    t.effort = effort;
+    if (effort && effort !== EFFORT_ULTRA) t.baseEffort = effort;
+  }
+
+  /** Efforts the model offers (when model/list described any): anything else is a bad request. */
+  private checkEffort(effort: string, model: string | undefined): void {
+    const offered = effortsFor(this.catalog, model);
+    if (offered.length && !offered.includes(effort)) {
+      throw new BatonError('bad_request', `Codex${model ? ` model ${model}` : ''} has no "${effort}" effort (it offers ${offered.join(', ')})`);
+    }
+  }
+
+  /** What switching ultracode off goes back to: the last other effort, else the configured / model default. */
+  private effortWithoutUltra(t: ThreadState): string {
+    const model = this.modelOf(t);
+    const offered = sortEfforts(effortsFor(this.catalog, model));
+    const usable = (e: string | undefined): e is string => !!e && e !== EFFORT_ULTRA && (!offered.length || offered.includes(e));
+    const modelDefault = model ? this.catalog.byId.get(model)?.defaultEffort : undefined;
+    for (const e of [t.baseEffort, this.defaults.effort, modelDefault, this.catalog.defaultEffort]) if (usable(e)) return e;
+    // The deepest reasoning short of delegation.
+    const below = offered.filter((e) => e !== EFFORT_ULTRA);
+    return below[below.length - 1] ?? 'high';
+  }
+
+  /**
+   * Set the effort (and, in plan mode, the plan collaboration mode's effort, which takes
+   * precedence). Idle: thread/settings/update now. Mid-turn: kept for the next turn/start, and
+   * applied with thread/settings/update when the turn ends.
+   */
+  private async applyEffort(t: ThreadState, effort: string): Promise<void> {
+    const server = await this.liveServerOf(t);
+    const update: Record<string, unknown> = { effort };
+    if (t.mode === MODE_PLAN) update.collaborationMode = collaborationMode('plan', this.modelFor(t), effort);
+    if (t.activeTurnId) {
+      t.pendingOverrides = { ...t.pendingOverrides, ...update } as Partial<TurnStartParams>;
+    } else {
+      await this.applySettings(server, t, update);
+    }
+    this.noteEffort(t, effort);
+    this.publish(t);
+  }
+
+  /** Turn over: settings chosen during it go to the thread now, not only with Baton's next turn/start. */
+  private async flushPendingSettings(t: ThreadState): Promise<void> {
+    const ov = t.pendingOverrides;
+    const server = t.server;
+    if (!ov || !Object.keys(ov).length || t.activeTurnId || !server || !server.isReady || !t.subscribed) return;
+    try {
+      await server.request('thread/settings/update', { threadId: t.id, ...ov });
+      if (t.pendingOverrides === ov) t.pendingOverrides = undefined;
+    } catch (e) {
+      // Servers without thread/settings/update keep them for the next turn/start.
+      if (!isUnsupported(e)) log.debug('codex: applying pending settings failed', errorMessage(e));
+    }
   }
 
   private async sendLocked(t: ThreadState, message: string): Promise<void> {
@@ -1815,7 +2218,7 @@ export class CodexAdapter implements AgentAdapter {
     }
     const model = text(res.model);
     if (model) t.model = model;
-    if (typeof res.reasoningEffort === 'string') t.effort = res.reasoningEffort;
+    if (typeof res.reasoningEffort === 'string') this.noteEffort(t, res.reasoningEffort);
     const mode = modeFromPolicy(res.approvalPolicy);
     if (mode && t.mode !== MODE_PLAN) t.mode = mode;
     const st = info ? statusFromThreadStatus(info.status) : undefined;
@@ -1999,6 +2402,8 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   private toSession(t: ThreadState): Session {
+    const managed = t.control === 'managed';
+    const ultraOk = managed && supportsUltra(this.catalog, this.modelOf(t));
     const s: Session = {
       id: t.sid,
       agent: 'codex',
@@ -2012,11 +2417,16 @@ export class CodexAdapter implements AgentAdapter {
       createdAt: t.info.createdAt,
       updatedAt: t.info.updatedAt,
       pendingApprovals: 0,
-      capabilities: capabilitiesFor(t.control),
+      capabilities: capabilitiesFor(t.control, { setEffort: managed && this.catalog.efforts.length > 0, ultracode: ultraOk }),
     };
     if (t.info.gitBranch) s.gitBranch = t.info.gitBranch;
     if (t.model) s.model = t.model;
     if (t.mode) s.mode = t.mode;
+    const effort = this.effortOf(t);
+    if (effort) s.effort = effort;
+    // Codex delegates to sub-agents at the "ultra" effort: that is this session's ultracode.
+    if (effort === EFFORT_ULTRA) s.ultracode = true;
+    else if (ultraOk) s.ultracode = false;
     if ((t.status === 'running' || t.status === 'waiting') && t.turnStartedAt) s.turnStartedAt = t.turnStartedAt;
     if (t.lastActivity) s.lastActivity = oneLine(t.lastActivity, LIMITS.lastActivityMax);
     if (t.usage && Object.keys(t.usage).length) s.usage = { ...t.usage };
@@ -2032,25 +2442,55 @@ export class CodexAdapter implements AgentAdapter {
     const t = this.threads.get(nativeId);
     const server = t?.server?.isReady ? t.server : this.readServer();
     if (!server) throw new BatonError('agent_unavailable', this.unavailable ?? 'Codex is not running');
-    const cwd = t?.info.cwd || undefined;
+    const opts = {
+      cwd: t?.info.cwd || undefined,
+      // Labels of sub-agents on orchestration cards: nickname / role of their threads when known.
+      agentHints: (agentId: string): AgentHint | undefined => this.threads.get(agentId)?.info.agent,
+    };
     try {
-      return await loadTranscriptPage(
+      const page = await loadTranscriptPage(
         (params) => server.request<unknown>('thread/turns/list', params),
         nativeId,
         limit > 0 ? limit : LIMITS.defaultTail,
         cursor,
-        cwd,
+        opts,
       );
+      return t ? this.overlayRosters(t, page) : page;
     } catch (e) {
       if (!isUnsupported(e)) throw toBatonError(e, 'Could not load the Codex transcript');
     }
     try {
       const res = await server.request<unknown>('thread/read', { threadId: nativeId, includeTurns: true });
       const turns = isRecord(res) && isRecord(res.thread) ? arr(res.thread.turns) : [];
-      return pageFromAllTurns(turns, limit > 0 ? limit : LIMITS.defaultTail, cursor, cwd);
+      const page = pageFromAllTurns(turns, limit > 0 ? limit : LIMITS.defaultTail, cursor, opts);
+      return t ? this.overlayRosters(t, page) : page;
     } catch (e) {
       throw toBatonError(e, 'Could not load the Codex transcript');
     }
+  }
+
+  /**
+   * Cards of a run Baton follows live carry more than the stored items (sub-agents' own progress,
+   * tokens): a phone opening the session mid-run gets those, at the stored items' places.
+   */
+  private overlayRosters(t: ThreadState, page: TranscriptPage): TranscriptPage {
+    if (!t.rosters.size) return page;
+    const cwd = t.info.cwd || undefined;
+    const items = page.items.map((item) => {
+      const r = item.turnId ? t.rosters.get(item.turnId) : undefined;
+      if (!r?.size || (item.tool?.kind !== 'workflow' && item.tool?.name !== 'collab.spawnAgent')) return item;
+      if (item.tool?.kind === 'workflow') {
+        // Only a live roster that knows every stored agent (not one rebuilt after a restart mid-run).
+        const stored = item.tool.orchestration?.agents ?? [];
+        return stored.every((a) => r.agents.has(a.id)) ? (r.workflowItem(item.ts) ?? item) : item;
+      }
+      for (const a of r.agents.values()) {
+        if (!a.spawn || transcriptId(r.turnId, a.spawn.itemId) !== item.id) continue;
+        return mapThreadItem(a.spawn.raw, { turnId: r.turnId, ts: item.ts, streaming: a.spawn.raw.status === 'inProgress', cwd, roster: r }) ?? item;
+      }
+      return item;
+    });
+    return page.cursor ? { items, cursor: page.cursor } : { items };
   }
 
   // =========================================================================================

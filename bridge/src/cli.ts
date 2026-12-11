@@ -5,10 +5,11 @@ import { parseArgs } from 'node:util';
 import { claudeHooksInstalled, installClaudeHooks, uninstallClaudeHooks } from './adapters/claude/index.js';
 import { awayDescription, fingerprintLines, renderBanner, renderDevices, renderPairing, terminalStyle, type Style } from './banner.js';
 import { Bridge, stopOnSignals } from './bridge.js';
-import { ConfigError, ConfigStore, readConfigFile } from './config.js';
+import { ConfigError, ConfigStore, readConfigFile, validateMachineName } from './config.js';
 import { ControlClient, DaemonNotRunningError, type BridgeStatus, type DeviceSummary } from './control.js';
 import { log } from './log.js';
 import { batonPaths, resolveBatonHome, tildify, type BatonPaths } from './paths.js';
+import { BatonError } from './protocol.js';
 import { buildServiceSpec, installService, serviceStatus, uninstallService } from './service.js';
 import { SocketInUseError } from './unix-socket.js';
 import { BRIDGE_VERSION } from './version.js';
@@ -22,6 +23,7 @@ Usage
   baton status [--json]            is the bridge running? addresses, phones, agents
   baton devices [--json]           list paired phones
   baton devices revoke <id>        unpair a phone and disconnect it
+  baton rename <name>              rename this computer for every phone (--reset: back to the host name)
   baton hooks install [--yes]      let the phone answer permission prompts of terminal sessions
   baton hooks uninstall            remove exactly Baton's hook entries again
   baton hooks status
@@ -282,6 +284,54 @@ export async function revokeOffline(paths: BatonPaths, id: string, client: Pick<
   return !!removed;
 }
 
+// ------------------------------------------------------------------------------- rename
+
+/**
+ * `baton rename` with no bridge answering on the control socket: change config.json directly, then
+ * tell a bridge that started meanwhile (it may have read the old name). Returns the saved name.
+ */
+export async function renameOffline(paths: BatonPaths, raw: string, client: Pick<ControlClient, 'renameMachine'>): Promise<string> {
+  const store = ConfigStore.load(paths.configFile);
+  const name = store.setName(validateMachineName(raw));
+  store.dispose();
+  try {
+    return (await client.renameMachine(raw)).name;
+  } catch (e) {
+    if (!(e instanceof DaemonNotRunningError)) throw e;
+  }
+  return name;
+}
+
+async function cmdRename(args: string[], paths: BatonPaths): Promise<Exit> {
+  const { values, positionals } = parse(args, { reset: { type: 'boolean' }, json: { type: 'boolean' } });
+  const st = terminalStyle();
+  if (values.reset && positionals.length) throw new UsageError('Give a new name or --reset, not both');
+  if (!values.reset && positionals.length === 0) throw new UsageError('Usage: baton rename <name>   (or baton rename --reset for the host name)');
+  const raw = values.reset ? '' : positionals.join(' ');
+  try {
+    validateMachineName(raw);
+  } catch (e) {
+    if (e instanceof BatonError) throw new UsageError(e.message);
+    throw e;
+  }
+  const client = controlClient(paths);
+  let name: string;
+  let running = true;
+  try {
+    name = (await client.renameMachine(raw)).name;
+  } catch (e) {
+    if (!(e instanceof DaemonNotRunningError)) throw e;
+    running = false;
+    name = await renameOffline(paths, raw, client);
+  }
+  if (values.json) out(JSON.stringify({ name, running }, null, 2));
+  else {
+    out(`  ${st.ok('✓')} This computer is now called ${st.bold(name)}`);
+    out(`    ${st.dim(running ? 'Connected phones show the new name now.' : 'Phones see it when the bridge runs again.')}`);
+  }
+  return 0;
+}
+
 // ------------------------------------------------------------------------------- hooks
 
 function hooksExplanation(paths: BatonPaths, st: Style): string {
@@ -464,6 +514,8 @@ export async function main(argv: string[]): Promise<Exit> {
       return cmdStatus(rest, paths);
     case 'devices':
       return cmdDevices(rest, paths);
+    case 'rename':
+      return cmdRename(rest, paths);
     case 'hooks':
       return cmdHooks(rest, paths);
     case 'service':

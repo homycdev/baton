@@ -12,9 +12,11 @@ import com.homycdev.baton.data.protocol.ErrorCodes
 import com.homycdev.baton.data.protocol.FsListResult
 import com.homycdev.baton.data.protocol.ItemKind
 import com.homycdev.baton.data.protocol.MachineInfo
+import com.homycdev.baton.data.protocol.MessageVia
 import com.homycdev.baton.data.protocol.Notice
 import com.homycdev.baton.data.protocol.NoticeKind
 import com.homycdev.baton.data.protocol.NoticeLevel
+import com.homycdev.baton.data.protocol.OrchestrationStatus
 import com.homycdev.baton.data.protocol.Origin
 import com.homycdev.baton.data.protocol.PairingLink
 import com.homycdev.baton.data.protocol.Project
@@ -32,8 +34,11 @@ import com.homycdev.baton.data.protocol.Usage
 import com.homycdev.baton.data.repo.ApprovalEntry
 import com.homycdev.baton.data.repo.BatonException
 import com.homycdev.baton.data.repo.BatonRepository
+import com.homycdev.baton.data.repo.FanOutResult
+import com.homycdev.baton.data.repo.FanOutTarget
 import com.homycdev.baton.data.repo.InboxEntry
 import com.homycdev.baton.data.repo.LinkState
+import com.homycdev.baton.data.repo.MachineNames
 import com.homycdev.baton.data.repo.MachineState
 import com.homycdev.baton.data.repo.PairedMachine
 import com.homycdev.baton.data.repo.RepoEvent
@@ -67,16 +72,15 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import com.homycdev.baton.data.repo.FanOutResult
-import com.homycdev.baton.data.repo.FanOutTarget
 import com.homycdev.baton.data.repo.runFanOut
 
 /** Realistic, animated sample machines/sessions/approvals for first-run demo mode and screenshots. */
 fun demoRepository(scope: CoroutineScope): BatonRepository = DemoRepository(scope)
 
 /**
- * A complete fake [BatonRepository]: three computers, a dozen sessions in every state, live
- * streaming, approvals of every kind and believable reactions to everything the app can do.
+ * A complete fake [BatonRepository]: three computers, sessions in every state, live streaming,
+ * approvals of every kind, an Ultracode workflow, fan-out groups with worktrees, and believable
+ * reactions to everything the app can do.
  *
  * All state lives on one single-threaded dispatcher. The simulation is seeded (same story every
  * time), unhurried, pauses while [setActive] is false and stops when [parentScope] is cancelled.
@@ -147,6 +151,9 @@ internal class DemoRepository(
         var seq = 0
         var turnNo = 0
         var ambientRuns = 0
+
+        /** A workflow the seeded transcript shows mid-run. */
+        var seededWorkflow: SeededWorkflow? = null
     }
 
     private class PendingAsk(
@@ -172,6 +179,7 @@ internal class DemoRepository(
                 rng = Random(seed * 31 + index),
                 prefix = seedSession.slot.name.lowercase().take(3) + "L",
             )
+            sim.seededWorkflow = seedSession.workflow
             sims[sim.key] = sim
             seedSession.pending?.let { spec ->
                 val approval = approvalFrom(sim, spec, seedSession.pendingCreatedAt)
@@ -232,9 +240,14 @@ internal class DemoRepository(
         when {
             s.control == Control.Observed && s.capabilities.nudge -> {
                 latency(220)
-                addItem(sim, ItemKind.System, text = "Note from Baton: $message")
-                if (s.status == SessionStatus.Running) {
-                    sim.queue?.addFirst(Beat.Say("Got your note from Baton (\"${message.take(80)}\"). I'll take it into account."))
+                // Delivered through the agent's cross-session inbox: a user message labelled as coming from Baton.
+                addItem(sim, ItemKind.User, text = message, via = MessageVia.Nudge, from = NUDGE_SENDER)
+                when {
+                    s.status == SessionStatus.Running -> sim.queue?.addFirst(
+                        Beat.Say("Got your note from Baton (\"${message.take(80)}\"). I'll take it into account."),
+                    )
+                    sim.turn == null && (s.status == SessionStatus.Idle || s.status == SessionStatus.Error) ->
+                        launchTurn(sim, stories.nudgeReply(message))
                 }
                 Result.success(Unit)
             }
@@ -246,9 +259,10 @@ internal class DemoRepository(
                 fail(ErrorCodes.NOT_CONTROLLABLE, "Resume this session to send messages.")
             else -> {
                 latency(180)
-                addItem(sim, ItemKind.User, text = message)
+                val busy = s.status == SessionStatus.Running || s.status == SessionStatus.Waiting
+                addItem(sim, ItemKind.User, text = message, via = if (busy) MessageVia.Queued else null)
                 sim.session = sim.session.copy(updatedAt = now())
-                if (s.status == SessionStatus.Running || s.status == SessionStatus.Waiting) {
+                if (busy) {
                     sim.pendingMessages.addLast(message)
                     publishSessions()
                 } else {
@@ -281,10 +295,24 @@ internal class DemoRepository(
         if (info?.available != true) {
             return@withContext fail(ErrorCodes.AGENT_UNAVAILABLE, "${params.agent.displayName} isn't installed on ${machine.displayName}.")
         }
-        latency(700)
+        val effort = params.effort?.trim()?.takeIf { it.isNotEmpty() }
+        if (effort != null && effort !in info.efforts.orEmpty()) {
+            return@withContext fail(ErrorCodes.BAD_REQUEST, "${params.agent.displayName} has no \"$effort\" effort.")
+        }
+        val folder = params.cwd.trimEnd('/').ifEmpty { homeOf(machineId) }
+        val group = params.group?.let { g -> g.copy(index = g.index.coerceAtLeast(0), size = g.size.coerceAtLeast(g.index + 1)) }
+        // PROTOCOL §6: a run of its own in a new git worktree, or bad_request outside a git repository.
+        val worktree = if (params.isolate == "worktree") {
+            val root = demoRepoRoot(machineId, folder)
+                ?: return@withContext fail(ErrorCodes.BAD_REQUEST, "$folder is not a git repository.")
+            demoWorktree(machineId, root, group?.id ?: ids.uuid(), group?.index ?: 0)
+        } else {
+            null
+        }
+        latency(if (worktree != null) 1_100 else 700)
         val native = if (params.agent == Agent.Claude) ids.uuid() else ids.thread()
-        val cwd = params.cwd.trimEnd('/').ifEmpty { homeOf(machineId) }
-        val project = cwd.substringAfterLast('/')
+        val cwd = if (worktree != null) worktree.path + folder.removePrefix(worktree.repoPath) else folder
+        val project = (worktree?.repoPath ?: cwd).substringAfterLast('/')
         val now = now()
         val session = Session(
             id = "${params.agent.wire}:$native",
@@ -293,7 +321,7 @@ internal class DemoRepository(
             title = titleFrom(prompt),
             cwd = cwd,
             projectName = project,
-            gitBranch = branchFor(machineId, cwd),
+            gitBranch = worktree?.branch ?: branchFor(machineId, cwd),
             status = SessionStatus.Running,
             control = Control.Managed,
             origin = Origin.Baton,
@@ -304,8 +332,12 @@ internal class DemoRepository(
             turnStartedAt = now,
             lastActivity = prompt.take(200),
             usage = Usage(inputTokens = 0, outputTokens = 0, costUsd = if (params.agent == Agent.Claude) 0.0 else null, contextPercent = 1.0),
-            capabilities = MANAGED_CAPS,
+            capabilities = managedCaps(params.agent, worktree = worktree != null),
             resumeCommand = resumeCommand(params.agent, native),
+            effort = effort ?: info.defaultEffort ?: DemoAgents.defaultEffort(params.agent),
+            ultracode = if (params.ultracode == true && info.ultracode) true else null,
+            group = group,
+            worktree = worktree,
         )
         val sim = Sim(
             machineId = machineId,
@@ -332,7 +364,23 @@ internal class DemoRepository(
             read = true,
             announce = false,
         )
-        launchTurn(sim, stories.opening(session, prompt), alreadyRunning = true)
+        if (params.agent == Agent.Claude && !demoTrusted(worktree?.repoPath ?: cwd)) {
+            // As the bridge does for a Claude session in a folder Claude Code doesn't trust.
+            addNotice(
+                machineId,
+                Notice(
+                    id = ids.next("n"), kind = NoticeKind.Info, level = NoticeLevel.Warning,
+                    title = "Folder settings not loaded · $project", body = UNTRUSTED_FOLDER_BODY,
+                    sessionId = session.id, ts = now,
+                ),
+            )
+        }
+        val opening = if (group != null) {
+            stories.fanOutRun(session, prompt, fanOutOutcome(group.index, group.size))
+        } else {
+            stories.opening(session, prompt)
+        }
+        launchTurn(sim, opening, alreadyRunning = true)
         Result.success(session)
     }
 
@@ -362,7 +410,7 @@ internal class DemoRepository(
                     turnStartedAt = null,
                     waitingFor = null,
                     pendingApprovals = 0,
-                    capabilities = MANAGED_CAPS,
+                    capabilities = managedCaps(s.agent),
                     resumeCommand = resumeCommand(s.agent, native),
                     mode = s.mode ?: DemoAgents.defaultMode(s.agent),
                 )
@@ -392,7 +440,7 @@ internal class DemoRepository(
                     control = Control.Managed,
                     origin = Origin.Baton,
                     updatedAt = now(),
-                    capabilities = MANAGED_CAPS,
+                    capabilities = managedCaps(s.agent, worktree = s.worktree != null),
                     mode = s.mode ?: DemoAgents.defaultMode(s.agent),
                 )
                 addItem(sim, ItemKind.System, text = "Resumed from Baton")
@@ -417,17 +465,86 @@ internal class DemoRepository(
         Result.success(Unit)
     }
 
-    override suspend fun setEffort(machineId: String, sessionId: String, effort: String): Result<Unit> =
-        Result.failure(BatonException("unsupported", "Changing effort isn't in the demo yet."))
+    override suspend fun setEffort(machineId: String, sessionId: String, effort: String): Result<Unit> = withContext(dispatcher) {
+        val sim = sims[key(machineId, sessionId)] ?: return@withContext notFound()
+        if (!sim.session.capabilities.setEffort) return@withContext notControllable(sim)
+        val level = effort.trim()
+        if (level !in DemoAgents.efforts(sim.session.agent)) {
+            return@withContext fail(ErrorCodes.BAD_REQUEST, "${sim.session.agent.displayName} has no \"$level\" effort.")
+        }
+        latency(200)
+        if (sim.session.effort != level) {
+            sim.session = sim.session.copy(effort = level)
+            addItem(sim, ItemKind.System, text = "Effort set to ${DemoAgents.effortLabel(level)} · applies from the next turn")
+            publishSessions()
+        }
+        Result.success(Unit)
+    }
 
-    override suspend fun setUltracode(machineId: String, sessionId: String, enabled: Boolean): Result<Unit> =
-        Result.failure(BatonException("unsupported", "Ultracode isn't in the demo yet."))
+    override suspend fun setUltracode(machineId: String, sessionId: String, enabled: Boolean): Result<Unit> = withContext(dispatcher) {
+        val sim = sims[key(machineId, sessionId)] ?: return@withContext notFound()
+        if (!sim.session.capabilities.ultracode) {
+            return@withContext if (sim.session.agent == Agent.Codex) {
+                fail(ErrorCodes.UNSUPPORTED, "Ultracode is a Claude feature.")
+            } else {
+                notControllable(sim)
+            }
+        }
+        latency(200)
+        if ((sim.session.ultracode == true) != enabled) {
+            sim.session = sim.session.copy(ultracode = enabled)
+            addItem(
+                sim,
+                ItemKind.System,
+                text = if (enabled) "Ultracode on · Claude splits big tasks across sub-agents from the next turn" else "Ultracode off",
+            )
+            publishSessions()
+        }
+        Result.success(Unit)
+    }
 
-    override suspend fun discardWorktree(machineId: String, sessionId: String, deleteBranch: Boolean): Result<Unit> =
-        Result.failure(BatonException("unsupported", "Demo runs have no worktrees."))
+    override suspend fun discardWorktree(machineId: String, sessionId: String, deleteBranch: Boolean): Result<Unit> = withContext(dispatcher) {
+        val sim = sims[key(machineId, sessionId)] ?: return@withContext notFound()
+        offlineError(machineId)?.let { return@withContext Result.failure(it) }
+        val worktree = sim.session.worktree
+        if (worktree == null || !sim.session.capabilities.discardWorktree) {
+            return@withContext fail(ErrorCodes.BAD_REQUEST, "This session has no worktree to discard.")
+        }
+        latency(900)
+        if (sim.session.status == SessionStatus.Running || sim.session.status == SessionStatus.Waiting) {
+            haltTurn(sim, note = null)
+        }
+        sim.pendingMessages.clear()
+        sim.followUp = null
+        val previous = sim.session
+        sim.session = previous.copy(
+            status = SessionStatus.Ended,
+            control = Control.History,
+            turnStartedAt = null,
+            waitingFor = null,
+            pendingApprovals = 0,
+            updatedAt = now(),
+            worktree = null,
+            capabilities = DISCARDED_CAPS,
+        )
+        addItem(
+            sim,
+            ItemKind.System,
+            text = if (deleteBranch) {
+                "Worktree removed and branch ${worktree.branch} deleted"
+            } else {
+                "Worktree removed · branch ${worktree.branch} kept"
+            },
+        )
+        publishSessions()
+        if (previous.status != SessionStatus.Ended) emit(RepoEvent.SessionStatusChanged(entry(sim), previous))
+        Result.success(Unit)
+    }
 
-    override suspend fun startFanOut(prompt: String, targets: List<FanOutTarget>, isolate: Boolean): Result<FanOutResult> =
-        runFanOut(prompt, targets, isolate) { machineId, params -> startSession(machineId, params) }
+    override suspend fun startFanOut(prompt: String, targets: List<FanOutTarget>, isolate: Boolean): Result<FanOutResult> {
+        val groupId = withContext(dispatcher) { ids.uuid() }
+        return runFanOut(prompt, targets, isolate, newGroupId = { groupId }) { machineId, params -> startSession(machineId, params) }
+    }
 
     override suspend fun setModel(machineId: String, sessionId: String, model: String): Result<Unit> = withContext(dispatcher) {
         val sim = sims[key(machineId, sessionId)] ?: return@withContext notFound()
@@ -460,7 +577,7 @@ internal class DemoRepository(
             waitingFor = null,
             pendingApprovals = 0,
             updatedAt = now(),
-            capabilities = HISTORY_CAPS,
+            capabilities = historyCaps(worktree = sim.session.worktree != null),
         )
         addItem(sim, ItemKind.System, text = "Session stopped from Baton")
         publishSessions()
@@ -509,13 +626,14 @@ internal class DemoRepository(
         val machineSessions = sims.values.filter { it.machineId == machineId }.map { it.session }
         val now = now()
         val projects = demoProjects(machineId).mapIndexed { i, (path, name, agents) ->
-            val here = machineSessions.filter { it.cwd == path }
+            val here = machineSessions.filter { (it.worktree?.repoPath ?: it.cwd) == path }
             Project(
                 path = path,
                 name = name,
                 lastUsed = here.maxOfOrNull { it.updatedAt } ?: (now - (i + 2) * 86_400_000L),
                 agents = (agents + here.map { it.agent.wire }).distinct(),
                 sessionCount = here.size,
+                trusted = demoTrusted(path),
             )
         }
         Result.success(projects.sortedByDescending { it.lastUsed })
@@ -574,15 +692,22 @@ internal class DemoRepository(
     override suspend fun pairManual(host: String, port: Int, code: String, fingerprint: String): Result<PairedMachine> = pairingOff()
 
     override suspend fun renameMachine(machineId: String, name: String): Result<Unit> = withContext(dispatcher) {
-        val clean = name.trim().take(60)
-        if (machineState(machineId) == null) {
-            return@withContext Result.failure(BatonException("not_found", "That computer is no longer paired"))
-        }
-        if (clean.isEmpty()) return@withContext Result.failure(BatonException("bad_request", "Enter a name"))
+        val machine = machineState(machineId)
+            ?: return@withContext fail(ErrorCodes.NOT_FOUND, "That computer isn't paired anymore.")
+        val clean = MachineNames.clean(name)
+        // "" restores the host name, as the bridge does.
+        val newName = clean.ifEmpty { MachineNames.fromHostname(machine.info?.hostname ?: machine.displayName) }
         latency(150)
-        updateMachine(machineId) { it.copy(machine = it.machine.copy(name = clean), info = it.info?.copy(name = clean)) }
-        _inbox.value = _inbox.value.map { if (it.machineId == machineId) it.copy(machineName = clean) else it }
-        Result.success(Unit)
+        if (machine.online) {
+            // machine.rename: the computer takes the name, every phone sees it.
+            updateMachine(machineId) {
+                it.copy(machine = it.machine.copy(name = newName), info = it.info?.copy(name = newName), nameSyncPending = false)
+            }
+        } else {
+            updateMachine(machineId) { it.copy(machine = it.machine.copy(name = newName), nameSyncPending = true) }
+        }
+        _inbox.value = _inbox.value.map { if (it.machineId == machineId) it.copy(machineName = newName) else it }
+        if (machine.online) Result.success(Unit) else fail(BatonException.SAVED_ON_PHONE, MachineNames.SAVED_ON_PHONE_MESSAGE)
     }
 
     override suspend fun forgetMachine(machineId: String) = withContext(dispatcher) {
@@ -644,6 +769,9 @@ internal class DemoRepository(
             when (slot) {
                 Slot.Haptics, Slot.Onboarding, Slot.Temporal, Slot.Offline ->
                     launchTurn(sim, stories.continuation(slot, sim.session), alreadyRunning = true)
+                Slot.Ultracode -> sim.seededWorkflow?.let { seeded ->
+                    launchTurn(sim, stories.ultracodeContinuation(sim.session, seeded), alreadyRunning = true)
+                }
                 Slot.Roadmap -> scope.launch {
                     pace(ROADMAP_ANSWER_MS)
                     if (sim.session.status == SessionStatus.Waiting && sim.turn == null && sims[sim.key] === sim) {
@@ -708,11 +836,12 @@ internal class DemoRepository(
             origin = Origin.Cli,
             model = "gpt-5.5-codex",
             mode = "on-request",
+            effort = DemoAgents.defaultEffort(Agent.Codex),
             createdAt = now,
             updatedAt = now,
             turnStartedAt = now,
             usage = Usage(inputTokens = 0, outputTokens = 0, contextPercent = 1.0),
-            capabilities = MANAGED_CAPS,
+            capabilities = managedCaps(Agent.Codex),
             resumeCommand = resumeCommand(Agent.Codex, native),
         )
         val sim = Sim(DemoIds.DEVBOX, session, mutableListOf(), emptyList(), false, null, Random(rng.nextLong()), native.take(4) + "L")
@@ -820,8 +949,48 @@ internal class DemoRepository(
                 publishSessions()
             }
             is Beat.Expect -> sim.followUp = beat.handler
+            is Beat.Orchestrate -> orchestrate(sim, beat)
             is Beat.Fail -> Unit // handled by the turn loop
         }
+    }
+
+    /**
+     * Plays a workflow: the 'workflow' item's orchestration follows the script, step by step, and the session's last
+     * activity follows the busiest agent. Script moments get the real time they happened (the story can pause).
+     */
+    private suspend fun orchestrate(sim: Sim, beat: Beat.Orchestrate) {
+        val script = beat.script
+        val startedAt = beat.startedAt ?: now()
+        val happened = HashMap<Long, Long>()
+        val timeOf = { offset: Long -> happened[offset] ?: (startedAt + offset) }
+        var elapsed = beat.fromMs.coerceIn(0, script.durationMs)
+        val itemId = beat.itemId?.takeIf { id -> sim.items.any { it.id == id } }
+            ?: addItem(sim, ItemKind.Tool, tool = Tools(sim.session.agent).workflow(beat.title, script.at(elapsed, timeOf), ToolStatus.Running)).id
+        sim.session = sim.session.copy(lastActivity = script.headline(elapsed))
+        publishSessions()
+        for (point in script.changePoints) {
+            if (point <= elapsed) continue
+            pace(point - elapsed)
+            elapsed = point
+            happened[point] = now()
+            val orchestration = script.at(elapsed, timeOf)
+            updateItem(sim, itemId) { item -> item.copy(tool = item.tool?.copy(orchestration = orchestration)) }
+            sim.session = sim.session.copy(lastActivity = script.headline(elapsed))
+            publishSessions()
+        }
+        val final = script.at(script.durationMs, timeOf)
+        updateItem(sim, itemId) { item ->
+            item.copy(
+                tool = item.tool?.copy(
+                    status = if (final.status == OrchestrationStatus.Failed) ToolStatus.Error else ToolStatus.Ok,
+                    output = script.summary,
+                    durationMs = (final.endedAt ?: now()) - (final.startedAt ?: startedAt),
+                    orchestration = final,
+                ),
+            )
+        }
+        addUsage(sim, input = (script.agents.sumOf { it.tokens } / 20).toInt(), output = 900)
+        publishSessions()
     }
 
     private suspend fun think(sim: Sim, beat: Beat.Think) {
@@ -855,13 +1024,21 @@ internal class DemoRepository(
     }
 
     private suspend fun use(sim: Sim, tool: ToolCall, ms: Long) {
-        val item = addItem(sim, ItemKind.Tool, tool = tool.copy(status = ToolStatus.Running, output = null, exitCode = null, durationMs = null))
+        val started = now()
+        val running = tool.copy(
+            status = ToolStatus.Running,
+            output = null,
+            exitCode = null,
+            durationMs = null,
+            orchestration = tool.orchestration?.retimed(started, endedAt = null),
+        )
+        val item = addItem(sim, ItemKind.Tool, tool = running)
         sim.session = sim.session.copy(lastActivity = tool.title.take(200))
         publishSessions()
-        runTool(sim, item.id, tool, ms)
+        runTool(sim, item.id, tool, ms, started)
     }
 
-    private suspend fun runTool(sim: Sim, itemId: String, tool: ToolCall, ms: Long) {
+    private suspend fun runTool(sim: Sim, itemId: String, tool: ToolCall, ms: Long, started: Long = now()) {
         val output = tool.output
         val lines = output?.lines().orEmpty()
         if (tool.kind == ToolKind.Shell && lines.size > 2) {
@@ -877,7 +1054,8 @@ internal class DemoRepository(
         } else {
             pace(ms)
         }
-        updateItem(sim, itemId) { it.copy(tool = tool.copy(durationMs = ms)) }
+        val finished = tool.copy(durationMs = ms, orchestration = tool.orchestration?.retimed(started, endedAt = now()))
+        updateItem(sim, itemId) { it.copy(tool = finished) }
         addUsage(sim, input = 600 + (output?.length ?: 200) / 3)
         publishSessions()
     }
@@ -1064,10 +1242,17 @@ internal class DemoRepository(
             .map { it.key }
             .forEach { resolve(it, Answer("cancelled", by = "cancelled")) }
         settleStreaming(sim)
+        val stoppedAt = now()
         sim.items.replaceAll { item ->
             val tool = item.tool
             if (tool != null && (tool.status == ToolStatus.Running || tool.status == ToolStatus.Pending)) {
-                item.copy(tool = tool.copy(status = ToolStatus.Error, output = listOfNotNull(tool.output, "Interrupted").joinToString("\n")))
+                item.copy(
+                    tool = tool.copy(
+                        status = ToolStatus.Error,
+                        output = listOfNotNull(tool.output, "Interrupted").joinToString("\n"),
+                        orchestration = tool.orchestration?.cancelled(stoppedAt),
+                    ),
+                )
             } else {
                 item
             }
@@ -1127,6 +1312,8 @@ internal class DemoRepository(
         text: String? = null,
         tool: ToolCall? = null,
         streaming: Boolean? = null,
+        via: MessageVia? = null,
+        from: String? = null,
     ): TranscriptItem {
         val item = TranscriptItem(
             id = "${sim.prefix}${(++sim.seq).toString().padStart(3, '0')}",
@@ -1136,6 +1323,8 @@ internal class DemoRepository(
             streaming = streaming,
             tool = tool,
             turnId = if (sim.turn != null) "${sim.prefix}t${sim.turnNo}" else null,
+            via = via,
+            from = from,
         )
         sim.items += item
         publishTranscript(sim)
@@ -1320,6 +1509,14 @@ internal class DemoRepository(
     companion object {
         const val DEFAULT_SEED = 7L
         const val PAIRING_OFF_MESSAGE = "Pairing is off in demo mode. Turn off the demo in Settings to pair your own computer."
+
+        /** Who nudges come from (the bridge's sender name). */
+        const val NUDGE_SENDER = "Baton"
+
+        /** The bridge's notice for a Claude session started in a folder Claude Code doesn't trust. */
+        const val UNTRUSTED_FOLDER_BODY =
+            "This folder isn't trusted in Claude Code on this computer, so its own .claude settings (hooks, permission rules, " +
+                "environment, CLAUDE.md) were not loaded. Open the folder in Claude Code on the computer and trust it to use them."
 
         private val log: Logger = Logger.getLogger("BatonDemo")
         private val TOKEN = Regex("\\S+\\s*")

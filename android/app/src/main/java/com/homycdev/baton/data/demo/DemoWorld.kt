@@ -12,36 +12,45 @@ import com.homycdev.baton.data.protocol.FsEntry
 import com.homycdev.baton.data.protocol.ItemKind
 import com.homycdev.baton.data.protocol.MachineAgents
 import com.homycdev.baton.data.protocol.MachineInfo
+import com.homycdev.baton.data.protocol.MessageVia
 import com.homycdev.baton.data.protocol.ModeOption
 import com.homycdev.baton.data.protocol.ModelOption
 import com.homycdev.baton.data.protocol.Notice
 import com.homycdev.baton.data.protocol.NoticeKind
 import com.homycdev.baton.data.protocol.NoticeLevel
+import com.homycdev.baton.data.protocol.Orchestration
 import com.homycdev.baton.data.protocol.Origin
 import com.homycdev.baton.data.protocol.OsKind
 import com.homycdev.baton.data.protocol.QuestionOption
 import com.homycdev.baton.data.protocol.Risk
 import com.homycdev.baton.data.protocol.Session
 import com.homycdev.baton.data.protocol.SessionCapabilities
+import com.homycdev.baton.data.protocol.SessionGroup
 import com.homycdev.baton.data.protocol.SessionProgress
 import com.homycdev.baton.data.protocol.SessionStatus
 import com.homycdev.baton.data.protocol.ToolCall
 import com.homycdev.baton.data.protocol.ToolStatus
 import com.homycdev.baton.data.protocol.TranscriptItem
 import com.homycdev.baton.data.protocol.Usage
+import com.homycdev.baton.data.protocol.Worktree
+import com.homycdev.baton.data.repo.DiffStats
 import com.homycdev.baton.data.repo.LinkState
 import com.homycdev.baton.data.repo.MachineState
 import com.homycdev.baton.data.repo.PairedMachine
 import kotlin.random.Random
 
 /*
- * The demo's starting world: three computers, a dozen sessions in every state with transcripts
- * that exercise every item and tool kind, three pending approvals and a few inbox notices.
+ * The demo's starting world: three computers, sessions in every state with transcripts that exercise
+ * every item and tool kind (an Ultracode workflow mid-run, a nudge and a queued message, a finished
+ * fan-out group of three runs), three pending approvals and a few inbox notices.
  * Content is fictional (user "alex"); ids derive from the seed so the world is reproducible.
  */
 
 /** Story slots: which live continuation belongs to which seeded session. */
-internal enum class Slot { Haptics, Auth, Checkout, Release, Onboarding, Roadmap, Temporal, Staging, Cache, CiCache, WatchFace, Offline }
+internal enum class Slot {
+    Haptics, Auth, Checkout, Release, Onboarding, Roadmap, Temporal, Staging, Cache, CiCache, WatchFace, Offline,
+    Ultracode, SearchDeep, SearchQuick, SearchFailed,
+}
 
 internal data class SessionSeed(
     val slot: Slot,
@@ -57,6 +66,8 @@ internal data class SessionSeed(
     val pendingTool: ToolCall? = null,
     val pendingToolItemId: String? = null,
     val pendingCreatedAt: Long = 0,
+    /** A workflow the transcript shows mid-run (continued live). */
+    val workflow: SeededWorkflow? = null,
 )
 
 internal data class InboxSeed(val machineId: String, val notice: Notice, val read: Boolean)
@@ -93,12 +104,17 @@ internal object DemoAgents {
         ModeOption("never", "Full auto", "Never ask. Full access"),
     )
 
+    val claudeEfforts = listOf("low", "medium", "high", "xhigh", "max")
+    val codexEfforts = listOf("low", "medium", "high", "xhigh")
+
     fun claude(version: String) = AgentInfo(
         available = true,
         version = version,
         models = claudeModels,
         modes = claudeModes,
-        efforts = listOf("low", "medium", "high", "xhigh", "max"),
+        efforts = claudeEfforts,
+        defaultEffort = "high",
+        ultracode = true,
     )
 
     fun codex(version: String) = AgentInfo(
@@ -106,21 +122,41 @@ internal object DemoAgents {
         version = version,
         models = codexModels,
         modes = codexModes,
-        efforts = listOf("low", "medium", "high", "xhigh"),
+        efforts = codexEfforts,
+        defaultEffort = "medium",
     )
 
     fun defaultModel(agent: Agent): String = if (agent == Agent.Claude) "opus-5.5" else "gpt-5.5-codex"
     fun defaultMode(agent: Agent): String = if (agent == Agent.Claude) "default" else "on-request"
+    fun defaultEffort(agent: Agent): String = if (agent == Agent.Claude) "high" else "medium"
     fun models(agent: Agent) = if (agent == Agent.Claude) claudeModels else codexModels
     fun modes(agent: Agent) = if (agent == Agent.Claude) claudeModes else codexModes
+    fun efforts(agent: Agent) = if (agent == Agent.Claude) claudeEfforts else codexEfforts
+
+    /** "xhigh" → "Extra high". */
+    fun effortLabel(effort: String): String = when (effort) {
+        "xhigh" -> "Extra high"
+        else -> effort.replaceFirstChar { it.uppercase() }
+    }
 }
 
-internal val MANAGED_CAPS = SessionCapabilities(
+private val MANAGED_BASE_CAPS = SessionCapabilities(
     send = true, interrupt = true, setMode = true, setModel = true, takeover = false, rename = true, stop = true, nudge = false,
+    setEffort = true,
 )
+
+/** Sessions Baton runs: effort for both agents, Ultracode for Claude, discard for fan-out runs with a worktree. */
+internal fun managedCaps(agent: Agent, worktree: Boolean = false): SessionCapabilities =
+    MANAGED_BASE_CAPS.copy(ultracode = agent == Agent.Claude, discardWorktree = worktree)
+
 internal val OBSERVED_CLI_CAPS = SessionCapabilities(send = true, takeover = true, rename = true, nudge = true)
 internal val VIEW_ONLY_CAPS = SessionCapabilities()
 internal val HISTORY_CAPS = SessionCapabilities(takeover = true, rename = true)
+
+internal fun historyCaps(worktree: Boolean = false): SessionCapabilities = HISTORY_CAPS.copy(discardWorktree = worktree)
+
+/** A fan-out run whose worktree was discarded: its folder is gone, so it can't be resumed. */
+internal val DISCARDED_CAPS = SessionCapabilities(rename = true)
 
 internal fun resumeCommand(agent: Agent, nativeId: String): String =
     if (agent == Agent.Claude) "claude --resume $nativeId" else "codex resume $nativeId"
@@ -153,12 +189,29 @@ internal class TranscriptBuilder(private val prefix: String, private val agent: 
     val items = mutableListOf<TranscriptItem>()
 
     private fun id() = "$prefix-${(++n).toString().padStart(3, '0')}"
-    private fun add(kind: ItemKind, text: String? = null, tool: ToolCall? = null, gapMs: Long): TranscriptItem {
+    private fun add(
+        kind: ItemKind,
+        text: String? = null,
+        tool: ToolCall? = null,
+        gapMs: Long,
+        via: MessageVia? = null,
+        from: String? = null,
+    ): TranscriptItem {
         ts += gapMs
-        return TranscriptItem(id = id(), kind = kind, ts = ts, text = text, tool = tool, turnId = "$prefix-t$turn").also(items::add)
+        return TranscriptItem(id = id(), kind = kind, ts = ts, text = text, tool = tool, turnId = "$prefix-t$turn", via = via, from = from)
+            .also(items::add)
     }
 
     fun user(text: String, gapMs: Long = 40_000) { turn++; add(ItemKind.User, text = text, gapMs = gapMs) }
+
+    /** A note sent from Baton into a session running elsewhere (a nudge); it starts a turn like a prompt. */
+    fun nudge(text: String, from: String = "Baton", gapMs: Long = 30_000) {
+        turn++
+        add(ItemKind.User, text = text, gapMs = gapMs, via = MessageVia.Nudge, from = from)
+    }
+
+    /** A message sent while the agent was busy; it reaches the agent mid-turn. */
+    fun queued(text: String, gapMs: Long = 2_000) = add(ItemKind.User, text = text, gapMs = gapMs, via = MessageVia.Queued)
     fun think(text: String) = add(ItemKind.Reasoning, text = text, gapMs = 3_000)
     fun say(text: String) = add(ItemKind.Assistant, text = text.trimIndent(), gapMs = 6_000)
     fun system(text: String) = add(ItemKind.System, text = text, gapMs = 1_000)
@@ -171,10 +224,30 @@ internal class TranscriptBuilder(private val prefix: String, private val agent: 
     fun read(path: String, excerpt: String) = tool(tools.read(path, excerpt.trimIndent()), 300)
     fun search(pattern: String, output: String, scope: String = ".") = tool(tools.search(pattern, output.trimIndent(), scope), 400)
     fun web(title: String, input: String, output: String, fetch: Boolean = true) = tool(tools.web(title, input, output.trimIndent(), fetch), 2_600)
-    fun task(title: String, prompt: String, output: String) = tool(tools.task(title, prompt, output.trimIndent()), 24_000)
+    /** A sub-agent that ran for [ms]; [activity] is the last thing it did. */
+    fun task(description: String, prompt: String, output: String, activity: String, tokens: Long = 16_000, ms: Long = 24_000): TranscriptItem {
+        val end = ts + ms + 1_200
+        val run = subAgentRun(description, label = "Explore", activity = activity, tokens = tokens, startedAt = end - ms, endedAt = end)
+        return tool(tools.task(description, prompt, output.trimIndent(), run), ms)
+    }
+
+    /** A workflow that started at [at] (epoch ms) and is still running, shown as [orchestration]. */
+    fun workflow(title: String, orchestration: Orchestration, at: Long): TranscriptItem {
+        ts = maxOf(ts, at)
+        return TranscriptItem(
+            id = id(), kind = ItemKind.Tool, ts = ts,
+            tool = tools.workflow(title, orchestration, ToolStatus.Running),
+            turnId = "$prefix-t$turn",
+        ).also(items::add)
+    }
     fun mcp(name: String, title: String, input: String, output: String) = tool(tools.mcp(name, title, input.trimIndent(), output.trimIndent()), 1_900)
     fun plan(title: String, markdown: String) = tool(tools.plan(title, markdown.trimIndent()), 200)
     fun todos(steps: List<String>, done: Int) = tool(tools.todos(checklist(steps, done)), 100)
+
+    /** Time passes without a visible step (the agent thinking, a long build). */
+    fun pause(ms: Long) {
+        ts += ms
+    }
 
     /** A tool waiting for approval: shown as pending, no output yet. */
     fun pendingTool(call: ToolCall): TranscriptItem = add(
@@ -285,7 +358,8 @@ internal class DemoWorld(private val now: Long, seed: Long) {
     val sessions: List<SessionSeed> = listOf(
         haptics(), auth(), checkout(), release(), onboarding(), roadmap(),
         temporal(), staging(), cache(), ciCache(), watchFace(), offline(),
-    )
+        ultracode(),
+    ) + searchRuns()
 
     val inbox: List<InboxSeed> by lazy {
         fun find(slot: Slot) = sessions.first { it.slot == slot }
@@ -455,8 +529,9 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             """,
             ms = 38_000,
         )
+        b.queued("Also keep the status channel silent, it shouldn't buzz for Live Updates.")
         b.todos(steps, 2)
-        b.say("Effects build on every API level now: rich effects on Android 15+, waveforms below. Next, each channel picks its signature when it's created.")
+        b.say("Effects build on every API level now: rich effects on Android 15+, waveforms below. Next, each channel picks its signature when it's created, and the status channel stays silent as you asked.")
         b.read(
             "app/src/main/java/com/homycdev/baton/system/Notifications.kt",
             """
@@ -475,11 +550,11 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Wire haptics into notifications",
             cwd = "${DemoIds.STUDIO_HOME}/code/baton", projectName = "baton", gitBranch = "feat/live-haptics",
             status = SessionStatus.Running, control = Control.Managed, origin = Origin.Baton,
-            model = "opus-5.5", mode = "acceptEdits",
+            model = "opus-5.5", mode = "acceptEdits", effort = "high",
             createdAt = start, updatedAt = ago(0.4), turnStartedAt = ago(4.2),
             lastActivity = "Read app/src/main/java/com/homycdev/baton/system/Notifications.kt",
             usage = Usage(inputTokens = 182_400, outputTokens = 9_850, costUsd = 1.84, contextPercent = 38.0),
-            capabilities = MANAGED_CAPS,
+            capabilities = managedCaps(Agent.Claude),
             resumeCommand = resumeCommand(Agent.Claude, native),
             progress = SessionProgress(done = 2, total = 7, current = "Give each channel its haptic signature"),
         )
@@ -585,12 +660,12 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Harden auth middleware",
             cwd = "${DemoIds.STUDIO_HOME}/code/storefront", projectName = "storefront", gitBranch = "refactor/auth",
             status = SessionStatus.Waiting, control = Control.Managed, origin = Origin.Baton,
-            model = "opus-5.5", mode = "default",
+            model = "opus-5.5", mode = "default", effort = "high",
             createdAt = start, updatedAt = ago(3.0), turnStartedAt = ago(6.5),
             lastActivity = "Edit src/middleware/auth.ts",
             pendingApprovals = 1,
             usage = Usage(inputTokens = 64_200, outputTokens = 3_120, costUsd = 0.71, contextPercent = 22.0),
-            capabilities = MANAGED_CAPS,
+            capabilities = managedCaps(Agent.Claude),
             resumeCommand = resumeCommand(Agent.Claude, native),
             waitingFor = "approval to edit auth.ts",
         )
@@ -671,11 +746,11 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Fix flaky checkout test",
             cwd = "${DemoIds.STUDIO_HOME}/code/storefront", projectName = "storefront", gitBranch = "fix/checkout-flake",
             status = SessionStatus.Error, control = Control.Managed, origin = Origin.Baton,
-            model = "gpt-5.5-codex", mode = "on-request",
+            model = "gpt-5.5-codex", mode = "on-request", effort = "medium",
             createdAt = start, updatedAt = ago(52.0),
             lastActivity = "stream disconnected before completion: request timed out",
             usage = Usage(inputTokens = 241_000, outputTokens = 12_400, contextPercent = 61.0),
-            capabilities = MANAGED_CAPS,
+            capabilities = managedCaps(Agent.Codex),
             resumeCommand = resumeCommand(Agent.Codex, native),
         )
         return SessionSeed(Slot.Checkout, DemoIds.STUDIO, session, b.items.toList(), unread = true)
@@ -766,11 +841,11 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Release notes for 0.9",
             cwd = "${DemoIds.STUDIO_HOME}/code/baton", projectName = "baton", gitBranch = "main",
             status = SessionStatus.Idle, control = Control.Managed, origin = Origin.Baton,
-            model = "sonnet-5.5", mode = "default",
+            model = "sonnet-5.5", mode = "default", effort = "medium",
             createdAt = start, updatedAt = ago(14.0),
             lastActivity = "Release notes are ready in CHANGELOG.md: 14 changes, 3 highlights.",
             usage = Usage(inputTokens = 38_900, outputTokens = 2_240, costUsd = 0.19, contextPercent = 12.0),
-            capabilities = MANAGED_CAPS,
+            capabilities = managedCaps(Agent.Claude),
             resumeCommand = resumeCommand(Agent.Claude, native),
         )
         return SessionSeed(Slot.Release, DemoIds.STUDIO, session, b.items.toList(), unread = true)
@@ -808,7 +883,9 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             """,
         )
         b.say("Shorter and friendlier, all under 12 words. Step 4 now says what you get rather than what happened.")
-        b.user("nice. now the FAQ on the pricing page, same tone", gapMs = 240_000)
+        b.nudge("Keep the tone warm but not cute: no exclamation marks anywhere on the site.", gapMs = 90_000)
+        b.say("Noted: warm, plain, no exclamation marks. The onboarding steps already have none; I'll keep it that way on the other pages.")
+        b.user("nice. now the FAQ on the pricing page, same tone", gapMs = 150_000)
         b.read(
             "src/content/pricing-faq.mdx",
             """
@@ -823,7 +900,7 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Polish onboarding copy",
             cwd = "${DemoIds.STUDIO_HOME}/code/landing", projectName = "landing", gitBranch = "copy/onboarding",
             status = SessionStatus.Running, control = Control.Observed, origin = Origin.Cli,
-            model = "sonnet-5.5", mode = "acceptEdits",
+            model = "sonnet-5.5", mode = "acceptEdits", effort = "high",
             createdAt = start, updatedAt = ago(1.0), turnStartedAt = ago(1.6),
             lastActivity = "Read src/content/pricing-faq.mdx",
             usage = Usage(inputTokens = 21_300, outputTokens = 1_480, costUsd = 0.11, contextPercent = 9.0),
@@ -868,7 +945,7 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Q1 roadmap summary",
             cwd = "${DemoIds.STUDIO_HOME}/notes", projectName = "notes",
             status = SessionStatus.Waiting, control = Control.Observed, origin = Origin.Desktop,
-            model = "opus-5.5", mode = "default",
+            model = "opus-5.5", mode = "default", effort = "high",
             createdAt = start, updatedAt = ago(2.0),
             lastActivity = "Quick check before I write it: calendar Q1 or fiscal Q1?",
             usage = Usage(inputTokens = 18_200, outputTokens = 610, costUsd = 0.21, contextPercent = 7.0),
@@ -953,11 +1030,11 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Migrate billing jobs to Temporal",
             cwd = "${DemoIds.DEVBOX_HOME}/billing-svc", projectName = "billing-svc", gitBranch = "feat/temporal",
             status = SessionStatus.Running, control = Control.Managed, origin = Origin.Cli,
-            model = "gpt-5.5-codex", mode = "on-request",
+            model = "gpt-5.5-codex", mode = "on-request", effort = "high",
             createdAt = start, updatedAt = ago(0.8), turnStartedAt = ago(7.0),
             lastActivity = "Edit src/jobs/index.ts",
             usage = Usage(inputTokens = 133_000, outputTokens = 7_900, contextPercent = 44.0),
-            capabilities = MANAGED_CAPS,
+            capabilities = managedCaps(Agent.Codex),
             resumeCommand = resumeCommand(Agent.Codex, native),
             progress = SessionProgress(done = 1, total = steps.size, current = steps[1]),
         )
@@ -1009,6 +1086,8 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             coredns rolled out 1.12.0 today at 09:12 (revision 7). The two api pods that fail are
             26 h old, so they predate it; the healthy pod (m4t9n) started at 11:30.
             """,
+            activity = "Run kubectl rollout history deployment/coredns -n kube-system",
+            tokens = 11_800,
         )
         b.think("Only the two old pods fail DNS lookups. Restarting them is enough; the deployment will replace them with fresh resolvers.")
         b.say(
@@ -1038,12 +1117,12 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Investigate 502s on staging",
             cwd = "${DemoIds.DEVBOX_HOME}/infra", projectName = "infra", gitBranch = "main",
             status = SessionStatus.Waiting, control = Control.Managed, origin = Origin.Baton,
-            model = "opus-5.5", mode = "default",
+            model = "opus-5.5", mode = "default", effort = "xhigh",
             createdAt = start, updatedAt = ago(1.5), turnStartedAt = ago(9.0),
             lastActivity = "kubectl delete pod -l app=api -n staging",
             pendingApprovals = 1,
             usage = Usage(inputTokens = 57_800, outputTokens = 2_950, costUsd = 0.66, contextPercent = 19.0),
-            capabilities = MANAGED_CAPS,
+            capabilities = managedCaps(Agent.Claude),
             resumeCommand = resumeCommand(Agent.Claude, native),
             waitingFor = "approval to run kubectl",
         )
@@ -1102,12 +1181,12 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Cache layer design",
             cwd = "${DemoIds.DEVBOX_HOME}/billing-svc", projectName = "billing-svc", gitBranch = "design/cache",
             status = SessionStatus.Waiting, control = Control.Managed, origin = Origin.Baton,
-            model = "opus-5.5", mode = "default",
+            model = "opus-5.5", mode = "default", effort = "max",
             createdAt = start, updatedAt = ago(5.0), turnStartedAt = ago(7.5),
             lastActivity = "Two decisions shape the design, so I'm asking before I write it up.",
             pendingApprovals = 1,
             usage = Usage(inputTokens = 29_600, outputTokens = 1_340, costUsd = 0.33, contextPercent = 10.0),
-            capabilities = MANAGED_CAPS,
+            capabilities = managedCaps(Agent.Claude),
             resumeCommand = resumeCommand(Agent.Claude, native),
             waitingFor = "your answers to 2 questions",
         )
@@ -1204,7 +1283,7 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Set up CI cache",
             cwd = "${DemoIds.DEVBOX_HOME}/ci-templates", projectName = "ci-templates", gitBranch = "main",
             status = SessionStatus.Ended, control = Control.History, origin = Origin.Cli,
-            model = "gpt-5.5-codex", mode = "on-request",
+            model = "gpt-5.5-codex", mode = "on-request", effort = "medium",
             createdAt = start, updatedAt = ago(60.0 * 26),
             lastActivity = "CI cache hit rate is now 92% on the sample pipeline.",
             usage = Usage(inputTokens = 44_100, outputTokens = 2_010, contextPercent = 15.0),
@@ -1241,7 +1320,7 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Watch face prototype",
             cwd = "${DemoIds.STUDIO_HOME}/code/pulse-watch", projectName = "pulse-watch", gitBranch = "proto/face",
             status = SessionStatus.Ended, control = Control.History, origin = Origin.Cli,
-            model = "gpt-5.5", mode = "on-request",
+            model = "gpt-5.5", mode = "on-request", effort = "low",
             createdAt = start, updatedAt = ago(60.0 * 71.3),
             lastActivity = "Added a first RingFace: the ring fills with working agents.",
             usage = Usage(inputTokens = 12_800, outputTokens = 940, contextPercent = 5.0),
@@ -1275,14 +1354,336 @@ internal class DemoWorld(private val now: Long, seed: Long) {
             title = "Offline mode plan",
             cwd = "${DemoIds.STUDIO_HOME}/code/baton", projectName = "baton", gitBranch = "feat/offline",
             status = SessionStatus.Running, control = Control.Managed, origin = Origin.Baton,
-            model = "opus-5.5", mode = "plan",
+            model = "opus-5.5", mode = "plan", effort = "high",
             createdAt = start, updatedAt = ago(2.4), turnStartedAt = ago(2.6),
             lastActivity = "Search \"reconnect\"",
             usage = Usage(inputTokens = 9_700, outputTokens = 380, costUsd = 0.09, contextPercent = 4.0),
-            capabilities = MANAGED_CAPS,
+            capabilities = managedCaps(Agent.Claude),
             resumeCommand = resumeCommand(Agent.Claude, native),
         )
         return SessionSeed(Slot.Offline, DemoIds.STUDIO, session, b.items.toList())
+    }
+
+    private fun ultracode(): SessionSeed {
+        val native = ids.uuid()
+        val id = sessionId(Agent.Claude, native)
+        val script = DemoWorkflows.designTokens
+        val elapsed = DemoWorkflows.DESIGN_TOKENS_SEEDED_MS
+        val workflowStart = now - elapsed
+        val start = workflowStart - 44_000
+        val b = TranscriptBuilder("ult", Agent.Claude, start)
+        b.user(
+            "Move storefront off hard-coded colors and spacing onto the design tokens in packages/tokens. It touches most of the app, so split the work up.",
+            gapMs = 0,
+        )
+        b.think("About sixty files use literal hex colors or pixel values. Splitting by area lets agents work in parallel without touching the same files.")
+        b.task(
+            "Map the current theme setup",
+            "Find where colors, spacing and type are defined today and how packages/tokens is consumed.",
+            """
+            packages/tokens defines 23 tokens as CSS variables; only the header uses them so far.
+            61 files still hard-code hex colors and 38 places use raw pixel spacing.
+            The Playwright "visual" project has 50 baseline screenshots to compare against.
+            """,
+            activity = "Read packages/tokens/src/index.ts",
+            tokens = 14_200,
+            ms = 21_000,
+        )
+        b.say(
+            """
+            A good fit for a workflow, in three phases:
+
+            1. **Inventory**: two agents list every hard-coded color and spacing value.
+            2. **Migrate**: three agents replace them in parallel, one area each (checkout, account, shared components), so no two touch the same file.
+            3. **Verify**: one agent builds and compares the visual baselines.
+            """,
+        )
+        val title = "Workflow: ${script.name}"
+        val item = b.workflow(title, script.at(elapsed) { offset -> workflowStart + offset }, at = workflowStart)
+        val session = Session(
+            id = id, agent = Agent.Claude, nativeId = native,
+            title = "Move storefront to design tokens",
+            cwd = "${DemoIds.STUDIO_HOME}/code/storefront", projectName = "storefront", gitBranch = "chore/design-tokens",
+            status = SessionStatus.Running, control = Control.Managed, origin = Origin.Baton,
+            model = "opus-5.5", mode = "acceptEdits", effort = "xhigh", ultracode = true,
+            createdAt = start, updatedAt = ago(0.3), turnStartedAt = start,
+            lastActivity = script.headline(elapsed),
+            usage = Usage(inputTokens = 96_400, outputTokens = 4_900, costUsd = 1.12, contextPercent = 17.0),
+            capabilities = managedCaps(Agent.Claude),
+            resumeCommand = resumeCommand(Agent.Claude, native),
+        )
+        return SessionSeed(
+            Slot.Ultracode, DemoIds.STUDIO, session, b.items.toList(),
+            workflow = SeededWorkflow(item.id, title, script, elapsed, workflowStart),
+        )
+    }
+
+    /** A finished fan-out: one prompt on three agents in their own worktrees, with different results to compare. */
+    private fun searchRuns(): List<SessionSeed> {
+        val groupId = ids.uuid()
+        val repo = "${DemoIds.STUDIO_HOME}/code/storefront"
+        val prompt = "Make product search faster\n/api/search takes about 900 ms on a cold cache. Keep the results exactly the same."
+        val group = { index: Int -> SessionGroup(id = groupId, label = "Make product search faster", index = index, size = 3) }
+        val created = ago(48.0)
+        val bench = "npx autocannon -c 10 -d 10 \"http://localhost:3000/api/search?q=running+shoes\""
+        val excerpt = """
+            12  export async function searchProducts(q: string, page = 1) {
+            13    const rows = await db.query(
+            14      `SELECT id, name, price FROM products
+            15       WHERE name ILIKE '%' || $1 || '%' OR description ILIKE '%' || $1 || '%'
+            16       ORDER BY popularity DESC LIMIT 24 OFFSET $2`, [q, (page - 1) * 24]);
+            17    const facets = await countFacets(q);
+            18    return { rows, facets };
+            19  }
+            """
+        val testsPass = """
+             ✓ test/search/query.test.ts (9 tests) 412ms
+             ✓ test/search/facets.test.ts (5 tests) 88ms
+
+             Test Files  2 passed (2)
+                  Tests  14 passed (14)
+            """
+        fun run(
+            index: Int,
+            agent: Agent,
+            native: String,
+            model: String,
+            effort: String,
+            b: TranscriptBuilder,
+            failed: Boolean,
+            usage: Usage,
+        ): Session {
+            val worktree = demoWorktree(DemoIds.STUDIO, repo, groupId, index)
+            val last = b.items.last()
+            return Session(
+                id = sessionId(agent, native), agent = agent, nativeId = native,
+                title = "Make product search faster",
+                cwd = worktree.path, projectName = "storefront", gitBranch = worktree.branch,
+                status = if (failed) SessionStatus.Error else SessionStatus.Idle,
+                control = Control.Managed, origin = Origin.Baton,
+                model = model, mode = if (agent == Agent.Claude) "acceptEdits" else DemoAgents.defaultMode(agent),
+                effort = effort,
+                createdAt = created, updatedAt = b.lastTs,
+                lastActivity = DemoRepository.plainLine(last.text.orEmpty()),
+                usage = usage,
+                capabilities = managedCaps(agent, worktree = true),
+                resumeCommand = resumeCommand(agent, native),
+                group = group(index),
+                worktree = worktree,
+            )
+        }
+
+        // Run 0: thorough. Indexes, a facet cache and an equivalence test; slowest, biggest change.
+        val native0 = ids.uuid()
+        val b0 = TranscriptBuilder("sr0", Agent.Claude, created)
+        b0.user(prompt, gapMs = 0)
+        b0.think("Measuring first, so the result can be compared, then reading the query.")
+        b0.shell(bench, "Latency  p50 868 ms  p95 912 ms  p99 1.02 s\n112 requests in 10.02s", ms = 11_000)
+        b0.read("src/search/query.ts", excerpt)
+        b0.pause(45_000)
+        b0.say(
+            """
+            Two costs add up:
+
+            1. `ILIKE '%…%'` can't use a b-tree index, so every search scans all **48k products**, twice (name and description).
+            2. `countFacets` runs the same scan again for the filter counts.
+
+            A trigram index lets `ILIKE` use an index without changing what matches. Facet counts only steer the filters, so a one-minute cache is safe.
+            """,
+        )
+        b0.pause(40_000)
+        b0.write(
+            "migrations/20261211_search_trgm.sql",
+            """
+            CREATE EXTENSION IF NOT EXISTS pg_trgm;
+            CREATE INDEX CONCURRENTLY products_name_trgm ON products USING gin (name gin_trgm_ops);
+            CREATE INDEX CONCURRENTLY products_description_trgm ON products USING gin (description gin_trgm_ops);
+            """,
+        )
+        b0.edit(
+            "src/search/facets.ts",
+            """
+            --- a/src/search/facets.ts
+            +++ b/src/search/facets.ts
+            @@ -1,6 +1,14 @@
+             import { db } from "../db";
+            +import { LRUCache } from "lru-cache";
+            +
+            +// Facet counts only steer the filters; a minute of staleness is fine.
+            +const cache = new LRUCache<string, Facets>({ max: 500, ttl: 60_000 });
+
+             export async function countFacets(q: string): Promise<Facets> {
+            -  const rows = await db.query(FACETS_SQL, [q]);
+            -  return toFacets(rows);
+            +  const key = q.trim().toLowerCase();
+            +  const hit = cache.get(key);
+            +  if (hit) return hit;
+            +  const facets = toFacets(await db.query(FACETS_SQL, [q]));
+            +  cache.set(key, facets);
+            +  return facets;
+             }
+            """,
+        )
+        b0.pause(30_000)
+        b0.edit(
+            "test/search/query.test.ts",
+            """
+            --- a/test/search/query.test.ts
+            +++ b/test/search/query.test.ts
+            @@ -40,3 +40,17 @@ describe("searchProducts", () => {
+                 expect(res.rows).toHaveLength(24);
+               });
+            +
+            +  it("returns exactly what the old query returned", async () => {
+            +    for (const q of sampleQueries(500)) {
+            +      const before = await legacySearch(q);
+            +      const after = await searchProducts(q);
+            +      expect(after.rows.map((r) => r.id)).toEqual(before.rows.map((r) => r.id));
+            +    }
+            +  });
+            +
+            +  it("caches facet counts for a minute", async () => {
+            +    await countFacets("shoes");
+            +    await countFacets("Shoes ");
+            +    expect(db.query).toHaveBeenCalledTimes(1);
+            +  });
+             });
+            """,
+        )
+        b0.shell("npm test -- search", testsPass, ms = 6_000)
+        b0.pause(25_000)
+        b0.shell(bench, "Latency  p50 96 ms  p95 141 ms  p99 188 ms\n1,032 requests in 10.01s", ms = 11_000)
+        val stat0 = DiffStats.of(b0.items)
+        b0.pause(60_000)
+        b0.say(
+            """
+            Search is **6.5× faster**: p95 went from 912 ms to 141 ms.
+
+            - Trigram indexes on `name` and `description`, so `ILIKE` uses an index.
+            - Facet counts are cached for a minute.
+            - A new test runs 500 sampled queries through the old and the new code: identical results.
+
+            ${stat0.describe()}, on `${demoWorktree(DemoIds.STUDIO, repo, groupId, 0).branch}`.
+            """,
+        )
+        val run0 = run(
+            0, Agent.Claude, native0, "opus-5.5", "high", b0, failed = false,
+            Usage(inputTokens = 142_000, outputTokens = 6_900, costUsd = 1.38, contextPercent = 31.0),
+        )
+
+        // Run 1: quick. Indexes only; the fastest, smallest change.
+        val native1 = ids.thread()
+        val b1 = TranscriptBuilder("sr1", Agent.Codex, created)
+        b1.user(prompt, gapMs = 0)
+        b1.shell(
+            "rg -n \"ILIKE\" src/search",
+            """
+            src/search/query.ts:15:     WHERE name ILIKE '%' || $1 || '%' OR description ILIKE '%' || $1 || '%'
+            src/search/facets.ts:9:     WHERE name ILIKE '%' || $1 || '%'
+            """,
+            ms = 300,
+        )
+        b1.pause(25_000)
+        b1.write(
+            "migrations/20261211_search_trgm.sql",
+            """
+            -- Trigram indexes let ILIKE '%term%' use an index instead of scanning every product.
+            CREATE EXTENSION IF NOT EXISTS pg_trgm;
+            CREATE INDEX CONCURRENTLY products_name_trgm ON products USING gin (name gin_trgm_ops);
+            CREATE INDEX CONCURRENTLY products_description_trgm ON products USING gin (description gin_trgm_ops);
+            """,
+        )
+        b1.shell("npm test -- search", testsPass, ms = 5_000)
+        b1.shell(bench, "Latency  p50 188 ms  p95 236 ms  p99 301 ms\n568 requests in 10.01s", ms = 11_000)
+        val stat1 = DiffStats.of(b1.items)
+        b1.pause(15_000)
+        b1.say(
+            "Added trigram indexes on `name` and `description`, so both `ILIKE` filters use an index. p95: **912 ms → 236 ms**. " +
+                "One migration and no code changes, so the results can't change. ${stat1.describe()}.",
+        )
+        val run1 = run(
+            1, Agent.Codex, native1, "gpt-5.5-codex", "medium", b1, failed = false,
+            Usage(inputTokens = 61_000, outputTokens = 2_100, contextPercent = 14.0),
+        )
+
+        // Run 2: fails. Full-text search changes which products match, and the tests catch it.
+        val native2 = ids.uuid()
+        val b2 = TranscriptBuilder("sr2", Agent.Claude, created)
+        b2.user(prompt, gapMs = 0)
+        b2.read("src/search/query.ts", excerpt)
+        b2.say("Postgres full-text search is much faster than `ILIKE`. I'll add a generated `tsvector` column with a GIN index and query it with `websearch_to_tsquery`.")
+        b2.pause(30_000)
+        b2.write(
+            "migrations/20261211_search_fts.sql",
+            """
+            ALTER TABLE products ADD COLUMN search tsvector
+              GENERATED ALWAYS AS (to_tsvector('english', name || ' ' || coalesce(description, ''))) STORED;
+            CREATE INDEX products_search ON products USING gin (search);
+            """,
+        )
+        b2.edit(
+            "src/search/query.ts",
+            """
+            --- a/src/search/query.ts
+            +++ b/src/search/query.ts
+            @@ -14,3 +14,3 @@ export async function searchProducts(q: string, page = 1) {
+                   `SELECT id, name, price FROM products
+            -       WHERE name ILIKE '%' || $1 || '%' OR description ILIKE '%' || $1 || '%'
+            +       WHERE search @@ websearch_to_tsquery('english', $1)
+                    ORDER BY popularity DESC LIMIT 24 OFFSET $2`, [q, (page - 1) * 24]);
+            """,
+        )
+        b2.shell(
+            "npm test -- search",
+            """
+             ✗ test/search/query.test.ts (9 tests | 2 failed) 455ms
+               ✗ matches partial words ("sneak" finds "Sneakers")
+               ✗ keeps the order of equal-popularity results
+
+             Test Files  1 failed | 1 passed (2)
+                  Tests  2 failed | 12 passed (14)
+            """,
+            exit = 1,
+            ms = 6_000,
+        )
+        b2.think("Full-text search matches whole words, so a partial term like \"sneak\" no longer finds \"Sneakers\". That changes the results, which the task rules out. Prefix matching might bring them back.")
+        b2.pause(40_000)
+        b2.edit(
+            "src/search/query.ts",
+            """
+            --- a/src/search/query.ts
+            +++ b/src/search/query.ts
+            @@ -15,2 +15,2 @@ export async function searchProducts(q: string, page = 1) {
+            -       WHERE search @@ websearch_to_tsquery('english', $1)
+            -       ORDER BY popularity DESC LIMIT 24 OFFSET $2`, [q, (page - 1) * 24]);
+            +       WHERE search @@ to_tsquery('english', quote_literal($1) || ':*')
+            +       ORDER BY popularity DESC, ts_rank(search, to_tsquery('english', quote_literal($1) || ':*')) DESC LIMIT 24 OFFSET $2`, [q, (page - 1) * 24]);
+            """,
+        )
+        b2.shell(
+            "npm test -- search",
+            """
+             ✗ test/search/query.test.ts (9 tests | 1 failed) 431ms
+               ✗ keeps the order of equal-popularity results
+
+             Test Files  1 failed | 1 passed (2)
+                  Tests  1 failed | 13 passed (14)
+            """,
+            exit = 1,
+            ms = 6_000,
+        )
+        b2.pause(60_000)
+        b2.error("Reached the turn limit with 1 search test still failing: equal-popularity products come back in a different order.")
+        val run2 = run(
+            2, Agent.Claude, native2, "sonnet-5.5", "medium", b2, failed = true,
+            Usage(inputTokens = 88_500, outputTokens = 4_400, costUsd = 0.52, contextPercent = 22.0),
+        )
+
+        return listOf(
+            SessionSeed(Slot.SearchDeep, DemoIds.STUDIO, run0, b0.items.toList()),
+            SessionSeed(Slot.SearchQuick, DemoIds.STUDIO, run1, b1.items.toList()),
+            SessionSeed(Slot.SearchFailed, DemoIds.STUDIO, run2, b2.items.toList()),
+        )
     }
 
     companion object {
@@ -1315,7 +1716,13 @@ internal fun demoProjects(machineId: String): List<Triple<String, String, List<S
 
 /** A small directory tree per computer (directories only, like `fs.list`). */
 internal fun demoTree(machineId: String): Map<String, List<FsEntry>> {
-    fun dir(parent: String, name: String, project: Boolean = false) = FsEntry(name = name, path = "$parent/$name", isDir = true, isProject = project)
+    fun dir(parent: String, name: String, project: Boolean = false) = FsEntry(
+        name = name,
+        path = "$parent/$name",
+        isDir = true,
+        isProject = project,
+        trusted = if (project) demoTrusted("$parent/$name") else null,
+    )
     return when (machineId) {
         DemoIds.STUDIO -> {
             val home = DemoIds.STUDIO_HOME
@@ -1355,3 +1762,30 @@ internal fun demoTree(machineId: String): Map<String, List<FsEntry>> {
 }
 
 internal fun homeOf(machineId: String): String = if (machineId == DemoIds.DEVBOX) DemoIds.DEVBOX_HOME else DemoIds.STUDIO_HOME
+
+/** Folders Claude Code doesn't trust yet: phone-started Claude sessions there run without the folder's own settings. */
+internal val UNTRUSTED_FOLDERS = setOf("${DemoIds.STUDIO_HOME}/code/dotfiles")
+
+internal fun demoTrusted(path: String): Boolean = UNTRUSTED_FOLDERS.none { path == it || path.startsWith("$it/") }
+
+/** Project folders that aren't git repositories (fan-out runs can't get a worktree there). */
+private val NOT_GIT = setOf("${DemoIds.STUDIO_HOME}/notes")
+
+/** The git repository [cwd] belongs to (a project folder on that computer), or null. */
+internal fun demoRepoRoot(machineId: String, cwd: String): String? {
+    val folder = cwd.trimEnd('/')
+    val roots = demoProjects(machineId).map { it.first } +
+        demoTree(machineId).values.flatten().filter { it.isProject }.map { it.path }
+    return roots.filter { it !in NOT_GIT && (folder == it || folder.startsWith("$it/")) }.maxByOrNull { it.length }
+}
+
+/** A fan-out run's worktree (PROTOCOL §6): `~/.baton/worktrees/<repo>-<group8>-<index>` on branch `baton/<group8>-<index>`. */
+internal fun demoWorktree(machineId: String, repoRoot: String, groupId: String, index: Int): Worktree {
+    val tag = "${groupId.take(8)}-$index"
+    return Worktree(
+        path = "${homeOf(machineId)}/.baton/worktrees/${repoRoot.substringAfterLast('/')}-$tag",
+        branch = "baton/$tag",
+        baseBranch = "main",
+        repoPath = repoRoot,
+    )
+}

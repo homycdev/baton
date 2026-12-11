@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ModelInfo, Options, PermissionMode, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import type { ClaudeSdk, QueryHandle } from '../../adapters/claude/sdk.js';
+import type { ClaudeSdk, FlagSettings, QueryHandle } from '../../adapters/claude/sdk.js';
 import type { ProcessProbe } from '../../adapters/claude/registry.js';
 import type { Presence } from '../../adapters/types.js';
 import type { HubConnection } from '../../hub.js';
@@ -93,6 +93,9 @@ export class FakeQuery implements QueryHandle {
   readonly interrupts: number[] = [];
   readonly modes: PermissionMode[] = [];
   readonly models: (string | undefined)[] = [];
+  readonly flagSettings: FlagSettings[] = [];
+  /** Makes applyFlagSettings reject with this message (Claude Code refusing a value). */
+  refuseFlags: ((s: FlagSettings) => string | undefined) | undefined;
   closed = false;
   inputClosed = false;
   private queue: SDKMessage[] = [];
@@ -175,6 +178,12 @@ export class FakeQuery implements QueryHandle {
     this.models.push(model);
   }
 
+  async applyFlagSettings(settings: FlagSettings): Promise<void> {
+    const refusal = this.refuseFlags?.(settings);
+    if (refusal) throw new Error(refusal);
+    this.flagSettings.push(settings);
+  }
+
   async supportedModels(): Promise<ModelInfo[]> {
     return [
       { value: 'default', displayName: 'Default (recommended)', description: 'Default model' },
@@ -198,6 +207,7 @@ export class FakeSdk implements ClaudeSdk {
   readonly renames: { id: string; title: string; dir?: string }[] = [];
   readonly defaultModeCalls: { cwd: string; trusted?: boolean }[] = [];
   defaultModeValue: string | undefined;
+  defaultEffortValue: string | undefined;
 
   query(params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }): QueryHandle {
     const q = new FakeQuery(params.options, params.prompt);
@@ -212,6 +222,10 @@ export class FakeSdk implements ClaudeSdk {
   async defaultMode(cwd: string, opts?: { trusted?: boolean }): Promise<string | undefined> {
     this.defaultModeCalls.push({ cwd, ...(opts ? { trusted: opts.trusted } : {}) });
     return this.defaultModeValue;
+  }
+
+  async defaultEffort(): Promise<string | undefined> {
+    return this.defaultEffortValue;
   }
 
   last(): FakeQuery {
@@ -319,4 +333,67 @@ export function simpleConversation(ctx: Ctx, prompt = 'Add a health check endpoi
     userLine(ctx, 'u-1', prompt, 0),
     assistantLine(ctx, 'a-1', 'msg_1', { type: 'text', text: reply }, 0, 2, { stop: 'end_turn' }),
   ];
+}
+
+// ------------------------------------------------------------------ queued messages, nudges, workflows
+
+/** An `attachment` line (Claude Code records queued messages and reminders this way). */
+export function attachmentLine(ctx: Ctx, uuid: string, attachment: Record<string, unknown>, sec: number, extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({ ...common(ctx, uuid, sec), type: 'attachment', attachment, ...extra });
+}
+
+/** A message Claude took in mid-turn: a `queued_command` attachment (origin `human`, or `peer` for a cross-session note). */
+export function queuedLine(
+  ctx: Ctx,
+  uuid: string,
+  prompt: unknown,
+  sec: number,
+  opts: { origin?: Record<string, unknown>; mode?: string } = {},
+): string {
+  return attachmentLine(
+    ctx,
+    uuid,
+    {
+      type: 'queued_command',
+      prompt,
+      source_uuid: `src-${uuid}`,
+      delivery_id: `dlv-${uuid}`,
+      commandMode: opts.mode ?? 'prompt',
+      origin: opts.origin ?? { kind: 'human' },
+      timestamp: at(sec),
+    },
+    sec,
+  );
+}
+
+/** The cross-session envelope a nudge travels in. */
+export function envelope(from: string, body: string): string {
+  return `<cross-session-message from-name="${from}">\n${body}\n</cross-session-message>`;
+}
+
+/** The `peer` origin Claude Code records for a cross-session note. */
+export function peerOrigin(from: string, body: string): Record<string, unknown> {
+  return { kind: 'peer', from: 'session', verifiedPeerPid: 4242, name: from, body };
+}
+
+/** A cross-session note that started a turn: a meta user line wrapping the envelope in an explanation. */
+export function peerUserLine(ctx: Ctx, uuid: string, from: string, body: string, sec: number): string {
+  const content = `A note arrived from elsewhere.\n${envelope(from, body)}\nReply only if it needs an answer.`;
+  return userLine(ctx, uuid, content, sec, { isMeta: true, origin: peerOrigin(from, body), promptSource: 'system' });
+}
+
+/** A `<task-notification>` for a background task launched by `toolUseId`. */
+export function taskNotificationText(taskId: string, toolUseId: string, status: string, summary: string): string {
+  return `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${toolUseId}</tool-use-id>\n<output-file>/tmp/none</output-file>\n<status>${status}</status>\n<summary>${summary}</summary>\n</task-notification>`;
+}
+
+/** A Workflow script with a pure-literal meta block (the Workflow tool's contract). */
+export function workflowScript(name: string, phases: string[]): string {
+  const list = phases.map((p) => `{ title: '${p}', detail: 'synthetic detail' }`).join(', ');
+  return `export const meta = {\n  name: '${name}',\n  description: 'A synthetic workflow',\n  phases: [${list}],\n}\nawait phase('${phases[0] ?? 'Only'}', async () => {})\n`;
+}
+
+/** One workflow journal line. */
+export function journalLine(rec: Record<string, unknown>): string {
+  return JSON.stringify(rec);
 }

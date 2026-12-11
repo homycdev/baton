@@ -15,6 +15,10 @@ export interface BatonPaths {
   hookScript: string;
   logsDir: string;
   logFile: string;
+  /** Fan-out membership and worktrees per session (PROTOCOL §6), 0600. */
+  sessionMetaFile: string;
+  /** Git worktrees of isolated fan-out runs (`<repo>-<group8>-<index>`). */
+  worktreesDir: string;
 }
 
 function expandHome(p: string): string {
@@ -48,6 +52,8 @@ export function batonPaths(home: string = resolveBatonHome()): BatonPaths {
     hookScript: path.join(binDir, 'baton-hook'),
     logsDir,
     logFile: path.join(logsDir, 'bridge.log'),
+    sessionMetaFile: path.join(home, 'session-meta.json'),
+    worktreesDir: path.join(home, 'worktrees'),
   };
 }
 

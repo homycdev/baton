@@ -1,7 +1,7 @@
 /** ThreadItem (v2) → TranscriptItem mapping, one case per item type. */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { activityOf, changeDiff, mapThreadItem, mapToolStatus, planTodos, progressOf, userInputText } from '../../adapters/codex/items.js';
+import { activityOf, changeDiff, changesDiff, mapThreadItem, mapToolStatus, planTodos, progressOf, userInputText } from '../../adapters/codex/items.js';
 import { LIMITS } from '../../protocol.js';
 
 const ctx = { turnId: 't1', ts: 1000, cwd: '/work/app' };
@@ -119,10 +119,14 @@ describe('codex items mapping', () => {
     assert.match(many.tool?.diff ?? '', /--- \/elsewhere\/b\n\+\+\+ \/elsewhere\/c/);
   });
 
-  it('fileChange diffs are capped at 64 KB', () => {
-    const big = '@@ -1 +1 @@\n' + '+'.repeat(LIMITS.diffMax * 2);
-    const out = map({ type: 'fileChange', id: 'f4', status: 'completed', changes: [{ path: 'x', kind: { type: 'update', move_path: null }, diff: big }] });
+  it('fileChange diffs are capped at 64 KB in the transcript, but changesDiff keeps all of it (approvals)', () => {
+    const big = '@@ -1 +1 @@\n' + '+'.repeat(LIMITS.diffMax * 2) + '\n+END';
+    const change = { path: 'x', kind: { type: 'update', move_path: null }, diff: big };
+    const out = map({ type: 'fileChange', id: 'f4', status: 'completed', changes: [change] });
     assert.equal(out.tool?.diff?.length, LIMITS.diffMax);
+    const whole = changesDiff([change, { path: 'y', kind: { type: 'add' }, diff: 'new\n' }]);
+    assert.ok(whole && whole.length > LIMITS.diffMax * 2, 'uncut');
+    assert.ok(whole.includes('+END\n--- /dev/null\n+++ b/y'), 'every change, in order');
   });
 
   it('mcpToolCall → mcp tool with arguments and result text', () => {
@@ -186,6 +190,8 @@ describe('codex items mapping', () => {
     assert.equal(collab.tool?.kind, 'task');
     assert.equal(collab.tool?.title, 'Start sub-agent: Review the diff');
     assert.equal(collab.tool?.output, 'running');
+    assert.equal(collab.tool?.orchestration?.agents[0].id, 'b');
+    assert.equal(collab.tool?.orchestration?.agents[0].status, 'running');
     const act = map({ type: 'subAgentActivity', id: 's1', kind: 'interacted', agentThreadId: 'b', agentPath: 'reviewer' });
     assert.equal(act.tool?.title, 'Sub-agent replied: reviewer');
   });

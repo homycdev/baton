@@ -1,6 +1,7 @@
 /** Codex thread (`thread/list` entry) → Baton Session fields (docs/research/codex-protocol.md §9.3). */
 import path from 'node:path';
 import type { Control, Origin, SessionCapabilities, SessionStatus } from '../../protocol.js';
+import { hintFromSource, type AgentHint } from './orchestration.js';
 import { firstLine, isRecord, secondsToMs, shellQuote, str, text } from './util.js';
 
 /** The fields of a Codex `Thread` Baton keeps (validated). */
@@ -21,6 +22,8 @@ export interface ThreadInfo {
   status: unknown;
   ephemeral: boolean;
   parentThreadId?: string;
+  /** Spawned sub-agents: nickname / role / task path (orchestration card labels). */
+  agent?: AgentHint;
 }
 
 export function parseThread(raw: unknown): ThreadInfo | undefined {
@@ -30,7 +33,7 @@ export function parseThread(raw: unknown): ThreadInfo | undefined {
   const createdAt = secondsToMs(raw.createdAt) ?? Date.now();
   const updatedAt = secondsToMs(raw.updatedAt) ?? createdAt;
   const git = isRecord(raw.gitInfo) ? raw.gitInfo : undefined;
-  return {
+  const info: ThreadInfo = {
     id,
     name: text(raw.name),
     preview: str(raw.preview) ?? '',
@@ -46,6 +49,16 @@ export function parseThread(raw: unknown): ThreadInfo | undefined {
     ephemeral: raw.ephemeral === true,
     parentThreadId: text(raw.parentThreadId),
   };
+  const hint: AgentHint = { ...hintFromSource(raw.source) };
+  hint.nickname ??= text(raw.agentNickname);
+  hint.role ??= text(raw.agentRole);
+  if (hint.nickname || hint.role || hint.path) {
+    info.agent = {};
+    if (hint.nickname) info.agent.nickname = hint.nickname;
+    if (hint.role) info.agent.role = hint.role;
+    if (hint.path) info.agent.path = hint.path;
+  }
+  return info;
 }
 
 /** Sub-agent threads (spawned agents, reviews, compactions) are folded away from the session list. */
@@ -69,13 +82,39 @@ export function resumeCommand(cwd: string, threadId: string): string {
   return cwd ? `cd ${shellQuote(cwd)} && ${resume}` : resume;
 }
 
-export function capabilitiesFor(control: Control): SessionCapabilities {
+/**
+ * Session capabilities. `setEffort` / `ultracode` need a managed thread and what the model catalog
+ * offers (`opts`); `discardWorktree` is the core's to set.
+ */
+export function capabilitiesFor(control: Control, opts: { setEffort?: boolean; ultracode?: boolean } = {}): SessionCapabilities {
   switch (control) {
     case 'managed':
-      return { send: true, interrupt: true, setMode: true, setModel: true, takeover: false, rename: true, stop: true, nudge: false };
+      return {
+        send: true,
+        interrupt: true,
+        setMode: true,
+        setModel: true,
+        takeover: false,
+        rename: true,
+        stop: true,
+        nudge: false,
+        setEffort: opts.setEffort === true,
+        ultracode: opts.ultracode === true,
+      };
     case 'observed':
     case 'history':
-      return { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: false };
+      return {
+        send: false,
+        interrupt: false,
+        setMode: false,
+        setModel: false,
+        takeover: true,
+        rename: false,
+        stop: false,
+        nudge: false,
+        setEffort: false,
+        ultracode: false,
+      };
   }
 }
 

@@ -16,6 +16,7 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { CodexAdapter } from '../../adapters/codex/index.js';
 import { Hub } from '../../hub.js';
+import type { TranscriptItem } from '../../protocol.js';
 import { FakePresence, RecordingConnection, waitFor } from './helpers.js';
 
 type Json = Record<string, unknown>;
@@ -32,10 +33,12 @@ function findCodex(): string | undefined {
 /** Mock Responses API: scripted by the last input item. */
 class MockResponses {
   readonly server: http.Server;
-  readonly requests: { path: string; tools: string[]; last: string }[] = [];
+  readonly requests: { path: string; tools: string[]; last: string; effort?: string; output?: string }[] = [];
   readonly otherPaths: string[] = [];
   private stalled: http.ServerResponse[] = [];
   private seq = 0;
+  private delegated = false;
+  private waited = false;
 
   constructor() {
     this.server = http.createServer((req, res) => {
@@ -71,8 +74,27 @@ class MockResponses {
       const lastUser = [...input].reverse().find((i) => i.type === 'message' && i.role === 'user');
       const userText = lastUser && Array.isArray(lastUser.content) ? (lastUser.content as Json[]).map((c) => String(c.text ?? '')).join('') : '';
       const last = lastItem.type === 'function_call_output' ? 'function_call_output' : userText;
-      this.requests.push({ path: url, tools, last: last.slice(0, 40) });
-      if (lastItem.type === 'function_call_output') return this.text(res, 'Command done');
+      const reasoning = parsed.reasoning as Json | undefined;
+      this.requests.push({ path: url, tools, last: last.slice(0, 40), effort: typeof reasoning?.effort === 'string' ? reasoning.effort : undefined });
+      // Multi-agent tools come in a namespace (`multi_agent_v1` for a model without catalog metadata).
+      const agentNs = (Array.isArray(parsed.tools) ? (parsed.tools as Json[]) : []).find(
+        (t) => t.type === 'namespace' && Array.isArray(t.tools) && (t.tools as Json[]).some((f) => f.name === 'spawn_agent'),
+      );
+      if (lastItem.type === 'function_call_output') {
+        const output = typeof lastItem.output === 'string' ? lastItem.output : JSON.stringify(lastItem.output ?? '');
+        this.requests[this.requests.length - 1].output = output.slice(0, 200);
+        const agentId = /\\?"agent_id\\?"\s*:\s*\\?"([^"\\]+)/.exec(output)?.[1];
+        if (userText.includes('DELEGATE') && agentId && !this.waited) {
+          this.waited = true;
+          return this.call(res, 'wait_agent', { targets: [agentId], timeout_ms: 15_000 }, agentNs ? String(agentNs.name) : undefined);
+        }
+        return this.text(res, 'Command done');
+      }
+      if (userText.includes('DELEGATE') && agentNs && !this.delegated) {
+        this.delegated = true;
+        return this.call(res, 'spawn_agent', { message: 'SUBTASK say hi' }, String(agentNs.name));
+      }
+      if (userText.includes('SUBTASK')) return this.text(res, 'Sub-agent says hi');
       if (userText.includes('RUN_SHELL')) return this.shell(res, tools);
       if (userText.includes('STALL')) return this.stall(res);
       return this.text(res, 'Hello from mock');
@@ -144,6 +166,14 @@ class MockResponses {
   private stall(res: http.ServerResponse): void {
     this.start(res);
     this.stalled.push(res);
+  }
+
+  private call(res: http.ServerResponse, name: string, args: Json, namespace?: string): void {
+    const id = this.start(res);
+    const item: Json = { type: 'function_call', id: `fc_${this.seq}`, call_id: `call_${this.seq}`, name, arguments: JSON.stringify(args) };
+    if (namespace) item.namespace = namespace;
+    this.event(res, { type: 'response.output_item.done', output_index: 0, item });
+    this.done(res, id);
   }
 }
 
@@ -299,6 +329,68 @@ describe('codex adapter: e2e with the real codex binary', { skip: enabled ? fals
     await waitFor(() => mock.requests.some((r) => r.last.includes('STALL')), 30_000, 'stalled request');
     await adapter.interrupt(threadId);
     await waitFor(() => hub.getSession(sid)?.status === 'idle', 30_000, 'idle after interrupt');
+  });
+
+  it('effort: thread/start, thread/settings/update and ultra reach the model request', async () => {
+    const info = adapter.info();
+    // model/list {includeHidden}: the bundled catalog's efforts, "ultra" included (gpt-5.6-sol/terra in 0.146).
+    assert.ok(info.efforts?.includes('high') && info.efforts.includes('low'), String(info.efforts));
+    const s = await adapter.start({ cwd: path.join(home, 'work'), prompt: 'Effort check one', effort: 'high' });
+    hub.subscribe(conn, s.id);
+    assert.equal(s.effort, 'high');
+    await waitFor(() => mock.requests.some((r) => r.last.includes('Effort check one')), 30_000, 'request 1');
+    assert.equal(mock.requests.find((r) => r.last.includes('Effort check one'))?.effort, 'high');
+    await waitFor(() => hub.getSession(s.id)?.status === 'idle', 30_000, 'idle 1');
+    await adapter.setEffort(s.nativeId, 'low');
+    await waitFor(() => hub.getSession(s.id)?.effort === 'low', 10_000, 'thread/settings/updated');
+    await adapter.send(s.nativeId, 'Effort check two');
+    await waitFor(() => mock.requests.some((r) => r.last.includes('Effort check two')), 30_000, 'request 2');
+    assert.equal(mock.requests.find((r) => r.last.includes('Effort check two'))?.effort, 'low');
+    await waitFor(() => hub.getSession(s.id)?.status === 'idle', 30_000, 'idle 2');
+    if (info.ultracode) {
+      await adapter.setUltracode(s.nativeId, true);
+      await waitFor(() => hub.getSession(s.id)?.ultracode === true, 10_000, 'ultracode on');
+      await adapter.send(s.nativeId, 'Effort check three');
+      await waitFor(() => mock.requests.some((r) => r.last.includes('Effort check three')), 30_000, 'request 3');
+      // 0.146 sends the deepest reasoning ("max") for "ultra"; delegation is the rest of it.
+      assert.ok(['max', 'ultra'].includes(mock.requests.find((r) => r.last.includes('Effort check three'))?.effort ?? ''));
+      await waitFor(() => hub.getSession(s.id)?.status === 'idle', 30_000, 'idle 3');
+      await adapter.setUltracode(s.nativeId, false);
+      await waitFor(() => hub.getSession(s.id)?.effort === 'low', 10_000, 'back to low');
+    }
+  });
+
+  it('multi-agent: a scripted delegation gives a task card and an agents card that follow the sub-agent', async () => {
+    const before = mock.requests.length;
+    const s = await adapter.start({ cwd: path.join(home, 'work'), prompt: 'DELEGATE this' });
+    hub.subscribe(conn, s.id);
+    const workflowCards = (): TranscriptItem[] =>
+      conn.events
+        .filter((e) => (e.event === 'item.added' || e.event === 'item.updated') && (e.data as { sessionId: string }).sessionId === s.id)
+        .map((e) => (e.data as { item: TranscriptItem }).item)
+        .filter((i) => i.tool?.kind === 'workflow');
+    // spawn_agent → wait_agent → (the sub-agent answers) → the wait's result arrives with a
+    // <subagent_notification> message → the parent answers and its turn ends.
+    await waitFor(() => mock.requests.slice(before).some((r) => r.last.includes('SUBTASK')), 30_000, 'sub-agent request');
+    await waitFor(() => workflowCards().at(-1)?.tool?.orchestration?.status === 'completed' && hub.getSession(s.id)?.status === 'idle', 60_000, 'run completed').catch((e: unknown) => {
+      throw new Error(`${String(e)}; requests: ${JSON.stringify(mock.requests.slice(before))}`);
+    });
+    assert.ok(mock.requests.slice(before).some((r) => r.output?.includes('agent_id')), 'spawn_agent ran');
+    // thread/read gives the sub-agent's nickname (Codex names every spawned agent).
+    await waitFor(() => workflowCards().at(-1)?.tool?.orchestration?.agents[0]?.label !== 'SUBTASK say hi', 5000, 'nickname label');
+    const cards = workflowCards();
+    const final = cards.at(-1)?.tool;
+    assert.equal(final?.orchestration?.agents[0].status, 'done');
+    assert.ok((final?.orchestration?.agents[0].tokens ?? 0) > 0, 'the sub-agent thread reported its tokens');
+    assert.ok(cards.some((c) => c.tool?.orchestration?.agents[0].status === 'running'), 'seen running');
+    // The reloaded transcript has the same cards.
+    const page = await adapter.loadTranscript(s.nativeId, 50);
+    const spawn = page.items.find((i) => i.tool?.kind === 'task' && i.tool.name === 'collab.spawnAgent');
+    const card = page.items.find((i) => i.tool?.kind === 'workflow');
+    assert.equal(spawn?.tool?.orchestration?.status, 'completed');
+    assert.equal(card?.tool?.orchestration?.agentsDone, 1);
+    assert.equal(page.items.indexOf(card!), page.items.indexOf(spawn!) + 1, 'right after the spawn');
+    assert.equal(card?.tool?.orchestration?.agents[0].label, final?.orchestration?.agents[0].label, 'same label (the thread nickname)');
   });
 
   it('recovers when the app-server dies: reconnects and resumes the thread', async () => {

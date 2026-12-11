@@ -25,6 +25,7 @@ import com.homycdev.baton.data.protocol.AwayMode
 import com.homycdev.baton.data.protocol.BatonJson
 import com.homycdev.baton.data.protocol.BridgeSettings
 import com.homycdev.baton.data.protocol.ClientInfo
+import com.homycdev.baton.data.protocol.DiscardWorktreeParams
 import com.homycdev.baton.data.protocol.ErrorCodes
 import com.homycdev.baton.data.protocol.Events
 import com.homycdev.baton.data.protocol.FsListParams
@@ -36,6 +37,7 @@ import com.homycdev.baton.data.protocol.ItemDeltaEvent
 import com.homycdev.baton.data.protocol.ItemEvent
 import com.homycdev.baton.data.protocol.ItemKind
 import com.homycdev.baton.data.protocol.MachineInfo
+import com.homycdev.baton.data.protocol.MachineRenameParams
 import com.homycdev.baton.data.protocol.MachineResult
 import com.homycdev.baton.data.protocol.MachineUpdatedEvent
 import com.homycdev.baton.data.protocol.Methods
@@ -58,6 +60,8 @@ import com.homycdev.baton.data.protocol.SetModelParams
 import com.homycdev.baton.data.protocol.SettingsResult
 import com.homycdev.baton.data.protocol.SettingsUpdateParams
 import com.homycdev.baton.data.protocol.SettingsUpdatedEvent
+import com.homycdev.baton.data.protocol.SetEffortParams
+import com.homycdev.baton.data.protocol.SetUltracodeParams
 import com.homycdev.baton.data.protocol.StartParams
 import com.homycdev.baton.data.protocol.SubscribeParams
 import com.homycdev.baton.data.protocol.SubscribeResult
@@ -90,9 +94,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.encodeToJsonElement
-import com.homycdev.baton.data.protocol.SetEffortParams
-import com.homycdev.baton.data.protocol.SetUltracodeParams
-import com.homycdev.baton.data.protocol.DiscardWorktreeParams
 
 /**
  * The real [BatonRepository]: one [MachineConnection] per paired computer, aggregated into the
@@ -189,6 +190,7 @@ internal class BatonRepositoryImpl(
         }
         for (loadedMachine in stored) {
             val runtime = MachineRuntime(loadedMachine.machine, loadedMachine.nameCustom)
+            runtime.pendingName = loadedMachine.pendingName
             runtimes[runtime.id] = runtime
             cache.load(runtime.id)?.let { restoreSnapshot(runtime, it) }
         }
@@ -343,6 +345,7 @@ internal class BatonRepositoryImpl(
             holder.subscribedGeneration = -1
             ensureSubscribed(holder)
         }
+        runtimes[machineId]?.let(::pushPendingName)
         updateNsd()
     }
 
@@ -570,7 +573,10 @@ internal class BatonRepositoryImpl(
         rt.paired = updated
         rt.connection.update(updated)
         machinesDirty = true
-        if (renamed) linksDirty = true
+        if (renamed) {
+            linksDirty = true
+            renameInInbox(rt.id, updated.name)
+        }
         val snapshot = updated
         val custom = rt.nameCustom
         scope.launch {
@@ -581,6 +587,13 @@ internal class BatonRepositoryImpl(
             } catch (e: BatonException) {
                 Log.w(TAG, "Couldn't persist ${snapshot.name}: ${e.message}")
             }
+        }
+    }
+
+    private fun renameInInbox(machineId: String, name: String) {
+        val list = _inbox.value
+        if (list.any { it.machineId == machineId && it.machineName != name }) {
+            _inbox.value = list.map { if (it.machineId == machineId) it.copy(machineName = name) else it }
         }
     }
 
@@ -948,20 +961,26 @@ internal class BatonRepositoryImpl(
 
     override suspend fun setEffort(machineId: String, sessionId: String, effort: String): Result<Unit> =
         withMachine(machineId) { rt ->
-            rt.connection.call(Methods.SESSION_SET_EFFORT, encode(SetEffortParams(sessionId, effort)), JsonElement.serializer())
+            val level = effort.trim()
+            if (level.isEmpty()) throw BatonException(ErrorCodes.BAD_REQUEST, "Pick an effort level.")
+            newerBridgeCall(rt, "change the effort") {
+                rt.connection.call(Methods.SESSION_SET_EFFORT, encode(SetEffortParams(sessionId, level)), JsonElement.serializer())
+            }
             withContext(serial) {
-                patchSession(rt, sessionId) { it.copy(effort = effort) }
+                patchSession(rt, sessionId) { it.copy(effort = level) }
                 publish()
             }
         }
 
     override suspend fun setUltracode(machineId: String, sessionId: String, enabled: Boolean): Result<Unit> =
         withMachine(machineId) { rt ->
-            rt.connection.call(
-                Methods.SESSION_SET_ULTRACODE,
-                encode(SetUltracodeParams(sessionId, enabled)),
-                JsonElement.serializer(),
-            )
+            newerBridgeCall(rt, "turn Ultracode on or off") {
+                rt.connection.call(
+                    Methods.SESSION_SET_ULTRACODE,
+                    encode(SetUltracodeParams(sessionId, enabled)),
+                    JsonElement.serializer(),
+                )
+            }
             withContext(serial) {
                 patchSession(rt, sessionId) { it.copy(ultracode = enabled) }
                 publish()
@@ -970,13 +989,30 @@ internal class BatonRepositoryImpl(
 
     override suspend fun discardWorktree(machineId: String, sessionId: String, deleteBranch: Boolean): Result<Unit> =
         withMachine(machineId) { rt ->
-            rt.connection.call(
-                Methods.SESSION_DISCARD_WORKTREE,
-                encode(DiscardWorktreeParams(sessionId, deleteBranch)),
-                JsonElement.serializer(),
-                MachineConnection.LONG_TIMEOUT_MS,
-            )
+            newerBridgeCall(rt, "discard worktrees") {
+                rt.connection.call(
+                    Methods.SESSION_DISCARD_WORKTREE,
+                    encode(DiscardWorktreeParams(sessionId, deleteBranch)),
+                    JsonElement.serializer(),
+                    MachineConnection.LONG_TIMEOUT_MS,
+                )
+            }
+            // The bridge's session.updated follows; until then don't offer the worktree again.
+            withContext(serial) {
+                patchSession(rt, sessionId) { s ->
+                    s.copy(worktree = null, capabilities = s.capabilities.copy(discardWorktree = false))
+                }
+                saveCacheSoon(rt)
+                publish()
+            }
         }
+
+    /** A call to a method newer bridges have: an "Unknown method" answer becomes "update Baton bridge to [feature]". */
+    private suspend fun <T> newerBridgeCall(rt: MachineRuntime, feature: String, call: suspend () -> T): T = try {
+        call()
+    } catch (e: BatonException) {
+        throw explainForOldBridge(e, rt.paired.name, feature)
+    }
 
     override suspend fun startFanOut(prompt: String, targets: List<FanOutTarget>, isolate: Boolean): Result<FanOutResult> =
         runFanOut(prompt, targets, isolate) { machineId, params -> startSession(machineId, params) }
@@ -1143,7 +1179,7 @@ internal class BatonRepositoryImpl(
             lastHost = workingHost,
             os = info.os,
         )
-        store.upsert(paired, customName)
+        store.upsert(paired, customName, existing?.pendingName)
         // Re-read after the suspension: the set of machines may have changed meanwhile.
         val rt = runtimes[info.id]?.also {
             it.paired = paired
@@ -1159,28 +1195,124 @@ internal class BatonRepositoryImpl(
         paired
     }
 
-    override suspend fun renameMachine(machineId: String, name: String): Result<Unit> {
-        val change = withContext(serial) {
-            val rt = runtimes[machineId] ?: return@withContext null
-            val trimmed = name.trim().take(MAX_MACHINE_NAME)
-            val custom = trimmed.isNotEmpty()
-            val newName = if (custom) trimmed else rt.info?.name?.takeIf { it.isNotBlank() } ?: rt.paired.name
-            rt.nameCustom = custom
-            rt.paired = rt.paired.copy(name = newName)
-            rt.connection.update(rt.paired)
-            _inbox.value = _inbox.value.map { if (it.machineId == machineId) it.copy(machineName = newName) else it }
-            machinesDirty = true
-            linksDirty = true
-            publish()
-            newName to custom
-        } ?: return Result.failure(BatonException("not_found", "That computer is no longer paired"))
-        try {
-            store.update(machineId) { it.copy(name = change.first, nameCustom = change.second) }
-        } catch (e: BatonException) {
-            Log.w(TAG, "Couldn't save the new name: ${e.message}")
-            return Result.failure(e)
+    override suspend fun renameMachine(machineId: String, name: String): Result<Unit> = batonResult {
+        val clean = MachineNames.clean(name)
+        val rt = withContext(serial) { runtimes[machineId] }
+            ?: throw BatonException(ErrorCodes.NOT_FOUND, "That computer isn't paired anymore.")
+        if (withContext(serial) { rt.connection.isReady }) {
+            val renamed = try {
+                rt.connection.call(Methods.MACHINE_RENAME, encode(MachineRenameParams(clean)), MachineResult.serializer())
+            } catch (e: BatonException) {
+                when {
+                    e.isUnknownMethod() -> {
+                        val shown = withContext(serial) { keepNameOnPhone(rt, clean, sendLater = false) }
+                        throw BatonException(BatonException.SAVED_ON_PHONE, savedOnPhoneOldBridge(shown))
+                    }
+                    e.isUnreachable() -> null // went offline meanwhile: keep it for the next connection
+                    else -> throw e
+                }
+            }
+            if (renamed != null) {
+                withContext(serial) { adoptBridgeName(rt, renamed.machine) }
+                return@batonResult
+            }
         }
-        return Result.success(Unit)
+        withContext(serial) {
+            keepNameOnPhone(rt, clean, sendLater = true)
+            pushPendingName(rt) // still connected after a slow answer: try again now (else on the next connection)
+        }
+        throw BatonException(BatonException.SAVED_ON_PHONE, MachineNames.SAVED_ON_PHONE_MESSAGE)
+    }
+
+    /**
+     * The name lives on this phone: the computer is offline ([sendLater]: send it on the next connection) or its
+     * bridge can't rename. Returns the name shown now.
+     */
+    private fun keepNameOnPhone(rt: MachineRuntime, clean: String, sendLater: Boolean): String {
+        if (runtimes[rt.id] !== rt) return rt.paired.name
+        val shown = when {
+            clean.isNotEmpty() -> clean
+            // "" while offline: show the host name the bridge will restore.
+            sendLater -> rt.info?.hostname?.takeIf { it.isNotBlank() }?.let(MachineNames::fromHostname) ?: rt.paired.name
+            // "" on an old bridge: follow the computer's own name again (as before machine.rename).
+            else -> rt.info?.name?.takeIf { it.isNotBlank() } ?: rt.paired.name
+        }
+        rt.nameCustom = sendLater || clean.isNotEmpty()
+        rt.pendingName = if (sendLater) clean else null
+        setPairedName(rt, shown)
+        persistName(rt)
+        publish()
+        return shown
+    }
+
+    /** The bridge renamed the computer: follow its name from now on. */
+    private fun adoptBridgeName(rt: MachineRuntime, info: MachineInfo) {
+        if (runtimes[rt.id] !== rt) return
+        rt.info = info
+        rt.nameCustom = false
+        rt.pendingName = null
+        machinesDirty = true
+        followMachineInfo(rt, info, workingHost = null)
+        persistName(rt)
+        saveCacheSoon(rt)
+        publish()
+    }
+
+    /** A name saved on this phone while the computer was offline: send it now that the link is up. */
+    private fun pushPendingName(rt: MachineRuntime) {
+        val pending = rt.pendingName ?: return
+        if (rt.renameInFlight) return
+        rt.renameInFlight = true
+        val sent = rt.connection.callIfReady(
+            Methods.MACHINE_RENAME,
+            encode(MachineRenameParams(pending)),
+            MachineResult.serializer(),
+            MachineConnection.DEFAULT_TIMEOUT_MS,
+            onResult = { result ->
+                rt.renameInFlight = false
+                when (rt.pendingName) {
+                    pending -> adoptBridgeName(rt, result.machine)
+                    null -> Unit // renamed again online meanwhile; that answer wins
+                    else -> pushPendingName(rt) // renamed again while this was in flight: send the newer name
+                }
+            },
+            onError = { e ->
+                rt.renameInFlight = false
+                if (runtimes[rt.id] === rt && rt.pendingName == pending && !e.isUnreachable()) {
+                    // Too old to rename, or the name was refused: it stays a name on this phone only.
+                    Log.w(TAG, "${rt.paired.name} didn't take the new name: ${e.message}")
+                    rt.pendingName = null
+                    machinesDirty = true
+                    persistName(rt)
+                    publish()
+                }
+            },
+        )
+        if (!sent) rt.renameInFlight = false
+    }
+
+    private fun setPairedName(rt: MachineRuntime, name: String) {
+        if (rt.paired.name != name) {
+            rt.paired = rt.paired.copy(name = name)
+            rt.connection.update(rt.paired)
+            renameInInbox(rt.id, name)
+            linksDirty = true
+        }
+        machinesDirty = true
+    }
+
+    private fun persistName(rt: MachineRuntime) {
+        val id = rt.id
+        val name = rt.paired.name
+        val custom = rt.nameCustom
+        val pending = rt.pendingName
+        scope.launch {
+            try {
+                store.update(id) { it.copy(name = name, nameCustom = custom, pendingName = pending) }
+            } catch (e: BatonException) {
+                Log.w(TAG, "Couldn't save the name of $name: ${e.message}")
+            }
+        }
     }
 
     override suspend fun forgetMachine(machineId: String) {
@@ -1279,6 +1411,10 @@ internal class BatonRepositoryImpl(
         var helloInProgress = false
         var saveJob: Job? = null
 
+        /** Renamed on this phone while offline: send with `machine.rename` on the next connection ("" = host name). */
+        var pendingName: String? = null
+        var renameInFlight = false
+
         fun toState() = MachineState(
             machine = paired,
             link = connection.publicState,
@@ -1288,6 +1424,7 @@ internal class BatonRepositoryImpl(
             lastSeen = lastSeen,
             activeHost = activeHost,
             error = connection.publicError,
+            nameSyncPending = pendingName != null,
         )
     }
 
@@ -1354,7 +1491,6 @@ internal class BatonRepositoryImpl(
         const val MAX_INBOX = 200
         const val MAX_CACHED_TRANSCRIPTS = 6
         const val MAX_CACHED_SESSIONS = 150
-        const val MAX_MACHINE_NAME = 60
         const val MAX_TITLE = 200
         const val CACHE_SAVE_DELAY_MS = 4_000L
         const val CACHE_STATUS_MAX_AGE_MS = 24 * 60 * 60 * 1000L

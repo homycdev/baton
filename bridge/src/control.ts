@@ -64,6 +64,8 @@ export interface ControlHandlers {
   revokeDevice(id: string): boolean;
   installHooks(): Promise<HooksResult>;
   uninstallHooks(): Promise<HooksResult>;
+  /** `baton rename`: as `machine.rename` from a phone (throws `bad_request` for an invalid name). */
+  renameMachine(name: string): MachineInfo;
 }
 
 const MAX_BODY = 64 * 1024;
@@ -130,6 +132,17 @@ export class ControlServer {
     }
     if (method === 'POST' && p === '/hooks/install') return sendJson(res, 200, await h.installHooks());
     if (method === 'POST' && p === '/hooks/uninstall') return sendJson(res, 200, await h.uninstallHooks());
+    if (method === 'POST' && p === '/machine/rename') {
+      let body: unknown;
+      try {
+        body = await readJson(req, MAX_BODY);
+      } catch (e) {
+        return sendJson(res, e instanceof BodyTooLargeError ? 413 : 400, { error: 'bad_request' });
+      }
+      const name = body && typeof body === 'object' ? (body as { name?: unknown }).name : undefined;
+      if (typeof name !== 'string') return sendJson(res, 400, { error: 'bad_request', message: 'name required' });
+      return sendJson(res, 200, { machine: h.renameMachine(name) });
+    }
     req.resume();
     sendJson(res, 404, { error: 'not_found' });
   }
@@ -204,6 +217,11 @@ export class ControlClient {
 
   uninstallHooks(): Promise<HooksResult> {
     return this.request<HooksResult>('POST', '/hooks/uninstall', undefined, 60_000);
+  }
+
+  /** Rename the computer for every phone (`""` restores the host name). */
+  async renameMachine(name: string): Promise<MachineInfo> {
+    return (await this.request<{ machine: MachineInfo }>('POST', '/machine/rename', { name })).machine;
   }
 
   private request<T>(method: string, path: string, body?: unknown, timeoutMs = this.timeoutMs): Promise<T> {

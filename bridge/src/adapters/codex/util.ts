@@ -181,6 +181,11 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+/** Stable transcript id: Codex item ids are only guaranteed unique within a turn. */
+export function transcriptId(turnId: string | undefined, itemId: string): string {
+  return turnId ? `${turnId}:${itemId}` : itemId;
+}
+
 /** A random short id (for client message ids and epochs). */
 export function shortId(): string {
   return Math.random().toString(36).slice(2, 10);

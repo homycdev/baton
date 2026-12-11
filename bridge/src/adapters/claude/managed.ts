@@ -14,6 +14,7 @@ import {
   truncateHead,
   type NoticeKind,
   type NoticeLevel,
+  type Orchestration,
   type SessionStatus,
   type ToolStatus,
   type TranscriptItem,
@@ -21,11 +22,24 @@ import {
 } from '../../protocol.js';
 import { approvalKindFor, buildApprovalRequest, managedResult, sanitizeSuggestions } from './approval-map.js';
 import { InputQueue } from './input-queue.js';
+import {
+  activityOf,
+  finishOrchestration,
+  initialOrchestration,
+  newRef,
+  notificationStatus,
+  orchKindOf,
+  usageTokens,
+  withAgentActivity,
+  withNotification,
+  withToolResult,
+  type OrchRef,
+} from './orchestration.js';
 import { ProgressTracker } from './progress.js';
-import { isPermissionMode, settingSourcesFor, type ClaudeSdk, type Effort, type QueryHandle } from './sdk.js';
+import { isEffort, isPermissionMode, settingSourcesFor, type ClaudeSdk, type Effort, type FlagSettings, type QueryHandle } from './sdk.js';
 import { compactText } from './transcript-map.js';
 import { inputDiff, resultText, todosFrom, toolInputText, toolKind, toolPath, toolResultInfo, toolTitle } from './tools.js';
-import { errorMessage, isRecord, num, oneLine, str, text } from './util.js';
+import { errorMessage, isRecord, num, oneLine, parseTime, str, text } from './util.js';
 
 export type ManagedState = 'starting' | 'live' | 'dormant' | 'closed';
 export type EndReason = 'stopped' | 'slept' | 'exited' | 'failed';
@@ -48,6 +62,8 @@ export interface ManagedHost {
   /** Models reported by a live CLI. */
   models(models: ModelInfo[]): void;
   projectName(cwd: string): string;
+  /** A Workflow / Agent card with what is known from disk laid over it (orchestration.ts); pure. */
+  decorate(s: ManagedSession, item: TranscriptItem): TranscriptItem;
 }
 
 export type Launch = { kind: 'new' } | { kind: 'resume' } | { kind: 'fork'; from: string };
@@ -58,6 +74,8 @@ export interface ManagedInit {
   mode: PermissionMode;
   model?: string;
   effort?: Effort;
+  /** Multi-agent orchestration from the first turn (the `ultracode` session setting). */
+  ultracode?: boolean;
   launch: Launch;
 }
 
@@ -66,6 +84,8 @@ interface Proc {
   input: InputQueue;
   abort: AbortController;
   done: Promise<void>;
+  /** Ultracode passed at start was confirmed (or refused) once this process reported in. */
+  ultracodeChecked?: boolean;
 }
 
 interface StreamState {
@@ -77,6 +97,9 @@ interface StreamState {
 const MAX_RECENT = 400;
 const DELTA_FLUSH_MS = 50;
 const CLOSE_GRACE_MS = 4000;
+/** Card updates from the stream (sub-agent activity, task progress) go out at most this often per call. */
+const ORCH_MIN_MS = 1000;
+const MAX_REFS = 256;
 
 const RESULT_ERRORS: Record<string, string> = {
   error_max_turns: 'Stopped after reaching the maximum number of turns.',
@@ -94,7 +117,12 @@ export class ManagedSession {
   readonly cwd: string;
   mode: PermissionMode;
   model: string | undefined;
+  /** Reasoning effort the next turn runs at, when known: what Baton set, or what the CLI reported. */
   effort: Effort | undefined;
+  /** Multi-agent orchestration is on (the `ultracode` session setting Baton passes). */
+  ultracode: boolean;
+  /** When Baton last switched ultracode (a later marker in the transcript is newer news). */
+  ultracodeSetAt: number | undefined;
   status: SessionStatus = 'idle';
   /** `dormant` until the first open (sessions taken over open lazily on the first message). */
   state: ManagedState = 'dormant';
@@ -108,6 +136,8 @@ export class ManagedSession {
   readonly progress = new ProgressTracker();
 
   private launch: Launch;
+  /** The effort passed to Claude Code at (re)start: chosen by the user, never a reported value. */
+  private effortOption: Effort | undefined;
   private proc: Proc | undefined;
   private opening: Promise<void> | undefined;
   private stopping: EndReason | undefined;
@@ -131,6 +161,16 @@ export class ManagedSession {
   private readonly approvals = new Map<string, Promise<PermissionResult>>();
   private readonly deltaBuf = new Map<string, string>();
   private deltaTimer: NodeJS.Timeout | undefined;
+  /** Workflow / Agent calls of this process (live detail on disk is found through them). */
+  private readonly orchRefs = new Map<string, OrchRef>();
+  /** Background task id → the tool call that launched it. */
+  private readonly taskTools = new Map<string, string>();
+  /** Live background tasks (agents, workflows, shells): the process must not be put to sleep under them. */
+  private readonly bgTasks = new Set<string>();
+  /** The CLI reports the full set itself (background_tasks_changed). */
+  private bgListed = false;
+  private readonly orchTimers = new Map<string, NodeJS.Timeout>();
+  private readonly orchSentAt = new Map<string, number>();
 
   constructor(
     private readonly host: ManagedHost,
@@ -141,6 +181,9 @@ export class ManagedSession {
     this.mode = init.mode;
     this.model = init.model && init.model !== 'default' ? init.model : undefined;
     this.effort = init.effort;
+    this.effortOption = init.effort;
+    this.ultracode = init.ultracode === true;
+    if (this.ultracode) this.ultracodeSetAt = Date.now();
     this.launch = init.launch;
   }
 
@@ -155,6 +198,39 @@ export class ManagedSession {
   /** How the next process start attaches to the conversation. */
   get launchKind(): Launch['kind'] {
     return this.launch.kind;
+  }
+
+  /**
+   * Background work is still running in this process (a workflow, a background agent or shell): it
+   * would die with the process, so the session must not be put to sleep.
+   */
+  get hasBackgroundWork(): boolean {
+    if (this.bgTasks.size > 0) return true;
+    if (this.bgListed) return false;
+    for (const id of this.orchRefs.keys()) {
+      const t = this.recent.get(id)?.tool;
+      if (t?.orchestration?.status === 'running' && t.status !== 'running' && t.status !== 'pending') return true;
+    }
+    return false;
+  }
+
+  /** Workflow / Agent calls this session made (for reading their live detail from disk). */
+  orchestrationRefs(): OrchRef[] {
+    return [...this.orchRefs.values()];
+  }
+
+  /** A recent item by id (the stream's view). */
+  recentItem(id: string): TranscriptItem | undefined {
+    return this.recent.get(id);
+  }
+
+  /** The detail of a card changed on disk: send it again if that changes what phones see. */
+  refreshOrchestration(id: string): void {
+    const item = this.recent.get(id);
+    if (!item?.tool?.orchestration) return;
+    const out = this.host.decorate(this, item);
+    if (out === item || JSON.stringify(out) === JSON.stringify(item)) return;
+    this.updateItem(out);
   }
 
   /**
@@ -256,7 +332,9 @@ export class ManagedSession {
       abortController: abort,
       stderr: (data: string) => log.debug(`claude[${this.nativeId.slice(0, 8)}] ${data.trimEnd().slice(0, 500)}`),
       ...(this.model ? { model: this.model } : {}),
-      ...(this.effort ? { effort: this.effort } : {}),
+      ...(this.effortOption ? { effort: this.effortOption } : {}),
+      // Session-scoped: passed again on every (re)start of the process.
+      ...(this.ultracode ? { settings: { ultracode: true } } : {}),
     };
     const launch = this.launch;
     if (launch.kind === 'new') options.sessionId = this.nativeId;
@@ -299,6 +377,7 @@ export class ManagedSession {
     this.flushDeltas();
     this.finalizeStreams();
     this.interruptOpenTools();
+    this.endOrchestrations(); // background work dies with the process
     this.turnStartedAt = undefined;
     if (reason === 'stopped') {
       this.state = 'closed';
@@ -320,9 +399,9 @@ export class ManagedSession {
     this.host.changed(this);
   }
 
-  /** Close the process because it has been idle; the next message resumes it. */
+  /** Close the process because it has been idle; the next message resumes it. Not while background work runs. */
   async sleep(): Promise<void> {
-    if (!this.proc || this.status === 'running' || this.status === 'waiting') return;
+    if (!this.proc || this.status === 'running' || this.status === 'waiting' || this.hasBackgroundWork) return;
     await this.closeProc('slept');
   }
 
@@ -420,15 +499,71 @@ export class ManagedSession {
     this.host.changed(this);
   }
 
+  /**
+   * Reasoning effort from the next turn on. A live process gets it as a session setting at once; a
+   * sleeping one at its next start. An effort change alone would also turn ultracode off, so it is
+   * sent along while ultracode is on (`keepUltracode`: on here or, e.g., from the user's settings).
+   */
+  async setEffort(effort: Effort, keepUltracode = this.ultracode): Promise<void> {
+    const flags: FlagSettings = keepUltracode ? { effortLevel: effort, ultracode: true } : { effortLevel: effort };
+    await this.applyFlags(flags, `Claude Code refused the effort change`);
+    this.effortOption = effort;
+    this.effort = effort;
+    if (keepUltracode && !this.ultracode) {
+      this.ultracode = true;
+      this.ultracodeSetAt = Date.now();
+    }
+    this.host.changed(this);
+  }
+
+  /** Multi-agent orchestration ("ultracode") on or off from the next turn on. */
+  async setUltracode(enabled: boolean): Promise<void> {
+    await this.applyFlags({ ultracode: enabled }, enabled ? 'Ultracode could not be turned on' : 'Ultracode could not be turned off');
+    this.ultracode = enabled;
+    this.ultracodeSetAt = Date.now();
+    this.host.changed(this);
+  }
+
+  /**
+   * Ultracode passed at start (`--settings`) is not refused there when the account or model cannot
+   * use it: setting it again on the running process is a no-op when it is on and says why otherwise.
+   */
+  private confirmUltracode(proc: Proc): void {
+    proc.q.applyFlagSettings({ ultracode: true }).then(
+      () => undefined,
+      (e: unknown) => {
+        if (this.proc !== proc || !this.ultracode) return;
+        this.ultracode = false;
+        this.ultracodeSetAt = Date.now();
+        this.notice('info', 'warning', `Ultracode is off · ${this.host.projectName(this.cwd)}`, `Claude Code could not turn it on: ${oneLine(errorMessage(e), 300)}`);
+        this.host.changed(this);
+      },
+    );
+  }
+
+  private async applyFlags(flags: FlagSettings, failure: string): Promise<void> {
+    if (this.state === 'closed') throw new BatonError('not_controllable', 'This session was stopped. Resume it to continue.');
+    if (this.opening) await this.opening.catch(() => undefined); // a process being started gets it too
+    const proc = this.proc;
+    if (!proc) return; // applied when the process next starts
+    try {
+      await proc.q.applyFlagSettings(flags);
+    } catch (e) {
+      throw new BatonError('conflict', `${failure}: ${errorMessage(e)}`);
+    }
+  }
+
   private pushUser(textIn: string): void {
     const proc = this.proc;
     if (!proc) throw new BatonError('not_controllable', 'The session is not running');
     if (proc.input.isClosed) throw new BatonError('conflict', 'The session is restarting; try again in a moment');
     const uuid = proc.input.push(textIn, { uuid: randomUUID() });
     const now = Date.now();
-    if (this.status !== 'running' && this.status !== 'waiting') this.interruptRequested = false; // a fresh turn
+    const busy = this.status === 'running' || this.status === 'waiting';
+    if (!busy) this.interruptRequested = false; // a fresh turn
     this.turnId = uuid;
-    this.addItem({ id: uuid, kind: 'user', ts: now, text: truncateHead(textIn, LIMITS.textMax), turnId: uuid });
+    // Sent while Claude works: Claude Code queues it and takes it in at the next step.
+    this.addItem({ id: uuid, kind: 'user', ts: now, text: truncateHead(textIn, LIMITS.textMax), turnId: uuid, ...(busy ? { via: 'queued' as const } : {}) });
     this.status = 'running';
     this.turnStartedAt ??= now;
     this.lastTurnFailed = false;
@@ -491,7 +626,10 @@ export class ManagedSession {
 
   private handle(msg: SDKMessage, proc: Proc): void {
     const m = msg as unknown as Record<string, unknown>;
-    if (m.parent_tool_use_id) return; // subagent traffic: its result shows on the Task tool card
+    if (m.parent_tool_use_id) {
+      this.onSubagent(m); // sub-agent traffic: only its latest activity shows, on the Agent call's card
+      return;
+    }
     switch (m.type) {
       case 'system':
         this.onSystem(m, proc);
@@ -532,6 +670,13 @@ export class ManagedSession {
         const model = text(m.model);
         if (model) this.model = model;
         if (isPermissionMode(m.permissionMode)) this.mode = m.permissionMode;
+        // The level the next message runs at, after settings, caps and model support (newer CLIs).
+        if (isEffort(m.effort)) this.effort = m.effort;
+        else if (m.effort === null) this.effort = undefined;
+        if (this.ultracode && !proc.ultracodeChecked) {
+          proc.ultracodeChecked = true;
+          this.confirmUltracode(proc);
+        }
         if (!this.modelsRequested) {
           this.modelsRequested = true;
           proc.q
@@ -590,9 +735,134 @@ export class ManagedSession {
         }
         return;
       }
+      case 'task_started':
+      case 'task_progress':
+      case 'task_notification':
+      case 'task_updated':
+      case 'background_tasks_changed':
+        this.onTask(m);
+        return;
       default:
         return;
     }
+  }
+
+  // ------------------------------------------------------------------ background tasks and cards
+
+  /** Background task events: which tasks live, and the Workflow / Agent cards they belong to. */
+  private onTask(m: Record<string, unknown>): void {
+    const taskId = text(m.task_id);
+    const toolUseId = text(m.tool_use_id) ?? (taskId ? this.taskTools.get(taskId) : undefined);
+    switch (m.subtype) {
+      case 'task_started': {
+        if (taskId && toolUseId) {
+          this.taskTools.set(taskId, toolUseId);
+          if (this.taskTools.size > MAX_REFS) {
+            const first = this.taskTools.keys().next().value;
+            if (first !== undefined) this.taskTools.delete(first);
+          }
+        }
+        const background = m.is_backgrounded === true || m.task_type === 'local_workflow';
+        if (taskId && background && m.ambient !== true) this.bgTasks.add(taskId);
+        return;
+      }
+      case 'task_progress': {
+        if (!toolUseId || this.recent.get(toolUseId)?.tool?.kind !== 'task') return;
+        const usage = isRecord(m.usage) ? m.usage : undefined;
+        const tokens = num(usage?.total_tokens);
+        this.updateOrchestration(toolUseId, (o) => withAgentActivity(o, text(m.summary), tokens));
+        return;
+      }
+      case 'task_notification': {
+        if (taskId && this.bgTasks.delete(taskId)) this.host.changed(this);
+        if (!toolUseId) return;
+        const usage = isRecord(m.usage) ? m.usage : undefined;
+        const tokens = num(usage?.total_tokens);
+        const isTask = this.recent.get(toolUseId)?.tool?.kind === 'task';
+        this.updateOrchestration(toolUseId, (o) => withNotification(isTask ? withAgentActivity(o, undefined, tokens) : o, m.status, Date.now()), true);
+        return;
+      }
+      case 'task_updated': {
+        const patch = isRecord(m.patch) ? m.patch : undefined;
+        if (!patch || !taskId) return;
+        if (patch.is_backgrounded === true) this.bgTasks.add(taskId);
+        if (!notificationStatus(patch.status)) return;
+        if (this.bgTasks.delete(taskId)) this.host.changed(this);
+        if (toolUseId) this.updateOrchestration(toolUseId, (o) => withNotification(o, patch.status, parseTime(patch.end_time) ?? Date.now()), true);
+        return;
+      }
+      case 'background_tasks_changed': {
+        if (!Array.isArray(m.tasks)) return;
+        this.bgListed = true;
+        this.bgTasks.clear();
+        for (const t of m.tasks) {
+          if (isRecord(t) && t.ambient !== true && text(t.task_id)) this.bgTasks.add(String(t.task_id));
+        }
+        this.host.changed(this);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  /** A sub-agent's message: its latest tool call or text becomes the activity line of its Agent card. */
+  private onSubagent(m: Record<string, unknown>): void {
+    if (m.type !== 'assistant') return;
+    const parent = text(m.parent_tool_use_id);
+    if (!parent || this.recent.get(parent)?.tool?.kind !== 'task') return;
+    const msg = isRecord(m.message) ? m.message : undefined;
+    const activity = activityOf(msg?.content, this.cwd);
+    const tokens = usageTokens(msg?.usage);
+    if (!activity && tokens === undefined) return;
+    this.updateOrchestration(parent, (o) => withAgentActivity(o, activity, tokens));
+  }
+
+  /**
+   * Change one card. Progress goes out at most about once a second per call (the latest state, on a
+   * trailing timer); a card that ends (`urgent`) goes out at once.
+   */
+  private updateOrchestration(id: string, fn: (o: Orchestration) => Orchestration, urgent = false): void {
+    const item = this.recent.get(id);
+    const o = item?.tool?.orchestration;
+    if (!item?.tool || !o) return;
+    const next = fn(o);
+    if (next === o) return;
+    const updated: TranscriptItem = { ...item, tool: { ...item.tool, orchestration: next } };
+    const wait = ORCH_MIN_MS - (Date.now() - (this.orchSentAt.get(id) ?? 0));
+    if (urgent || wait <= 0) {
+      this.sendOrchestration(updated);
+      return;
+    }
+    this.remember(updated);
+    if (this.orchTimers.has(id)) return;
+    const t = setTimeout(() => {
+      this.orchTimers.delete(id);
+      const latest = this.recent.get(id);
+      if (latest) this.sendOrchestration(latest);
+    }, wait);
+    t.unref?.();
+    this.orchTimers.set(id, t);
+  }
+
+  private sendOrchestration(item: TranscriptItem): void {
+    const t = this.orchTimers.get(item.id);
+    if (t) clearTimeout(t);
+    this.orchTimers.delete(item.id);
+    this.orchSentAt.set(item.id, Date.now());
+    if (this.orchSentAt.size > MAX_REFS) {
+      const first = this.orchSentAt.keys().next().value;
+      if (first !== undefined) this.orchSentAt.delete(first);
+    }
+    this.updateItem(item);
+  }
+
+  /** The process ended: cards still running end with it. */
+  private endOrchestrations(): void {
+    const now = Date.now();
+    for (const id of this.orchRefs.keys()) this.updateOrchestration(id, (o) => finishOrchestration(o, 'cancelled', now), true);
+    this.bgTasks.clear();
+    this.bgListed = false;
   }
 
   private onStreamEvent(ev: unknown): void {
@@ -694,6 +964,15 @@ export class ManagedSession {
         const diff = name === 'Edit' || name === 'MultiEdit' || name === 'Write' ? inputDiff(name, input, this.cwd) : undefined;
         const inputText = toolInputText(name, input);
         const prev = this.recent.get(toolId);
+        const orchKind = orchKindOf(name);
+        if (orchKind && !this.orchRefs.has(toolId)) {
+          this.orchRefs.set(toolId, newRef(orchKind, toolId, input, ts));
+          if (this.orchRefs.size > MAX_REFS) {
+            const first = this.orchRefs.keys().next().value;
+            if (first !== undefined) this.orchRefs.delete(first);
+          }
+        }
+        const orchestration = orchKind ? (prev?.tool?.orchestration ?? initialOrchestration(orchKind, toolId, input, prev?.ts ?? ts)) : undefined;
         const item: TranscriptItem = {
           id: toolId,
           kind: 'tool',
@@ -708,6 +987,7 @@ export class ManagedSession {
             ...(p ? { path: p } : {}),
             ...(todos ? { todos } : {}),
             ...(diff ? { diff } : {}),
+            ...(orchestration ? { orchestration } : {}),
           },
         };
         if (prev) this.updateItem(item);
@@ -739,6 +1019,8 @@ export class ManagedSession {
     if (info.diff) tool.diff = info.diff;
     if (info.todos) tool.todos = info.todos;
     tool.durationMs = info.durationMs ?? Math.max(0, Date.now() - call.ts);
+    const ref = this.orchRefs.get(id);
+    if (ref && tool.orchestration) tool.orchestration = withToolResult(tool.orchestration, ref, info.status, structured, Date.now());
     this.toolCalls.delete(id);
     this.updateItem({ ...item, tool });
   }
@@ -818,6 +1100,10 @@ export class ManagedSession {
     this.toolCalls.clear();
     this.blockIndex.clear();
     this.ordinals.clear();
+    for (const t of this.orchTimers.values()) clearTimeout(t);
+    this.orchTimers.clear();
+    this.orchSentAt.clear();
+    this.orchRefs.clear(); // background tasks keep running; their cards were in the previous conversation
     this.contextTokens = undefined;
     this.host.rekeyed(this, old);
   }
@@ -853,10 +1139,13 @@ export class ManagedSession {
   }
 
   private interruptOpenTools(): void {
+    const now = Date.now();
     for (const [id] of this.toolCalls) {
       const item = this.recent.get(id);
       if (item?.tool && (item.tool.status === 'running' || item.tool.status === 'pending')) {
-        this.updateItem({ ...item, tool: { ...item.tool, status: 'error', output: item.tool.output ?? 'Interrupted' } });
+        const tool = { ...item.tool, status: 'error' as const, output: item.tool.output ?? 'Interrupted' };
+        if (tool.orchestration) tool.orchestration = finishOrchestration(tool.orchestration, 'cancelled', now);
+        this.updateItem({ ...item, tool });
       }
     }
     this.toolCalls.clear();
@@ -895,16 +1184,18 @@ export class ManagedSession {
 
   private addItem(item: TranscriptItem): void {
     this.flushDeltas();
-    this.remember(item);
-    this.host.hub.addItem(this.hubId, item);
+    const out = item.tool?.orchestration ? this.host.decorate(this, item) : item;
+    this.remember(out);
+    this.host.hub.addItem(this.hubId, out);
   }
 
   private updateItem(item: TranscriptItem): void {
     // While held, chunks of this item are dropped: the full replacement carries them.
     if (this.deltaHolds > 0) this.deltaBuf.delete(item.id);
     else this.flushDeltas();
-    this.remember(item);
-    this.host.hub.updateItem(this.hubId, item);
+    const out = item.tool?.orchestration ? this.host.decorate(this, item) : item;
+    this.remember(out);
+    this.host.hub.updateItem(this.hubId, out);
   }
 
   private notice(kind: NoticeKind, level: NoticeLevel, title: string, body: string | undefined): void {

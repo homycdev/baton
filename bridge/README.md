@@ -10,11 +10,12 @@ then on connect over TLS pinned to this computer's certificate. Nothing goes thr
 
 ## Requirements
 
-- macOS or Linux, with Node.js 20 or newer (the test suite needs 21 or newer).
+- macOS or Linux, with Node.js 22 or newer.
 - Claude Code and/or the Codex CLI installed and signed in as usual. The bridge uses your existing
   logins and never asks for API keys.
 - `curl`, only for the optional [Claude Code hooks](#approve-from-phone-claude-code-hooks). It
   comes with macOS and most Linux distributions.
+- `git`, only for [fan-out runs](#fan-out-runs-and-worktrees) that get their own worktree.
 - The Baton app on an Android phone that can reach this computer: the same Wi-Fi/LAN, or both on
   the same [Tailscale](#remote-access-with-tailscale) network.
 
@@ -53,12 +54,27 @@ you need a new code, for example to add a second phone. Other commands:
 | `baton status` | whether the bridge is running, its addresses, phones, agents and away state |
 | `baton devices` | paired phones and when they were last seen |
 | `baton devices revoke <id>` | unpair a phone at once (its open connections are closed) |
+| `baton rename "Work laptop"` | rename this computer for every phone; `baton rename --reset` goes back to the host name |
 | `baton start --port 3000 --name "Work laptop"` | change the port and the name phones see (both are saved) |
 | `baton start --host 100.101.102.103` | listen on one address only, for example only on Tailscale |
 | `baton help` | everything else |
 
 Stop a foreground bridge with Ctrl+C. Pending phone approvals are cancelled, so terminal sessions go
 back to asking on the computer.
+
+### Renaming the computer
+
+Phones show the name from the bridge, which defaults to the host name. Change it from the app (machine
+settings) or on the computer:
+
+```sh
+baton rename "Work laptop"    # 1–64 characters, one line
+baton rename --reset          # back to the host name
+```
+
+The new name is saved in `~/.baton/config.json`, announced again on the local network, and connected
+phones show it at once. While the bridge is not running, `baton rename` writes the config file and the
+phones see the new name when the bridge starts.
 
 ## Run at login
 
@@ -120,6 +136,27 @@ force **on** or **off**, and change the idle time, from the app. On macOS the id
 state come from `ioreg`. On Linux they come from `loginctl` (or `xprintidle`); where neither is
 available you always count as present.
 
+## Fan-out runs and worktrees
+
+The app can run one task on several agents and computers at once and compare the results. When two
+runs would work in the same git repository on one computer, the bridge gives each its own
+[git worktree](https://git-scm.com/docs/git-worktree), so they cannot step on each other or on your
+own checkout:
+
+- The checkout goes to `~/.baton/worktrees/<repo>-<id>-<n>`, on a new branch `baton/<id>-<n>` made
+  from the repository's current commit. Your uncommitted changes stay in your checkout; the run only
+  sees what is committed. Nothing is pushed anywhere.
+- Each worktree is a full checkout without build output or installed dependencies, so the agent may
+  have to install them again, and large repositories take disk space for every run.
+- The repository's git hooks do not run while the worktree is created.
+- The app's **Discard** removes a run's worktree (`git worktree remove --force`) and, if you choose,
+  its branch. It only ever touches folders it created in `~/.baton/worktrees` and `baton/` branches.
+  Work in a worktree that was not committed is lost when you discard it.
+- To keep a run, ask its agent (or merge yourself) to bring the `baton/…` branch into your branch.
+
+You can also clean up by hand: `git worktree list` in the repository shows Baton's worktrees, and
+`git worktree remove <path>` / `git branch -D baton/<id>-<n>` remove them.
+
 ## Security model
 
 - **TLS with certificate pinning.** On first start the bridge creates a self-signed ECDSA P-256
@@ -144,6 +181,8 @@ Files in `~/.baton` (or `$BATON_HOME`):
 
 ```
 config.json         machine id, name, port, settings, paired devices (token hashes) – 0600
+session-meta.json   fan-out group and worktree of each run (so they survive restarts) – 0600
+worktrees/          git worktrees of isolated fan-out runs
 tls/cert.pem        certificate (public)
 tls/key.pem         private key – 0600
 run/hook.sock       hook relay socket – 0600

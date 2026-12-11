@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import os from 'node:os';
 import {
   ClaudeAdapter,
@@ -9,11 +10,13 @@ import {
   type HookInstallOptions,
   type HookInstallResult,
 } from './adapters/claude/index.js';
+import { resolveClaudeHome } from './adapters/claude/paths.js';
+import { globalConfigFiles, WorkspaceTrust } from './adapters/claude/trust.js';
 import { CodexAdapter } from './adapters/codex/index.js';
 import type { AgentAdapter } from './adapters/types.js';
 import { findDeviceByToken } from './auth.js';
 import { PresenceMonitor } from './away.js';
-import { ConfigStore, isValidPort, type DeviceRecord } from './config.js';
+import { ConfigStore, isValidPort, validateMachineName, type DeviceRecord } from './config.js';
 import {
   ControlServer,
   type BridgeStatus,
@@ -25,7 +28,7 @@ import { ensureDirSync } from './fsutil.js';
 import { HookServer, type HookHandler } from './hook-server.js';
 import { Hub } from './hub.js';
 import { log } from './log.js';
-import { MdnsAdvertiser } from './mdns.js';
+import { MdnsAdvertiser, type MdnsOptions } from './mdns.js';
 import { candidateHosts, type NetDeps } from './net.js';
 import { PairingCodes, buildPairingLink, handlePairRequest, type PairDeviceInput } from './pairing.js';
 import { batonPaths, type BatonPaths } from './paths.js';
@@ -41,11 +44,20 @@ import {
 import type { BridgeContext } from './rpc.js';
 import { BridgeServer } from './server.js';
 import { SERVICE_LABEL } from './service.js';
+import { SessionMetaStore } from './session-meta.js';
 import { ensureTls, type TlsMaterial } from './tls.js';
 import { BRIDGE_VERSION } from './version.js';
 
 /** Longest a held PermissionRequest waits for the phone (the installed hook timeout is 3600 s). */
 export const HOOK_HOLD_MS = 3_580_000;
+
+/** How often fan-out records of sessions that are long gone are forgotten. */
+const META_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+/** Claude Code's workspace trust, read only (adapters/claude/trust.ts). */
+export interface TrustChecker {
+  isTrusted(dir: string): Promise<boolean>;
+}
 
 export interface ClaudeAdapterLike extends AgentAdapter, HookHandler {}
 
@@ -82,6 +94,13 @@ export interface BridgeOptions {
   pingIntervalMs?: number;
   /** How long start() waits for adapters before continuing without them (default 15 s). */
   adapterInitTimeoutMs?: number;
+  /**
+   * Claude Code's workspace trust for `Project.trusted`/`FsEntry.trusted`. Default: read from Claude
+   * Code's global config like the Claude adapter does; `null`: not reported (tests).
+   */
+  workspaceTrust?: TrustChecker | null;
+  /** mDNS seams for tests (Bonjour factory, interfaces, host name). */
+  mdnsDeps?: Pick<MdnsOptions, 'createBonjour' | 'interfaces' | 'hostname' | 'watchIntervalMs'>;
 }
 
 export interface BridgeEvents {
@@ -143,6 +162,9 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
   private codexShared: Promise<void> = Promise.resolve();
   private stopping?: Promise<void>;
   private configStore?: ConfigStore;
+  private metaStore?: SessionMetaStore;
+  private metaPruneTimer?: NodeJS.Timeout;
+  private readonly trust: TrustChecker | undefined;
   /** Devices being revoked: refused even while config.json cannot be written. */
   private readonly revoked = new Set<string>();
 
@@ -157,8 +179,17 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
       pollMs: opts.presencePollMs,
     });
     this.hooks = opts.hooks ?? DEFAULT_HOOKS;
-    this.claude = opts.adapters?.claude ?? new ClaudeAdapter({ presence: this.presence, hookHoldMs: HOOK_HOLD_MS });
+    this.claude =
+      opts.adapters?.claude ??
+      new ClaudeAdapter({
+        presence: this.presence,
+        hookHoldMs: HOOK_HOLD_MS,
+        // A fan-out worktree inherits the workspace trust of the repository it was checked out from.
+        trustRoot: (cwd) => this.metaStore?.trustRootFor(cwd),
+      });
     this.codex = opts.adapters?.codex ?? new CodexAdapter({ presence: this.presence, batonHome: this.paths.home });
+    this.trust =
+      opts.workspaceTrust === null ? undefined : (opts.workspaceTrust ?? new WorkspaceTrust(globalConfigFiles(resolveClaudeHome())));
   }
 
   /**
@@ -195,9 +226,13 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
       revokeDevice: (id) => this.revokeDevice(id),
       installHooks: () => this.installHooksDetailed(),
       uninstallHooks: () => this.uninstallHooksDetailed(),
+      renameMachine: (name) => this.renameMachine(name),
     });
     await this.controlServer.start();
     this.configStore = ConfigStore.load(this.paths.configFile);
+    // Like config.json, only the bridge that owns the control socket reads (and later rewrites) it.
+    this.metaStore = SessionMetaStore.load(this.paths.sessionMetaFile);
+    this.hub.useMetaStore(this.metaStore);
 
     if (opts.name !== undefined) this.config.setName(opts.name);
     if (opts.port !== undefined && isValidPort(opts.port)) this.config.setPort(opts.port);
@@ -240,6 +275,7 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
 
     if (opts.mdns !== false) {
       this.mdns = new MdnsAdvertiser({
+        ...opts.mdnsDeps,
         machineId: this.config.machineId,
         name: this.config.name,
         port: bound,
@@ -290,6 +326,34 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
 
   async uninstallHooks(): Promise<void> {
     await this.uninstallHooksDetailed();
+  }
+
+  /**
+   * Rename this computer for every phone (`machine.rename`, `baton rename`): validated (throws
+   * `bad_request`), saved in config.json, re-announced over mDNS and broadcast as `machine.updated`.
+   * `""` restores the host name.
+   */
+  renameMachine(raw: string): MachineInfo {
+    const name = validateMachineName(raw);
+    const before = this.config.name;
+    const after = this.config.setName(name);
+    if (after !== before) {
+      log.info(`this computer is now called "${after}"`);
+      void this.mdns?.rename(after);
+    }
+    this.broadcastMachine();
+    return this.machineInfo();
+  }
+
+  /** Isolated fan-out runs get their git worktrees here (PROTOCOL §6). */
+  get worktreesDir(): string {
+    return this.paths.worktreesDir;
+  }
+
+  /** Claude Code's workspace trust of `dir`; undefined when unknown or when Claude Code is not available here. */
+  async workspaceTrusted(dir: string): Promise<boolean | undefined> {
+    if (!this.trust || !this.agentInfo(this.claude).available) return undefined;
+    return this.trust.isTrusted(dir);
   }
 
   // ------------------------------------------------------------------------------- operations
@@ -417,6 +481,8 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
 
   private async stopInternal(): Promise<void> {
     log.info('shutting down');
+    if (this.metaPruneTimer) clearInterval(this.metaPruneTimer);
+    this.metaPruneTimer = undefined;
     this.presence.stop();
     await this.mdns?.stop().catch((e: unknown) => log.debug('mDNS stop failed', e));
     // Held hook requests get "no decision" so Claude Code's own dialogs carry on.
@@ -434,7 +500,9 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
   private async initAdapters(): Promise<void> {
     this.adaptersStarted = true;
     const timeoutMs = this.opts.adapterInitTimeoutMs ?? 15_000;
-    const all = Promise.allSettled([this.initAdapter(this.claude), this.initAdapter(this.codex)]);
+    const all = Promise.allSettled([this.initAdapter(this.claude), this.initAdapter(this.codex)]).then(() =>
+      this.startMetaPruning(),
+    );
     const timer = delay(timeoutMs);
     const finished = await Promise.race([all.then(() => true), timer.promise.then(() => false)]);
     timer.cancel();
@@ -463,6 +531,28 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
       this.applyCodexShared();
     }
     this.broadcastMachine();
+  }
+
+  /** Once the adapters listed their sessions: forget long-gone fan-out records now and every few hours. */
+  private startMetaPruning(): void {
+    if (this.stopping || this.metaPruneTimer) return;
+    this.pruneMeta();
+    this.metaPruneTimer = setInterval(() => this.pruneMeta(), META_PRUNE_INTERVAL_MS);
+    this.metaPruneTimer.unref();
+  }
+
+  /** Forget fan-out records of sessions no adapter listed for 30 days (worktrees still on disk stay). */
+  pruneMeta(): number {
+    const store = this.metaStore;
+    if (!store) return 0;
+    try {
+      const dropped = store.prune({ isListed: (id) => !!this.hub.getBaseSession(id), exists: (p) => fs.existsSync(p) });
+      if (dropped) log.info(`forgot ${dropped} fan-out record(s) of sessions that are long gone`);
+      return dropped;
+    } catch (e) {
+      log.warn('could not prune fan-out records', e);
+      return 0;
+    }
   }
 
   /** Tell the Codex adapter the saved "Codex terminal control" setting (serialized). */

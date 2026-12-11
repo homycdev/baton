@@ -15,6 +15,7 @@ import path from 'node:path';
 import { renderStructuredPatch, unifiedDiff, type StructuredHunk } from './diff.js';
 import { isSecretPath } from './secrets.js';
 import { displayPath, firstLine, isRecord, num, oneLine, str, stripAnsi, text } from './util.js';
+import { workflowMeta } from './workflow-meta.js';
 
 const TITLE_MAX = 120;
 
@@ -47,6 +48,8 @@ export function toolKind(name: string): ToolKind {
     case 'Task':
     case 'Agent':
       return 'task';
+    case 'Workflow':
+      return 'workflow';
     case 'TodoWrite':
     case 'TodoRead':
     case 'TaskCreate':
@@ -151,6 +154,11 @@ export function toolTitle(name: string, input: unknown, cwd?: string): string {
       title = d ? `Agent: ${oneLine(d, 100)}` : 'Run agent';
       break;
     }
+    case 'Workflow': {
+      const n = workflowName(input);
+      title = n ? `Workflow: ${oneLine(n, 100)}` : 'Run workflow';
+      break;
+    }
     case 'TodoWrite': {
       const todos = todosFrom(input);
       title = todos ? `Update todos (${todos.filter((t) => t.status === 'completed').length}/${todos.length} done)` : 'Update todos';
@@ -229,10 +237,22 @@ export function toolInputText(name: string, input: unknown): string | undefined 
     case 'TodoWrite':
       out = undefined; // shown as todos
       break;
+    case 'Workflow': {
+      // The script itself reads better than its JSON-escaped form; other fields as JSON.
+      const { script, ...rest } = i;
+      out = text(script) ?? (Object.keys(rest).length ? prettyJson(rest) : undefined);
+      break;
+    }
     default:
       out = Object.keys(i).length ? prettyJson(i) : undefined;
   }
   return truncateHead(out, LIMITS.toolInputMax);
+}
+
+/** A Workflow call's name: the script's `meta.name`, else the predefined workflow it names. */
+export function workflowName(input: unknown): string | undefined {
+  const i = inputOf(input);
+  return workflowMeta(i.script)?.name ?? text(i.name);
 }
 
 export function prettyJson(v: unknown, max = LIMITS.approvalDetailMax): string {

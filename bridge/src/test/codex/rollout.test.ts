@@ -319,4 +319,53 @@ describe('codex adapter: observed sessions from rollouts', () => {
     assert.equal(h.conn.of('notice').find((n) => n.sessionId === sid)?.body, 'Observed answer');
     h.hub.unsubscribe(h.conn, sid);
   });
+
+  it('an observed "ultra" turn that delegates: effort, ultracode and the agents cards from the rollout', async () => {
+    const sid = `codex:${T1}`;
+    const agent = '019c3333-0000-7000-8000-0000000000d1';
+    h.hub.subscribe(h.conn, sid);
+    await tick(150);
+    h.conn.clear();
+    const collab = (id: string, tool: string, states: Json): Json => ({
+      type: 'CollabAgentToolCall',
+      id,
+      tool,
+      status: 'completed',
+      sender_thread_id: T1,
+      receiver_thread_ids: [agent],
+      receiver_agents: [{ thread_id: agent, agent_nickname: 'Hypatia', agent_role: 'explorer' }],
+      prompt: tool === 'spawn_agent' ? 'Map the parser module' : null,
+      model: null,
+      reasoning_effort: null,
+      agents_states: states,
+    });
+    fs.appendFileSync(
+      file,
+      line('turn_context', { turn_id: 'turn-2', model: 'gpt-5.6-sol', approval_policy: 'untrusted', effort: 'ultra' }) +
+        taskStarted('turn-2') +
+        itemCompleted('turn-2', collab('sp1', 'spawn_agent', { [agent]: { status: 'pending_init', message: null } })) +
+        itemCompleted('turn-2', collab('wt1', 'wait', { [agent]: { status: 'completed', message: 'Parser mapped' } })) +
+        taskComplete('turn-2', 'Done'),
+    );
+    await waitFor(() => h.hub.getSession(sid)?.effort === 'ultra', 5000, 'ultra effort');
+    const s = h.hub.getSession(sid);
+    assert.equal(s?.ultracode, true, 'observed ultra turns show as ultracode');
+    assert.equal(s?.capabilities.ultracode, false, 'but only Baton-run threads can switch it');
+    assert.equal(s?.capabilities.setEffort, false);
+    const cards = (): TranscriptItemLike[] => h.conn.events.filter((e) => e.event === 'item.added' || e.event === 'item.updated').map((e) => (e.data as { item: TranscriptItemLike }).item);
+    await waitFor(() => cards().some((i) => i.id === 'turn-2:agents' && i.tool?.orchestration?.status === 'completed'), 5000, 'completed agents card');
+    const last = cards().filter((i) => i.id === 'turn-2:agents').at(-1);
+    assert.equal(last?.tool?.kind, 'workflow');
+    assert.deepEqual(last?.tool?.orchestration?.agents.map((a) => [a.label, a.status, a.activity]), [['Hypatia (explorer)', 'done', 'Parser mapped']]);
+    assert.equal(h.conn.of('item.added').filter((e) => e.item.id === 'turn-2:agents').length, 1);
+    const spawn = cards().filter((i) => i.id === 'turn-2:sp1').at(-1);
+    assert.equal(spawn?.tool?.kind, 'task');
+    assert.equal(spawn?.tool?.orchestration?.status, 'completed', 'the spawn card follows the agent to the end');
+    h.hub.unsubscribe(h.conn, sid);
+  });
 });
+
+interface TranscriptItemLike {
+  id: string;
+  tool?: { kind: string; orchestration?: { status: string; agents: { label: string; status: string; activity?: string }[] } };
+}

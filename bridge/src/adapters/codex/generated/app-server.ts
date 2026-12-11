@@ -396,12 +396,24 @@ export interface ThreadForkParams {
   excludeTurns?: boolean;
 }
 
+/**
+ * Reasoning effort names come from the model catalog (`Model.supportedReasoningEfforts`); 0.146
+ * lists low, medium, high, xhigh, max and — for multi-agent v2 models such as gpt-5.6-sol —
+ * "ultra" ("Maximum reasoning with automatic task delegation"). The `multiAgentMode` fields of
+ * thread/start, turn/start and thread/settings/update are deprecated and ignored: "Use
+ * `effort: "ultra"` for proactive multi-agent behavior" (and `ThreadSettings.multiAgentMode` is
+ * always "explicitRequestOnly"). Verified against the 0.146 binary with a mock provider: "ultra"
+ * is accepted by thread/start config, thread/settings/update and turn/start, and reaches the model
+ * as reasoning effort "max".
+ */
+export type ReasoningEffort = string;
+
 export interface ThreadSettingsUpdateParams {
   threadId: string;
   approvalPolicy?: AskForApproval | null;
   sandboxPolicy?: SandboxPolicy | null;
   model?: string | null;
-  effort?: string | null;
+  effort?: ReasoningEffort | null;
   collaborationMode?: CollaborationMode | null;
 }
 
@@ -460,9 +472,16 @@ export interface Model {
   displayName: string;
   description: string;
   hidden: boolean;
-  supportedReasoningEfforts: { reasoningEffort: string; description: string }[];
-  defaultReasoningEffort: string;
+  supportedReasoningEfforts: { reasoningEffort: ReasoningEffort; description: string }[];
+  defaultReasoningEffort: ReasoningEffort;
   isDefault: boolean;
+}
+
+export interface ModelListParams {
+  cursor?: string | null;
+  limit?: number | null;
+  /** Include models hidden from the default picker (e.g. the one config.toml names). */
+  includeHidden?: boolean | null;
 }
 
 export interface ModelListResponse {

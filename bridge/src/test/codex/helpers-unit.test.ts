@@ -3,7 +3,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { collaborationMode, isKnownMode, modeOptions, parseConfig, parseModels, planSupportedFrom, policyOverrides, startPolicy } from '../../adapters/codex/modes.js';
+import {
+  EFFORT_ULTRA,
+  collaborationMode,
+  effortsFor,
+  isKnownMode,
+  modeOptions,
+  parseConfig,
+  parseModels,
+  planSupportedFrom,
+  policyOverrides,
+  sortEfforts,
+  startPolicy,
+  supportsUltra,
+} from '../../adapters/codex/modes.js';
 import { modeFromPolicy } from '../../adapters/codex/rollout.js';
 import { capabilitiesFor, isSubAgentThread, originFor, originFromOriginator, parseThread, projectName, resumeCommand, statusFromThreadStatus, threadTitle } from '../../adapters/codex/sessions.js';
 import { compareVersions, displayCommand, parseVersion, shellJoin } from '../../adapters/codex/util.js';
@@ -84,8 +97,37 @@ describe('codex modes and models', () => {
     assert.deepEqual(cat.models.map((m) => m.id), ['gpt-5.5', 'gpt-a']);
     assert.equal(cat.defaultModel, 'gpt-5.5');
     assert.equal(cat.models[0].isDefault, true);
-    assert.deepEqual(cat.efforts, ['low', 'high']);
+    // The configured effort ("medium") is offered too.
+    assert.deepEqual(cat.efforts, ['low', 'medium', 'high']);
+    assert.equal(cat.defaultEffort, 'medium', 'config.toml wins');
     assert.deepEqual(cat.byId.get('gpt-hidden')?.efforts, ['xhigh']);
+  });
+
+  it('efforts: max and ultra ordered, unknown ones last; default effort from the default model', () => {
+    assert.deepEqual(sortEfforts(['ultra', 'max', 'low', 'turbo', 'xhigh', 'minimal', 'low']), ['minimal', 'low', 'xhigh', 'max', 'ultra', 'turbo']);
+    const noConfig = parseConfig({ config: {} });
+    const effort = (e: string): { reasoningEffort: string; description: string } => ({ reasoningEffort: e, description: '' });
+    const cat = parseModels(
+      {
+        data: [
+          { id: 's', model: 'gpt-sol', displayName: 'Sol', description: '', hidden: false, isDefault: true, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(effort), defaultReasoningEffort: 'low' },
+          { id: 'l', model: 'gpt-luna', displayName: 'Luna', description: '', hidden: false, isDefault: false, supportedReasoningEfforts: ['low', 'medium', 'high'].map(effort), defaultReasoningEffort: 'medium' },
+          // A later page repeating a model does not list it twice.
+          { id: 'l', model: 'gpt-luna', displayName: 'Luna', description: '', hidden: false, isDefault: false, supportedReasoningEfforts: [], defaultReasoningEffort: 'medium' },
+        ],
+      },
+      noConfig,
+    );
+    assert.deepEqual(cat.models.map((m) => m.id), ['gpt-sol', 'gpt-luna']);
+    assert.deepEqual(cat.efforts, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    assert.equal(cat.defaultEffort, 'low');
+    assert.deepEqual(effortsFor(cat, 'gpt-luna'), ['low', 'medium', 'high']);
+    assert.deepEqual(effortsFor(cat, 'unknown-model'), cat.efforts, 'unknown models: every known effort');
+    assert.equal(supportsUltra(cat, 'gpt-sol'), true);
+    assert.equal(supportsUltra(cat, 'gpt-luna'), false);
+    assert.equal(supportsUltra(cat, undefined), true);
+    assert.equal(supportsUltra(parseModels({ data: [] }, noConfig), 'x'), false, 'nothing listed: no ultra');
+    assert.equal(EFFORT_ULTRA, 'ultra');
   });
 });
 
@@ -127,6 +169,9 @@ describe('codex thread → session fields', () => {
     assert.equal(isSubAgentThread({ source: { subAgent: { thread_spawn: {} } } }), true);
     assert.equal(isSubAgentThread({ source: 'cli' }), false);
     assert.equal(capabilitiesFor('managed').send, true);
+    assert.equal(capabilitiesFor('managed').setEffort, false, 'only with efforts to choose from');
+    assert.equal(capabilitiesFor('managed', { setEffort: true, ultracode: true }).ultracode, true);
+    assert.equal(capabilitiesFor('observed', { setEffort: true, ultracode: true }).setEffort, false, 'never for threads Baton does not run');
     assert.equal(capabilitiesFor('observed').takeover, true);
     assert.equal(capabilitiesFor('history').send, false);
     assert.deepEqual(statusFromThreadStatus({ type: 'active', activeFlags: ['waitingOnApproval'] }), { status: 'waiting', waitingFor: 'approval' });

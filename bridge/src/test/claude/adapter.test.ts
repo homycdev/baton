@@ -119,7 +119,7 @@ describe('discovery', () => {
     assert.equal(s.status, 'waiting');
     assert.equal(s.waitingFor, 'permission prompt');
     assert.equal(s.model, 'claude-opus-4-5');
-    assert.deepEqual(s.capabilities, { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: process.platform !== 'win32' });
+    assert.deepEqual(s.capabilities, { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: process.platform !== 'win32', setEffort: false, ultracode: false });
     assert.equal(s.resumeCommand, undefined);
     assert.equal(get(env, 'dead0000-0000-4000-8000-000000000000'), undefined, 'dead processes are skipped');
   });
@@ -133,7 +133,7 @@ describe('discovery', () => {
     assert.equal(s.gitBranch, 'feature/x');
     assert.equal(s.lastActivity, 'Tests added.');
     assert.equal(s.resumeCommand, `cd '/work/lib' && claude --resume ${PAST}`);
-    assert.deepEqual(s.capabilities, { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: false });
+    assert.deepEqual(s.capabilities, { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: false, setEffort: false, ultracode: false });
     assert.equal(get(env, EMPTY), undefined);
   });
 

@@ -86,19 +86,19 @@ The client must send `hello` first; other requests before it fail with `bad_requ
 | `session.history` | `{sessionId, cursor, limit?=100}` | `{items: TranscriptItem[], cursor?: string}` — older items, oldest first; no `cursor` = beginning reached. A page (here and in `session.subscribe`) holds at most about 4 MB of serialized items, so it can contain fewer than `limit` items: page by `cursor`, never treat a short page as the end |
 | `session.send` | `{sessionId, text}` | `{}` — while `running`, managed sessions steer/queue the message. For an observed session with `capabilities.nudge` it is delivered as a labelled note from Baton through the agent's cross-session inbox (not a user prompt) |
 | `session.interrupt` | `{sessionId}` | `{}` |
-| `session.start` | `{agent, cwd, prompt, model?, mode?, effort?, ultracode?, group?, isolate?}` | `{session: Session}` — fan-out fields: see §6 |
+| `session.start` | `{agent, cwd, prompt, model?, mode?, effort?, ultracode?, group?, isolate?}` | `{session: Session}` — `effort` must be one of `AgentInfo.efforts` when the agent lists them (else `bad_request`); `ultracode: true` needs `AgentInfo.ultracode` (else `unsupported`); fan-out fields: see §6 |
 | `session.takeover` | `{sessionId}` | `{session: Session}` — resumes an `observed`/`history` session as `managed` (may fork: returned `session.id` can differ) |
 | `session.setMode` | `{sessionId, mode}` | `{}` |
 | `session.setModel` | `{sessionId, model}` | `{}` |
 | `session.stop` | `{sessionId}` | `{}` — ends the managed process; session becomes `history` |
 | `session.rename` | `{sessionId, title}` | `{}` |
-| `session.setEffort` | `{sessionId, effort}` | `{}` — one of the agent's `AgentInfo.efforts`; needs `capabilities.setEffort`; applies from the next turn |
-| `session.setUltracode` | `{sessionId, enabled}` | `{}` — Claude multi-agent orchestration ("ultracode") for the session's next turns; needs `capabilities.ultracode` |
+| `session.setEffort` | `{sessionId, effort}` | `{}` — one of the agent's `AgentInfo.efforts` (else `bad_request`); applies from the next turn. `unsupported`: the agent cannot change effort at all; `not_controllable`: this session cannot (`capabilities.setEffort` false or absent) |
+| `session.setUltracode` | `{sessionId, enabled}` | `{}` — multi-agent orchestration for the session's next turns: Claude Code's session-scoped `ultracode` setting; for Codex the `ultra` reasoning effort (`false` returns to the previous effort); `enabled` is a boolean. `unsupported` / `not_controllable` as for `session.setEffort` (`capabilities.ultracode`) |
 | `session.discardWorktree` | `{sessionId, deleteBranch}` | `{}` — fan-out cleanup (§6): stops the session if live, removes its worktree (`git worktree remove --force`) and optionally its branch. Destructive: the phone confirms first |
-| `machine.rename` | `{name}` | `{machine: MachineInfo}` — renames this computer for every phone: saved in the bridge config, re-advertised over mDNS, broadcast as `machine.updated`. Trimmed, 1–64 characters, no control characters; `""` restores the hostname |
+| `machine.rename` | `{name}` | `{machine: MachineInfo}` — renames this computer for every phone: saved in the bridge config, re-advertised over mDNS, broadcast as `machine.updated`. Trimmed (inner runs of white space become one space), 1–64 characters with at least one visible one, no control characters, line breaks or bidirectional overrides (else `bad_request`); `""` restores the hostname. On the computer: `baton rename <name>` / `baton rename --reset` |
 | `approval.respond` | `{approvalId, decision, message?, answers?}` | `{}` — `decision`: `allow` \| `allowAlways` \| `deny`; `answers` for `question` approvals: `{ "<questionId>": "<option label or free text>" }` |
-| `projects.list` | `{}` | `{projects: Project[]}` |
-| `fs.list` | `{path?}` (default home) | `{path, parent?, entries: [{name, path, isDir, isProject}]}` — directories only, hidden dirs skipped |
+| `projects.list` | `{}` | `{projects: Project[]}` — Baton's own fan-out checkouts (`~/.baton/worktrees/…`) are left out |
+| `fs.list` | `{path?}` (default home) | `{path, parent?, entries: [{name, path, isDir, isProject, trusted?}]}` — directories only, hidden dirs skipped; `trusted` on project folders only |
 | `settings.update` | `{awayMode?, codexSharedServer?}` | `{settings: BridgeSettings}` — `codexSharedServer: true` makes the bridge run a shared `codex app-server` on Codex's default control socket; `codex` terminal sessions started afterwards attach to it and become fully controllable (live view, send/steer, interrupt, approvals). Off by default, because attached terminal sessions run their commands in the bridge's environment and lose their backend if the bridge stops (docs/research/codex-protocol.md §7.6–7.7) |
 | `hooks.install` | `{}` | `{machine: MachineInfo}` — "Approve from phone": writes `~/.baton/bin/baton-hook` and merges Baton's hook entries into `~/.claude/settings.json` (backup first). Only on explicit user action |
 | `hooks.uninstall` | `{}` | `{machine: MachineInfo}` — removes exactly Baton's entries |
@@ -133,7 +133,7 @@ interface Session {
   nativeId: string;           // Claude session UUID / Codex thread id
   title: string;
   cwd: string;
-  projectName: string;        // basename(cwd)
+  projectName: string;        // basename(cwd); a run at the root of its fan-out worktree shows the repository's name
   gitBranch?: string;
   status: SessionStatus;
   control: Control;
@@ -149,12 +149,14 @@ interface Session {
   capabilities: { send: boolean; interrupt: boolean; setMode: boolean; setModel: boolean;
                   takeover: boolean; rename: boolean; stop: boolean;
                   nudge: boolean;     // send = labelled note into an observed session (UI: "Nudge")
-                  setEffort: boolean; ultracode: boolean; discardWorktree: boolean };
+                  setEffort: boolean; ultracode: boolean;     // these three may be absent on the wire: absent = false
+                  discardWorktree: boolean }; // set by the bridge: the session has a fan-out worktree (§6) and is not
+                                              // open elsewhere
   resumeCommand?: string;     // e.g. `claude --resume <id>` / `codex resume <id>` to continue on the computer
   waitingFor?: string;        // what a waiting session waits for, e.g. "permission prompt"
   progress?: { done: number; total: number; current?: string };  // latest plan/todos: "3/7"
   effort?: string;            // current reasoning effort, when known
-  ultracode?: boolean;        // Claude: multi-agent orchestration is on for this session
+  ultracode?: boolean;        // multi-agent orchestration is on (Codex: exactly when effort === "ultra")
   group?: { id: string; label?: string; index: number; size: number };   // fan-out run it belongs to (§6)
   worktree?: { path: string; branch: string; baseBranch?: string; repoPath: string };  // isolated fan-out checkout
 }
@@ -246,7 +248,7 @@ interface AgentInfo {
   modes:  { id: string; label: string; description?: string; isDefault?: boolean }[];
   efforts?: string[];
   defaultEffort?: string;
-  ultracode?: boolean;        // supports session.setUltracode and session.start {ultracode}
+  ultracode?: boolean;        // supports session.setUltracode and session.start {ultracode}; Codex may list "ultra" in efforts
 }
 
 interface MachineInfo {
@@ -277,7 +279,11 @@ interface HelloResult {
   serverTime: number;
 }
 
-interface Project { path: string; name: string; lastUsed: number; agents: Agent[]; sessionCount: number }
+interface Project { path: string; name: string; lastUsed: number; agents: Agent[]; sessionCount: number;
+                   trusted?: boolean }   // Claude Code workspace trust; untrusted folders run phone-started Claude
+                                         // sessions without their project settings and hooks (FsEntry has it too).
+                                         // A trusted parent folder counts. Omitted when unknown, e.g. while Claude
+                                         // Code is not available on the computer
 ```
 
 ### 5.1 Modes
@@ -328,14 +334,32 @@ the best:
 
 1. The phone makes a group id (UUID) and sends one `session.start` per target, possibly to different computers, each
    with `group: {id, label, index, size}` (`label` = the prompt's first line, ≤ 60 characters; `index` from 0).
+   The bridge checks it: `id` 1–64 letters, digits, `-` or `_`; whole numbers `0 ≤ index < size ≤ 100`; anything else
+   is `bad_request`. `label` is shortened to one line of at most 60 characters.
 2. `isolate: "worktree"` (the default when two runs share one git repository on a computer) makes the bridge create a
    git worktree for that run before starting it: `~/.baton/worktrees/<repo>-<group8>-<index>` on a new branch
    `baton/<group8>-<index>` from the repository's current HEAD (`group8` = first 8 characters of the group id). The
    session runs there and reports `worktree`. If `cwd` is not inside a git repository the start fails with
    `bad_request` ("not a git repository"); `isolate: "none"` runs in `cwd` as is.
-3. Bridges persist `group` and `worktree` per session across restarts. The phone assembles groups (also across
-   computers) from sessions that share `group.id`.
+   * The run starts in the same subfolder of the checkout as `cwd` (or the nearest parent the commit has).
+   * The checkout holds the committed state of HEAD: uncommitted changes of the user's checkout stay where they are.
+     `baseBranch` is the branch HEAD was on (absent for a detached HEAD).
+   * The repository's git hooks do not run while the worktree is created.
+   * Errors: a repository without commits is `bad_request`; an existing folder or branch of that name (the same run
+     started twice, e.g. a retry after a timeout) is `conflict`; no `git` on the computer is `unsupported`.
+   * If the agent then fails to start, the worktree and its branch are removed again.
+   * Without `group`, a random 8-character id stands in for `group8` and the index is 0 (one isolated session).
+3. Bridges persist `group` and `worktree` per session across restarts (`~/.baton/session-meta.json`, mode 0600). The
+   phone assembles groups (also across computers) from sessions that share `group.id`. Records of sessions that no
+   agent has listed for 30 days are dropped, unless their worktree is still on disk. A `session.takeover` that forks
+   a run hands its `group` and `worktree` to the new session.
 4. Keeping a winner needs no special method: the phone stops the other runs (`session.stop`, or `session.interrupt`
    for runs it does not own) and can ask the winner to merge its branch with `session.send`. Losing runs' worktrees
    stay until the user discards them with `session.discardWorktree` (after a confirmation on the phone).
-
+5. `session.discardWorktree` only ever removes the worktree this bridge created and recorded for the session (a folder
+   directly inside `~/.baton/worktrees`, never a symlink) and only deletes `baton/…` branches. A live managed run is
+   stopped first; a run that is open elsewhere (`observed`, `capabilities.discardWorktree` false) is
+   `not_controllable`; a session without a worktree is `unsupported` (`not_found` when the bridge knows neither).
+   Uncommitted work in the worktree is lost; with `deleteBranch: false` the branch and its commits stay. Afterwards
+   the session keeps its `group` and loses `worktree`. If the branch cannot be deleted (say, it is checked out
+   elsewhere) the worktree is still removed and the answer is `conflict` with the reason.

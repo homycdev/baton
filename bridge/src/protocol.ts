@@ -25,6 +25,28 @@ export interface SessionCapabilities {
    * sessions that expose a messaging socket). The UI words it as "Nudge".
    */
   nudge: boolean;
+  /** `session.setEffort` works. Optional on the wire: absent = false. */
+  setEffort?: boolean;
+  /** `session.setUltracode` works (multi-agent orchestration). Absent = false. */
+  ultracode?: boolean;
+  /** A fan-out run whose worktree `session.discardWorktree` can remove (set by the core, PROTOCOL §6). */
+  discardWorktree?: boolean;
+}
+
+/** Fan-out membership (PROTOCOL §6); stored by the core per session, across restarts. */
+export interface SessionGroup {
+  id: string;
+  label?: string;
+  index: number;
+  size: number;
+}
+
+/** Isolated checkout of a fan-out run (PROTOCOL §6). */
+export interface Worktree {
+  path: string;
+  branch: string;
+  baseBranch?: string;
+  repoPath: string;
 }
 
 export interface Usage {
@@ -62,6 +84,13 @@ export interface Session {
    * drives "3/7" chips and progress bars. `current` = the in-progress step's text (≤ 200 chars).
    */
   progress?: SessionProgress;
+  /** Current reasoning effort, when known (one of AgentInfo.efforts). */
+  effort?: string;
+  /** Multi-agent orchestration ("ultracode" for Claude) is on for this session. */
+  ultracode?: boolean;
+  /** Set by the core from its session-meta store; adapters leave these alone. */
+  group?: SessionGroup;
+  worktree?: Worktree;
 }
 
 export interface SessionProgress {
@@ -72,7 +101,7 @@ export interface SessionProgress {
 
 export type ItemKind = 'user' | 'assistant' | 'reasoning' | 'tool' | 'system' | 'error';
 export type ToolKind =
-  | 'shell' | 'edit' | 'write' | 'read' | 'search' | 'web' | 'task' | 'todo' | 'mcp' | 'plan' | 'other';
+  | 'shell' | 'edit' | 'write' | 'read' | 'search' | 'web' | 'task' | 'todo' | 'mcp' | 'plan' | 'workflow' | 'other';
 export type ToolStatus = 'pending' | 'running' | 'ok' | 'error' | 'denied';
 export type TodoStatus = 'pending' | 'in_progress' | 'completed';
 
@@ -93,6 +122,41 @@ export interface ToolCall {
   path?: string;
   todos?: TodoEntry[];
   durationMs?: number;
+  /** kind 'workflow' (a multi-agent run) or 'task' (one sub-agent): live progress for the phone's agents card. */
+  orchestration?: Orchestration;
+}
+
+export type OrchestrationStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface OrchestrationPhase {
+  title: string;
+  status: 'pending' | 'running' | 'done';
+  done: number;
+  total: number;
+}
+
+export interface OrchestrationAgent {
+  id: string;
+  label: string;
+  phase?: string;
+  status: 'queued' | 'running' | 'done' | 'failed' | 'skipped';
+  startedAt?: number;
+  endedAt?: number;
+  /** Latest tool title or text, ≤ 120 chars. */
+  activity?: string;
+  tokens?: number;
+}
+
+export interface Orchestration {
+  name?: string;
+  status: OrchestrationStatus;
+  phases: OrchestrationPhase[];
+  /** At most 100 agents; when trimmed, keep the most recently active. */
+  agents: OrchestrationAgent[];
+  agentsDone: number;
+  agentsTotal: number;
+  startedAt?: number;
+  endedAt?: number;
 }
 
 export interface TranscriptItem {
@@ -103,6 +167,10 @@ export interface TranscriptItem {
   streaming?: boolean;
   tool?: ToolCall;
   turnId?: string;
+  /** User items: sent from Baton as a nudge (cross-session note) or queued while the agent was busy. */
+  via?: 'nudge' | 'queued';
+  /** Nudge sender name, e.g. "Baton". */
+  from?: string;
 }
 
 export type ApprovalKind = 'command' | 'edit' | 'tool' | 'question' | 'plan' | 'permissions';
@@ -181,6 +249,9 @@ export interface AgentInfo {
   models: ModelOption[];
   modes: ModeOption[];
   efforts?: string[];
+  defaultEffort?: string;
+  /** Supports `session.setUltracode` and `session.start {ultracode}`. */
+  ultracode?: boolean;
 }
 
 export type OsKind = 'macos' | 'linux' | 'windows';
@@ -226,6 +297,8 @@ export interface Project {
   lastUsed: number;
   agents: Agent[];
   sessionCount: number;
+  /** Claude Code's workspace trust for this folder (false = folder settings and hooks are not loaded for phone-started sessions). */
+  trusted?: boolean;
 }
 
 export interface FsEntry {
@@ -233,6 +306,8 @@ export interface FsEntry {
   path: string;
   isDir: boolean;
   isProject: boolean;
+  /** As Project.trusted; only for directories that are projects. */
+  trusted?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -262,7 +337,19 @@ export interface MethodMap {
   'session.send': { params: { sessionId: string; text: string }; result: Record<string, never> };
   'session.interrupt': { params: { sessionId: string }; result: Record<string, never> };
   'session.start': {
-    params: { agent: Agent; cwd: string; prompt: string; model?: string; mode?: string; effort?: string };
+    params: {
+      agent: Agent;
+      cwd: string;
+      prompt: string;
+      model?: string;
+      mode?: string;
+      effort?: string;
+      ultracode?: boolean;
+      /** Fan-out membership (PROTOCOL §6). */
+      group?: SessionGroup;
+      /** 'worktree': run in a new git worktree of cwd's repository (PROTOCOL §6). Default 'none'. */
+      isolate?: 'worktree' | 'none';
+    };
     result: { session: Session };
   };
   'session.takeover': { params: { sessionId: string }; result: { session: Session } };
@@ -270,6 +357,12 @@ export interface MethodMap {
   'session.setModel': { params: { sessionId: string; model: string }; result: Record<string, never> };
   'session.stop': { params: { sessionId: string }; result: Record<string, never> };
   'session.rename': { params: { sessionId: string; title: string }; result: Record<string, never> };
+  'session.setEffort': { params: { sessionId: string; effort: string }; result: Record<string, never> };
+  'session.setUltracode': { params: { sessionId: string; enabled: boolean }; result: Record<string, never> };
+  /** Fan-out cleanup: stop if live, `git worktree remove --force`, optionally delete the branch. */
+  'session.discardWorktree': { params: { sessionId: string; deleteBranch: boolean }; result: Record<string, never> };
+  /** Rename this computer for every phone ("" restores the hostname). */
+  'machine.rename': { params: { name: string }; result: { machine: MachineInfo } };
   'approval.respond': {
     params: { approvalId: string; decision: Decision; message?: string; answers?: Record<string, string> };
     result: Record<string, never>;

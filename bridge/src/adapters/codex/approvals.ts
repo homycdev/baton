@@ -45,6 +45,8 @@ interface PendingRequest {
   rid: RequestId;
   threadId: string;
   itemId?: string;
+  /** When Codex resolves the request by itself (auto-resolving questions), epoch ms. */
+  deadline?: number;
   /** Answered elsewhere / connection gone: never reply. */
   settled: boolean;
 }
@@ -53,7 +55,15 @@ interface Built {
   request: Parameters<Hub['requestApproval']>[0];
   reply: (outcome: ApprovalOutcome) => unknown;
   itemId?: string;
+  /** Codex answers the request itself after this many ms (`autoResolutionMs`). */
+  autoResolveMs?: number;
 }
+
+/**
+ * Codex's own resolution this close to (or after) its deadline is a timeout, not an answer (the
+ * deadline is counted from when the request reached Baton, a little after Codex started its clock).
+ */
+const DEADLINE_SLACK_MS = 500;
 
 const RISK_ORDER: Risk[] = ['low', 'medium', 'high'];
 function maxRisk(...risks: Risk[]): Risk {
@@ -205,13 +215,17 @@ export class ApprovalBroker {
     });
   }
 
-  /** `serverRequest/resolved`: someone else answered (or the turn ended). */
+  /**
+   * `serverRequest/resolved`: someone else answered, the turn ended, or (auto-resolving
+   * questions) Codex's deadline passed — then the phone card ends as a timeout.
+   */
   resolved(server: CodexServer, requestId: unknown): void {
     if (typeof requestId !== 'string' && typeof requestId !== 'number') return;
     const p = this.pending.get(`${server.epoch}:${String(requestId)}`);
     if (!p || p.settled) return;
     p.settled = true;
-    this.host.hub.cancelApproval(p.approvalId, 'local');
+    const expired = p.deadline !== undefined && Date.now() >= p.deadline - DEADLINE_SLACK_MS;
+    this.host.hub.cancelApproval(p.approvalId, expired ? 'timeout' : 'local');
   }
 
   /** The connection is gone: its requests can no longer be answered (Codex replays them on resubscribe). */
@@ -299,6 +313,7 @@ export class ApprovalBroker {
     const existing = this.pending.get(key);
     if (existing && !existing.settled) return;
     const entry: PendingRequest = { key, approvalId, server, rid, threadId, itemId: built.itemId, settled: false };
+    if (built.autoResolveMs !== undefined) entry.deadline = Date.now() + built.autoResolveMs;
     this.pending.set(key, entry);
     if (built.itemId) this.host.setItemPending(threadId, built.itemId, true);
     const { outcome } = this.host.hub.requestApproval({ ...built.request, id: approvalId });
@@ -485,6 +500,7 @@ export class ApprovalBroker {
     const auto = num(p.autoResolutionMs);
     return {
       itemId: text(p.itemId),
+      ...(auto && auto > 0 ? { autoResolveMs: auto } : {}),
       request: {
         sessionId: sid,
         kind: 'question',

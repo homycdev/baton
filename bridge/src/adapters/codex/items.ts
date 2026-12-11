@@ -16,7 +16,10 @@ import {
   type ToolStatus,
   type TranscriptItem,
 } from '../../protocol.js';
-import { arr, basenameOr, displayPath, isRecord, num, oneLine, str, strArr, text } from './util.js';
+import { Roster } from './orchestration.js';
+import { arr, basenameOr, displayPath, isRecord, num, oneLine, str, strArr, text, transcriptId } from './util.js';
+
+export { transcriptId };
 
 export interface ItemContext {
   /** Codex turn id (used to namespace item ids and as TranscriptItem.turnId). */
@@ -26,14 +29,11 @@ export interface ItemContext {
   streaming?: boolean;
   /** Thread cwd, for relative display paths. */
   cwd?: string;
+  /** The turn's sub-agents (multi-agent runs): spawn items become cards with the agent's live state. */
+  roster?: Roster;
 }
 
 const TITLE_MAX = 120;
-
-/** Stable transcript id: Codex item ids are only guaranteed unique within a turn. */
-export function transcriptId(turnId: string | undefined, itemId: string): string {
-  return turnId ? `${turnId}:${itemId}` : itemId;
-}
 
 export function mapToolStatus(status: unknown, exitCode?: number | null): ToolStatus {
   switch (status) {
@@ -155,12 +155,16 @@ export function changeDiff(change: unknown, cwd?: string): string {
   return `--- ${headerPath(p, 'a', cwd)}\n+++ ${headerPath(movePath ?? p, 'b', cwd)}\n${raw}`;
 }
 
+/**
+ * All changes as one unified diff, uncut: approvals hand it to the hub, which keeps its head and
+ * tail and raises the risk when it has to shorten it; transcript items cap it in {@link tool}.
+ */
 export function changesDiff(changes: unknown, cwd?: string): string | undefined {
   const parts = arr(changes)
     .map((c) => changeDiff(c, cwd))
     .filter((d) => d.length > 0);
   if (!parts.length) return undefined;
-  return truncateHead(parts.join('\n'), LIMITS.diffMax);
+  return parts.join('\n');
 }
 
 function changeVerb(kind: unknown): string {
@@ -217,6 +221,7 @@ function tool(
   if (extra.path !== undefined) t.path = extra.path;
   if (extra.todos !== undefined) t.todos = extra.todos;
   if (extra.durationMs !== undefined) t.durationMs = extra.durationMs;
+  if (extra.orchestration !== undefined) t.orchestration = extra.orchestration;
   return t;
 }
 
@@ -375,9 +380,21 @@ export function mapThreadItem(raw: unknown, ctx: ItemContext): TranscriptItem | 
         .map((s) => [str(s.status), text(s.message) ? oneLine(String(s.message), 200) : undefined].filter(Boolean).join(': '))
         .filter(Boolean)
         .join('\n');
-      t.tool = tool(`collab.${String(raw.tool ?? 'agent')}`, 'task', collabTitle(raw), mapToolStatus(raw.status), {
+      let status = mapToolStatus(raw.status);
+      let orchestration: ToolCall['orchestration'];
+      if (raw.tool === 'spawnAgent') {
+        // The spawned agent's own run: the call returns at once, the card follows the agent.
+        const roster = ctx.roster?.agents.size ? ctx.roster : Roster.fromItems(ctx.turnId, [raw], () => ctx.ts);
+        const spawn = roster.spawnOrchestration(raw);
+        if (spawn) {
+          orchestration = spawn.orchestration;
+          status = spawn.status;
+        }
+      }
+      t.tool = tool(`collab.${String(raw.tool ?? 'agent')}`, 'task', collabTitle(raw), status, {
         input: text(raw.prompt),
         output: output || undefined,
+        orchestration,
       });
       if (t.tool.status !== 'running') delete t.streaming;
       return t;

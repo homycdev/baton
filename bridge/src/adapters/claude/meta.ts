@@ -4,6 +4,7 @@
  * source for CLIs whose registry does not report status, research C.5).
  */
 import { ProgressTracker } from './progress.js';
+import { isEffort } from './sdk.js';
 import { resultText, toolTitle } from './tools.js';
 import { classifyUserText } from './user-text.js';
 import { isRecord, oneLine, parseTime, str, text } from './util.js';
@@ -29,6 +30,12 @@ export interface TranscriptMeta {
   turnState?: 'running' | 'idle' | 'error';
   turnStateAt?: number;
   turnStartedAt?: number;
+  /** Reasoning effort of the latest assistant message (`effort` on assistant lines), and when. */
+  effort?: string;
+  effortAt?: number;
+  /** Ultracode on/off from Claude Code's `ultra_effort_enter` / `ultra_effort_exit` reminders, and when. */
+  ultracode?: boolean;
+  ultracodeAt?: number;
 }
 
 /** A tool_result seen in a line, with the call it answers (for superseding held hook prompts). */
@@ -84,7 +91,18 @@ export class MetaTracker {
     if (rec.isSidechain === true) return [];
     if (rec.type === 'user') return this.user(rec, ts);
     if (rec.type === 'assistant') this.assistant(rec, ts);
+    if (rec.type === 'attachment') this.attachment(rec, ts);
     return [];
+  }
+
+  private attachment(rec: Record<string, unknown>, ts: number | undefined): void {
+    const a = isRecord(rec.attachment) ? rec.attachment : undefined;
+    if (!a) return;
+    const m = this.meta;
+    if (a.type === 'ultra_effort_enter' || a.type === 'ultra_effort_exit') {
+      m.ultracode = a.type === 'ultra_effort_enter';
+      m.ultracodeAt = ts ?? m.ultracodeAt;
+    }
   }
 
   private setTurn(state: 'running' | 'idle' | 'error', ts: number | undefined): void {
@@ -98,6 +116,13 @@ export class MetaTracker {
   private user(rec: Record<string, unknown>, ts: number | undefined): ToolResultSeen[] {
     const m = this.meta;
     m.permissionMode = text(rec.permissionMode) ?? m.permissionMode;
+    if (isRecord(rec.origin) && rec.origin.kind === 'peer' && rec.isCompactSummary !== true) {
+      // A cross-session note (a Baton nudge) that starts a turn.
+      const body = text(rec.origin.body);
+      if (body && rec.origin.name === 'Baton' && m.firstPrompt === undefined) m.firstPrompt = oneLine(body, 200);
+      this.setTurn('running', ts);
+      return [];
+    }
     if (rec.isMeta === true || rec.isCompactSummary === true) return [];
     const msg = isRecord(rec.message) ? rec.message : undefined;
     if (!msg) return [];
@@ -136,6 +161,10 @@ export class MetaTracker {
     const m = this.meta;
     const msg = isRecord(rec.message) ? rec.message : undefined;
     if (!msg) return;
+    if (isEffort(rec.effort)) {
+      m.effort = rec.effort;
+      m.effortAt = ts ?? m.effortAt;
+    }
     const model = text(msg.model);
     if (model && model !== '<synthetic>') m.model = model;
     const blocks: unknown[] = Array.isArray(msg.content) ? msg.content : [];

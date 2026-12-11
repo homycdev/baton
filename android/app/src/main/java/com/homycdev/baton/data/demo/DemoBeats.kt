@@ -5,6 +5,7 @@ import com.homycdev.baton.data.protocol.ApprovalKind
 import com.homycdev.baton.data.protocol.ApprovalQuestion
 import com.homycdev.baton.data.protocol.ApprovalSource
 import com.homycdev.baton.data.protocol.Decision
+import com.homycdev.baton.data.protocol.Orchestration
 import com.homycdev.baton.data.protocol.Risk
 import com.homycdev.baton.data.protocol.TodoEntry
 import com.homycdev.baton.data.protocol.TodoStatus
@@ -113,6 +114,18 @@ internal sealed interface Beat {
 
     /** Switches the session's mode with a system line. */
     data class Mode(val mode: String, val note: String) : Beat
+
+    /**
+     * A multi-agent workflow (Claude's Ultracode): a 'workflow' tool item whose orchestration plays [script] live.
+     * [itemId], [fromMs] and [startedAt] continue a workflow the seeded transcript already shows.
+     */
+    data class Orchestrate(
+        val script: WorkflowScript,
+        val title: String,
+        val itemId: String? = null,
+        val fromMs: Long = 0,
+        val startedAt: Long? = null,
+    ) : Beat
 }
 
 /** Small builders that produce realistic tool calls for either agent. */
@@ -172,13 +185,25 @@ internal class Tools(private val agent: Agent) {
         output = output,
     )
 
-    fun task(title: String, prompt: String, output: String): ToolCall = ToolCall(
+    /** A sub-agent; [orchestration] is its live card (see [subAgentRun]). Titled like the bridge does: "Agent: …". */
+    fun task(description: String, prompt: String, output: String, orchestration: Orchestration? = null): ToolCall = ToolCall(
         name = "Task",
         kind = ToolKind.Task,
-        title = title,
+        title = "Agent: $description",
         status = ToolStatus.Ok,
         input = prompt,
         output = output,
+        orchestration = orchestration,
+    )
+
+    /** An Ultracode workflow (Claude). */
+    fun workflow(title: String, orchestration: Orchestration, status: ToolStatus, output: String? = null): ToolCall = ToolCall(
+        name = "Workflow",
+        kind = ToolKind.Workflow,
+        title = title,
+        status = status,
+        output = output,
+        orchestration = orchestration,
     )
 
     fun mcp(name: String, title: String, input: String, output: String): ToolCall = ToolCall(

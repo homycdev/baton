@@ -195,6 +195,49 @@ describe('codex adapter: approvals', () => {
     assert.deepEqual((await fake.waitResponse(b.id)).result, { answers: {} });
   });
 
+  it('an auto-resolving question that Codex resolves at its deadline ends as a timeout', async () => {
+    const a = await ask('item/tool/requestUserInput', { itemId: 'q3', autoResolutionMs: 300, questions: [{ id: 'x', header: 'X', question: 'Proceed?', isOther: false, isSecret: false, options: [{ label: 'Yes', description: '' }] }] });
+    await tick(350);
+    fake.notify('serverRequest/resolved', { threadId: tid, requestId: a.id });
+    await waitFor(() => !pendingFor(a.id), 3000, 'resolved');
+    const resolved = h.conn.of('approval.resolved').find((e) => e.approvalId === a.approval.id);
+    assert.equal(resolved?.resolvedBy, 'timeout');
+    assert.equal(resolved?.decision, 'cancelled');
+    await tick(50);
+    assert.equal(fake.responses().some((r) => r.id === a.id), false, 'Codex already answered it');
+
+    // Answered in a terminal long before its deadline: local.
+    const b = await ask('item/tool/requestUserInput', { itemId: 'q4', autoResolutionMs: 60_000, questions: [{ id: 'x', header: 'X', question: 'Proceed?', isOther: false, isSecret: false, options: [{ label: 'Yes', description: '' }] }] });
+    fake.notify('serverRequest/resolved', { threadId: tid, requestId: b.id });
+    await waitFor(() => !pendingFor(b.id), 3000, 'resolved b');
+    assert.equal(h.conn.of('approval.resolved').find((e) => e.approvalId === b.approval.id)?.resolvedBy, 'local');
+  });
+
+  it('file change approvals carry the whole diff to the hub: head and tail kept, high risk when cut', async () => {
+    const lines = Array.from({ length: 9000 }, (_, i) => `+line ${i}`);
+    const diff = `@@ -0,0 +1,${lines.length} @@\n${lines.join('\n')}\n+THE LAST LINE`;
+    assert.ok(diff.length > 64 * 1024);
+    fake.notify('item/started', {
+      threadId: tid,
+      turnId,
+      startedAtMs: 7,
+      item: { type: 'fileChange', id: 'big1', status: 'inProgress', changes: [{ path: '/work/app/src/big.ts', kind: { type: 'update', move_path: null }, diff }] },
+    });
+    await tick(30);
+    const a = await ask('item/fileChange/requestApproval', { itemId: 'big1', startedAtMs: 7 });
+    const shown = a.approval.diff ?? '';
+    assert.ok(shown.length <= 64 * 1024, `within the diff limit (${shown.length})`);
+    assert.ok(shown.startsWith('--- a/src/big.ts\n+++ b/src/big.ts\n@@ -0,0'), 'head kept');
+    assert.ok(shown.endsWith('+THE LAST LINE'), 'tail kept');
+    assert.match(shown, / … \[\d+ more characters\] … /);
+    assert.equal(a.approval.risk, 'high', 'a diff the phone cannot show in full is high risk');
+    // The transcript item still carries a capped diff.
+    const item = h.conn.of('item.updated').concat(h.conn.of('item.added')).map((e) => e.item).find((i) => i.id === `${turnId}:big1`);
+    assert.ok((item?.tool?.diff?.length ?? 0) <= 64 * 1024);
+    h.hub.respondApproval(a.approval.id, 'deny');
+    assert.deepEqual((await fake.waitResponse(a.id)).result, { decision: 'decline' });
+  });
+
   it('MCP elicitation: form → typed content; url → accept/decline', async () => {
     const a = await ask('mcpServer/elicitation/request', {
       serverName: 'github',

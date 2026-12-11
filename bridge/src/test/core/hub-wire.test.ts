@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import { Hub, type HubConnection } from '../../hub.js';
 import { LIMITS, truncateMiddle, type EventMap, type EventName, type Project, type Session, type TranscriptItem } from '../../protocol.js';
 import { handleRequest, type BridgeContext } from '../../rpc.js';
+import { wireItem, wireOrchestration, wireSession } from '../../wire.js';
 import { FakeAdapter, makeSession } from './helpers.js';
 
 class Conn implements HubConnection {
@@ -33,7 +34,11 @@ const settle = () => new Promise((r) => setImmediate(r));
 
 /** Every number the app decodes as Long/Int (Protocol.kt) is a safe integer. */
 function assertIntegers(v: unknown, at = '$'): void {
-  const INT_KEYS = new Set(['createdAt', 'updatedAt', 'turnStartedAt', 'pendingApprovals', 'ts', 'exitCode', 'durationMs', 'expiresAt', 'lastUsed', 'sessionCount', 'done', 'total', 'inputTokens', 'outputTokens']);
+  const INT_KEYS = new Set([
+    'createdAt', 'updatedAt', 'turnStartedAt', 'pendingApprovals', 'ts', 'exitCode', 'durationMs', 'expiresAt', 'lastUsed',
+    'sessionCount', 'done', 'total', 'inputTokens', 'outputTokens', 'index', 'size', 'agentsDone', 'agentsTotal', 'startedAt',
+    'endedAt', 'tokens',
+  ]);
   if (Array.isArray(v)) return v.forEach((x, i) => assertIntegers(x, `${at}[${i}]`));
   if (v && typeof v === 'object') {
     for (const [k, x] of Object.entries(v)) {
@@ -93,6 +98,62 @@ describe('wire integers (Long/Int fields on the phone)', () => {
     const projects = (await handleRequest(ctx, conn, 'projects.list', {})) as { projects: Project[] };
     assertIntegers(projects);
     assert.equal(projects.projects[0]?.lastUsed, 1796996948307);
+  });
+});
+
+describe('wire integers for fan-out and orchestration', () => {
+  const orchestration = {
+    name: 'review',
+    status: 'running' as const,
+    phases: [
+      { title: 'Find', status: 'done' as const, done: 3.5, total: 3 },
+      { title: 'Verify', status: 'running' as const, done: 1, total: 4 },
+    ],
+    agents: [
+      { id: 'a1', label: 'Bug hunter', status: 'done' as const, startedAt: 1796997184000.25, endedAt: 1796997185000.75, tokens: 1234.5 },
+      { id: 'a2', label: 'Verifier', status: 'running' as const, startedAt: 1796997186000, tokens: Number.NaN },
+      { id: 'a3', label: 'Queued', status: 'queued' as const },
+    ],
+    agentsDone: 1.5,
+    agentsTotal: Number.POSITIVE_INFINITY,
+    startedAt: 1796997184000.5,
+    endedAt: undefined,
+  };
+
+  it('orchestration counts, phase counts, timestamps and tokens become integers', () => {
+    const out = wireOrchestration(orchestration);
+    assertIntegers(out);
+    assert.equal(out.agentsDone, 2);
+    assert.equal(out.agentsTotal, 0, 'not a finite number: 0 for a required count');
+    assert.equal(out.phases[0]!.done, 4);
+    assert.equal(out.agents[0]!.tokens, 1235);
+    assert.equal('tokens' in out.agents[1]!, false, 'NaN is dropped from an optional field');
+    assert.equal(out.agents[2], orchestration.agents[2], 'clean entries are not copied');
+    assert.equal(orchestration.agentsDone, 1.5, "the adapter's object is not modified");
+    const clean = wireOrchestration({ ...orchestration, agentsDone: 1, agentsTotal: 2, startedAt: 5, phases: [], agents: [] });
+    assert.equal(wireOrchestration(clean), clean);
+  });
+
+  it('items with an orchestration card reach subscribers with integers', async () => {
+    const hub = new Hub();
+    const conn = new Conn();
+    hub.attach(conn);
+    hub.registerAdapter(new FakeAdapter('claude', []));
+    hub.upsertSession(makeSession('claude', 's1'));
+    hub.subscribe(conn, 'claude:s1');
+    const item: TranscriptItem = { id: 'w1', kind: 'tool', ts: 5, tool: { name: 'Workflow', kind: 'workflow', title: 'review', status: 'running', orchestration } };
+    hub.addItem('claude:s1', item);
+    hub.updateItem('claude:s1', { ...item, tool: { ...item.tool!, kind: 'task', orchestration: { ...orchestration, agents: [] } } });
+    assertIntegers(conn.events);
+    assert.equal(conn.events.length, 2);
+    assert.equal(wireItem({ id: 'x', kind: 'tool', ts: 1, tool: { name: 'Bash', kind: 'shell', title: 'ls', status: 'ok' } }).ts, 1);
+  });
+
+  it('fan-out group index and size are integers', () => {
+    const s = wireSession(makeSession('claude', 's1', { group: { id: 'g', index: 1.4, size: 2.6 } }));
+    assert.deepEqual(s.group, { id: 'g', index: 1, size: 3 });
+    const bad = wireSession(makeSession('claude', 's1', { group: { id: 'g', index: Number.NaN, size: Number.NaN } }));
+    assert.deepEqual(bad.group, { id: 'g', index: 0, size: 1 });
   });
 });
 

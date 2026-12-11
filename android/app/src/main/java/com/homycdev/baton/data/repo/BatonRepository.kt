@@ -50,6 +50,11 @@ data class MachineState(
     val lastSeen: Long? = null,
     val activeHost: String? = null,
     val error: String? = null,
+    /**
+     * The computer was renamed on this phone while it was offline; the name is sent to it (`machine.rename`) when it
+     * is back. [displayName] already shows the new name.
+     */
+    val nameSyncPending: Boolean = false,
 ) {
     val id: String get() = machine.id
     val displayName: String get() = machine.name
@@ -131,7 +136,16 @@ sealed interface RepoEvent {
     data class SessionStatusChanged(val entry: SessionEntry, val previous: Session?) : RepoEvent
 }
 
-class BatonException(val code: String, message: String) : Exception(message)
+class BatonException(val code: String, message: String) : Exception(message) {
+    companion object {
+        /**
+         * Client-side code (not a bridge error): [BatonRepository.renameMachine] saved the name on this phone only,
+         * because the computer is offline (sent when it's back) or its bridge is too old. Not an error for the user:
+         * show the message as information.
+         */
+        const val SAVED_ON_PHONE = "saved_on_phone"
+    }
+}
 
 interface BatonRepository {
     val machines: StateFlow<List<MachineState>>
@@ -179,6 +193,7 @@ interface BatonRepository {
     /**
      * Fan-out (PROTOCOL §6): start [prompt] on every target as one group. When [isolate] is on, runs that share a folder on
      * one computer each get their own git worktree. Never fails as a whole once started: each run reports its own error.
+     * The runs are ordinary sessions with `group` set; [fanOutGroups] assembles them (also across computers).
      */
     suspend fun startFanOut(prompt: String, targets: List<FanOutTarget>, isolate: Boolean): Result<FanOutResult>
     suspend fun stop(machineId: String, sessionId: String): Result<Unit>
@@ -218,8 +233,11 @@ interface BatonRepository {
     suspend fun pairManual(host: String, port: Int, code: String, fingerprint: String): Result<PairedMachine>
 
     /**
-     * Renames a computer. Fails with a [BatonException] the UI can show (unknown computer, invalid name, or
-     * the bridge refused). An empty name restores the computer's own name.
+     * Renames a computer for every phone (`machine.rename`; the name is cleaned like the bridge does, ≤ 64
+     * characters). An empty name restores the computer's host name. While the computer is offline the name is kept
+     * on this phone and sent when it's back ([MachineState.nameSyncPending]); the result is then a failure with code
+     * [BatonException.SAVED_ON_PHONE] whose message says so: show it as information. The same code (without a later
+     * send) when the computer's bridge is too old to rename. Other failures: unknown computer, or the bridge refused.
      */
     suspend fun renameMachine(machineId: String, name: String): Result<Unit>
     suspend fun forgetMachine(machineId: String)

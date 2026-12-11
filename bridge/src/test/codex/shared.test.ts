@@ -5,9 +5,15 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { FakePresence, T1, T2, startHarness, threadFixture, tick, waitFor, type Harness } from './helpers.js';
+
+// The fake's CODEX_HOME lives under os.tmpdir(); a Unix socket path must fit in sun_path.
+const SOCKET_MAX = process.platform === 'darwin' ? 103 : 107;
+const socketTooLong = Buffer.byteLength(path.join(os.tmpdir(), 'bc-XXXXXX', 'app-server-control', 'app-server-control.sock')) > SOCKET_MAX;
+const needsSocket = socketTooLong ? 'TMPDIR is too long for the shared control socket (set a shorter TMPDIR to run)' : false;
 
 function alive(pid: number): boolean {
   try {
@@ -45,7 +51,7 @@ describe('codex adapter: shared mode', () => {
     }
   });
 
-  it('attaches to terminal threads, routes new work there, and leaves a used server running on disable', async () => {
+  it('attaches to terminal threads, routes new work there, and leaves a used server running on disable', { skip: needsSocket }, async () => {
     const seed = { threads: [threadFixture(T1), threadFixture(T2, { source: 'cli', cwd: '/work/project-b' })], loaded: [T1] };
     const h = await startHarness(seed, {}, true);
     let sharedPid: number | undefined;
@@ -95,7 +101,7 @@ describe('codex adapter: shared mode', () => {
     }
   });
 
-  it('stops the server it started when only Baton used it, and moves Baton sessions back to private', async () => {
+  it('stops the server it started when only Baton used it, and moves Baton sessions back to private', { skip: needsSocket }, async () => {
     const h = await startHarness({ threads: [] }, {}, true);
     let sharedPid: number | undefined;
     try {
@@ -125,7 +131,7 @@ describe('codex adapter: shared mode', () => {
     }
   });
 
-  it('re-attaches to a running shared server after a bridge restart (pidfile adoption)', async () => {
+  it('re-attaches to a running shared server after a bridge restart (pidfile adoption)', { skip: needsSocket }, async () => {
     const h = await startHarness({ threads: [threadFixture(T1)] }, {}, true);
     let sharedPid: number | undefined;
     try {

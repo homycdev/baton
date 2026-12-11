@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type { AgentAdapter } from './adapters/types.js';
 import {
   BatonError,
@@ -15,6 +16,7 @@ import {
   type TranscriptItem,
 } from './protocol.js';
 import { log } from './log.js';
+import { SessionMetaStore, type SessionMeta } from './session-meta.js';
 import { wireInt, wireItem, wireSession } from './wire.js';
 
 /** A connected phone, as seen by the hub. Implemented by the WebSocket server. */
@@ -76,6 +78,8 @@ export class Hub {
   private readonly connections = new Set<HubConnection>();
   private readonly watchCounts = new Map<string, number>();
   private readonly recentNotices: Notice[] = [];
+  /** Fan-out group/worktree per session (PROTOCOL §6); in memory until the bridge attaches its file. */
+  private meta = new SessionMetaStore();
 
   // ---------------------------------------------------------------- adapters
 
@@ -145,6 +149,44 @@ export class Hub {
     return [...this.base.values()]
       .map((s) => this.effective(s))
       .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /**
+   * A session as phones see it: the hub's current view when an adapter listed it, else `s` itself
+   * with the same treatment (integer fields, group/worktree). For results of start/takeover.
+   */
+  present(s: Session): Session {
+    return this.getSession(s.id) ?? this.effective(wireSession({ ...s, lastActivity: truncateHead(s.lastActivity, LIMITS.lastActivityMax) }));
+  }
+
+  // ---------------------------------------------------------------- fan-out records (core side)
+
+  /** Keep fan-out records in `store` (the bridge's session-meta.json) from now on. */
+  useMetaStore(store: SessionMetaStore): void {
+    const affected = new Set([...this.meta.ids(), ...store.ids()]);
+    this.meta = store;
+    for (const id of affected) if (this.base.has(id)) this.markDirty(id);
+  }
+
+  metaStore(): SessionMetaStore {
+    return this.meta;
+  }
+
+  sessionMeta(id: string): SessionMeta | undefined {
+    return this.meta.get(id);
+  }
+
+  /** Record a session's group/worktree (an empty record forgets it) and re-publish the session. */
+  setSessionMeta(id: string, meta: SessionMeta): void {
+    this.meta.set(id, meta);
+    if (this.base.has(id)) this.markDirty(id);
+  }
+
+  /** A takeover forked `from` into `to`: the run continues in the new session. */
+  moveSessionMeta(from: string, to: string): void {
+    if (!this.meta.move(from, to)) return;
+    if (this.base.has(from)) this.markDirty(from);
+    if (this.base.has(to)) this.markDirty(to);
   }
 
   // ---------------------------------------------------------------- transcript (adapter side)
@@ -380,7 +422,25 @@ export class Hub {
     // Adapters may report `waiting` themselves (e.g. a terminal prompt the phone can't answer);
     // a pending phone approval always means `waiting`.
     const status = pending > 0 ? 'waiting' : s.status;
-    return { ...s, pendingApprovals: pending, status };
+    const out: Session = { ...s, pendingApprovals: pending, status };
+    // group/worktree come from the core's records only (adapters leave them alone, PROTOCOL §6).
+    delete out.group;
+    delete out.worktree;
+    const meta = this.meta.get(s.id);
+    if (meta?.group) out.group = meta.group;
+    const wt = meta?.worktree;
+    if (wt) {
+      out.worktree = wt;
+      // A run still open elsewhere cannot be stopped from here, so its checkout cannot go either.
+      const live = s.control !== 'history' && s.status !== 'ended';
+      out.capabilities = { ...s.capabilities, discardWorktree: !live || s.capabilities.stop || s.capabilities.interrupt };
+      // The checkout folder is named `<repo>-<group8>-<index>`: show the repository's name instead.
+      if (path.resolve(s.cwd || '/') === path.resolve(wt.path)) out.projectName = path.basename(wt.repoPath) || s.projectName;
+    } else if (s.capabilities.discardWorktree !== undefined) {
+      const { discardWorktree: _unused, ...caps } = s.capabilities;
+      out.capabilities = caps;
+    }
+    return wireSession(out);
   }
 
   private markDirty(id: string): void {

@@ -34,6 +34,14 @@ interface Seed {
   loaded?: string[];
   locked?: string[];
   noTurnsList?: boolean;
+  /** model/list catalog (default: gpt-test + a hidden model). Hidden ones only with includeHidden. */
+  models?: Json[];
+  /** model/list page size (default: everything on one page). */
+  modelPageSize?: number;
+  /** Merged over the default config/read `config`. */
+  config?: Json;
+  /** Behave like an older server whose model/list has no `includeHidden`. */
+  rejectIncludeHidden?: boolean;
 }
 
 const savedSettings = new Map<string, Json>();
@@ -139,6 +147,15 @@ function notify(method: string, params: Json, threadId: unknown = params.threadI
   for (const c of subscribersOf(threadId)) c.send({ method, params });
 }
 
+/** Parent of a spawned sub-agent thread (`parentThreadId` or `source.subAgent.thread_spawn`). */
+function parentOf(thread: Json): string | undefined {
+  if (typeof thread.parentThreadId === 'string') return thread.parentThreadId;
+  const source = thread.source as Json | undefined;
+  const sub = source && typeof source === 'object' ? (source.subAgent as Json | undefined) : undefined;
+  const spawn = sub && typeof sub === 'object' ? (sub.thread_spawn as Json | undefined) : undefined;
+  return spawn && typeof spawn.parent_thread_id === 'string' ? spawn.parent_thread_id : undefined;
+}
+
 function onControl(cmd: Json): void {
   switch (cmd.op) {
     case 'notify': {
@@ -147,6 +164,15 @@ function onControl(cmd: Json): void {
       if (method === 'turn/started' && typeof params.threadId === 'string') {
         const turn = params.turn as Json | undefined;
         if (turn && typeof turn.id === 'string') activeTurn.set(params.threadId, turn.id);
+      }
+      if (method === 'thread/started' && params.thread && typeof params.thread === 'object') {
+        // Like the real server: a spawned sub-agent's thread is followed by its parent's subscribers.
+        const thread = params.thread as Json;
+        const parent = parentOf(thread);
+        if (typeof thread.id === 'string') {
+          threads.set(thread.id, { ...thread });
+          if (parent) for (const c of clients) if (c.subs.has(parent)) c.subs.add(thread.id);
+        }
       }
       if (method === 'turn/completed' && typeof params.threadId === 'string') activeTurn.delete(params.threadId);
       if (cmd.all === true) for (const c of clients) c.send({ method, params });
@@ -173,6 +199,12 @@ function onControl(cmd: Json): void {
       break;
     case 'lock':
       if (typeof cmd.threadId === 'string') locked.add(cmd.threadId);
+      break;
+    case 'storeTurn':
+      // What the real server persists for a live turn (thread/turns/list serves it afterwards).
+      if (typeof cmd.threadId === 'string' && cmd.turn && typeof cmd.turn === 'object') {
+        turns.set(cmd.threadId, [...(turns.get(cmd.threadId) ?? []), cmd.turn as Json]);
+      }
       break;
     case 'load':
       if (typeof cmd.threadId === 'string') loaded.add(cmd.threadId);
@@ -252,28 +284,35 @@ function handle(client: Client, method: string, params: Json): unknown {
   if (!client.initialized) throw new RpcFailure(-32600, 'Not initialized');
   const threadId = typeof params.threadId === 'string' ? params.threadId : '';
   switch (method) {
-    case 'model/list':
-      return {
-        data: [
-          {
-            id: 'gpt-test',
-            model: 'gpt-test',
-            displayName: 'GPT Test',
-            description: 'A fake model',
-            hidden: false,
-            isDefault: true,
-            supportedReasoningEfforts: [
-              { reasoningEffort: 'low', description: '' },
-              { reasoningEffort: 'high', description: '' },
-            ],
-            defaultReasoningEffort: 'low',
-          },
-          { id: 'gpt-hidden', model: 'gpt-hidden', displayName: 'Hidden', description: '', hidden: true, isDefault: false, supportedReasoningEfforts: [], defaultReasoningEffort: 'low' },
-        ],
-        nextCursor: null,
-      };
+    case 'model/list': {
+      if (seed.rejectIncludeHidden && params.includeHidden !== undefined) throw new RpcFailure(-32600, 'Invalid request: unknown field `includeHidden`');
+      const catalog = seed.models ?? [
+        {
+          id: 'gpt-test',
+          model: 'gpt-test',
+          displayName: 'GPT Test',
+          description: 'A fake model',
+          hidden: false,
+          isDefault: true,
+          supportedReasoningEfforts: [
+            { reasoningEffort: 'low', description: '' },
+            { reasoningEffort: 'high', description: '' },
+          ],
+          defaultReasoningEffort: 'low',
+        },
+        { id: 'gpt-hidden', model: 'gpt-hidden', displayName: 'Hidden', description: '', hidden: true, isDefault: false, supportedReasoningEfforts: [], defaultReasoningEffort: 'low' },
+      ];
+      const visible = params.includeHidden === true ? catalog : catalog.filter((m) => m.hidden !== true);
+      const size = seed.modelPageSize ?? visible.length;
+      const start = typeof params.cursor === 'string' ? Number(params.cursor) : 0;
+      return { data: visible.slice(start, start + size), nextCursor: start + size < visible.length ? String(start + size) : null };
+    }
     case 'config/read':
-      return { config: { model: 'gpt-test', approval_policy: 'on-request', sandbox_mode: 'workspace-write', sandbox_workspace_write: { network_access: true } }, origins: {}, layers: null };
+      return {
+        config: { model: 'gpt-test', approval_policy: 'on-request', sandbox_mode: 'workspace-write', sandbox_workspace_write: { network_access: true }, ...(seed.config ?? {}) },
+        origins: {},
+        layers: null,
+      };
     case 'collaborationMode/list':
       return { data: [{ name: 'Plan', mode: 'plan', model: null, reasoning_effort: null }, { name: 'Default', mode: 'default', model: null, reasoning_effort: null }] };
     case 'thread/list': {
@@ -381,6 +420,10 @@ function handle(client: Client, method: string, params: Json): unknown {
     }
     case 'turn/start': {
       if (!threads.has(threadId)) throw new RpcFailure(-32600, `thread not found: ${threadId}`);
+      // Overrides "apply to this turn and subsequent turns".
+      const over: Json = {};
+      for (const k of ['model', 'effort', 'approvalPolicy', 'sandboxPolicy', 'collaborationMode']) if (params[k] !== undefined) over[k] = params[k];
+      if (Object.keys(over).length) settings.set(threadId, { ...settingsOf(threadId), ...over });
       const id = `turn-${nextTurn++}`;
       activeTurn.set(threadId, id);
       const turn = makeTurn(id, 'inProgress');

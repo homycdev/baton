@@ -31,6 +31,8 @@ internal data class StoredMachine(
     val pairedAt: Long = 0,
     val lastHost: String? = null,
     val os: OsKind? = null,
+    /** Renamed on this phone while the computer was offline: send with `machine.rename` when it's back ("" = host name). */
+    val pendingName: String? = null,
 )
 
 @Serializable
@@ -44,6 +46,7 @@ internal data class LoadedMachine(
     val machine: PairedMachine,
     val nameCustom: Boolean,
     val tokenLost: Boolean,
+    val pendingName: String? = null,
 )
 
 /** Paired computers in a JSON DataStore; device tokens encrypted with a Keystore key. */
@@ -66,13 +69,18 @@ internal class PairedMachineStore(context: Context, private val cipher: TokenCip
         return withContext(Dispatchers.IO) {
             stored.machines.sortedBy { it.pairedAt }.map { s ->
                 val token = if (s.token.isEmpty()) null else cipher.decrypt(s.token)
-                LoadedMachine(machine = s.toPaired(token.orEmpty()), nameCustom = s.nameCustom, tokenLost = token == null)
+                LoadedMachine(
+                    machine = s.toPaired(token.orEmpty()),
+                    nameCustom = s.nameCustom,
+                    tokenLost = token == null,
+                    pendingName = s.pendingName,
+                )
             }
         }
     }
 
     /** Insert or replace (re-pair). Fails with a [BatonException] if the token can't be stored securely. */
-    suspend fun upsert(machine: PairedMachine, nameCustom: Boolean) {
+    suspend fun upsert(machine: PairedMachine, nameCustom: Boolean, pendingName: String? = null) {
         val blob = withContext(Dispatchers.IO) {
             try {
                 cipher.encrypt(machine.token)
@@ -96,11 +104,12 @@ internal class PairedMachineStore(context: Context, private val cipher: TokenCip
             pairedAt = machine.pairedAt,
             lastHost = machine.lastHost,
             os = machine.os,
+            pendingName = pendingName,
         )
         write { current -> current.copy(machines = current.machines.filterNot { it.id == machine.id } + stored) }
     }
 
-    /** Update non-secret fields (name, hosts, last host, OS). No-op for unknown ids. */
+    /** Update non-secret fields (name, pending name, hosts, last host, OS). No-op for unknown ids. */
     suspend fun update(id: String, transform: (StoredMachine) -> StoredMachine) {
         write { current ->
             if (current.machines.none { it.id == id }) current

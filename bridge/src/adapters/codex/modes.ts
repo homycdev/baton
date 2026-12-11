@@ -12,7 +12,7 @@ import type {
   SandboxPolicy,
 } from './generated/app-server.js';
 import { modeFromPolicy } from './rollout.js';
-import { bool, isRecord, str, strArr, text } from './util.js';
+import { bool, isRecord, strArr, text } from './util.js';
 
 export const MODE_ASK = 'untrusted';
 export const MODE_AUTO = 'on-request';
@@ -115,13 +115,33 @@ export function modeOptions(defaults: CodexDefaults, planSupported: boolean): Mo
 
 export interface ModelCatalog {
   models: ModelOption[];
+  /** Every effort a listed model (or the config) offers, lowest first. */
   efforts: string[];
   /** model slug → its supported efforts / default effort. */
   byId: Map<string, { efforts: string[]; defaultEffort?: string }>;
   defaultModel?: string;
+  /** The configured `model_reasoning_effort`, else the default model's default effort. */
+  defaultEffort?: string;
 }
 
-const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+/**
+ * Codex 0.146 multi-agent mode: the reasoning effort "ultra" ("Maximum reasoning with automatic
+ * task delegation"). The `multiAgentMode` fields of thread/start, turn/start and
+ * thread/settings/update are deprecated and ignored ("Use `effort: "ultra"` for proactive
+ * multi-agent behavior"), so Baton's ultracode for Codex is this effort.
+ */
+export const EFFORT_ULTRA = 'ultra';
+
+const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', EFFORT_ULTRA];
+
+/** Efforts lowest first (unknown names after the known ones, in their given order). */
+export function sortEfforts(efforts: Iterable<string>): string[] {
+  const list = [...new Set(efforts)];
+  return list
+    .map((e, i) => ({ e, i, rank: EFFORT_ORDER.indexOf(e) }))
+    .sort((a, b) => (a.rank < 0 ? 99 : a.rank) - (b.rank < 0 ? 99 : b.rank) || a.i - b.i)
+    .map((x) => x.e);
+}
 
 export function parseModels(res: unknown, defaults: CodexDefaults): ModelCatalog {
   const data = isRecord(res) && Array.isArray(res.data) ? res.data : [];
@@ -133,16 +153,17 @@ export function parseModels(res: unknown, defaults: CodexDefaults): ModelCatalog
     if (!isRecord(raw)) continue;
     const m = raw as Partial<Model> & Record<string, unknown>;
     const slug = text(m.model) ?? text(m.id);
-    if (!slug) continue;
+    // First mention wins (pages can repeat a model).
+    if (!slug || byId.has(slug)) continue;
     const efforts = Array.isArray(m.supportedReasoningEfforts)
       ? m.supportedReasoningEfforts
-          .map((e) => (isRecord(e) ? str(e.reasoningEffort) : undefined))
+          .map((e) => (isRecord(e) ? text(e.reasoningEffort) : undefined))
           .filter((e): e is string => !!e)
       : [];
     byId.set(slug, { efforts, defaultEffort: text(m.defaultReasoningEffort) });
     if (m.hidden === true && slug !== defaults.model) continue;
     for (const e of efforts) effortSet.add(e);
-    if (m.isDefault === true) serverDefault = slug;
+    if (m.isDefault === true) serverDefault ??= slug;
     const opt: ModelOption = { id: slug, label: text(m.displayName) ?? slug };
     if (text(m.description)) opt.description = m.description;
     models.push(opt);
@@ -152,12 +173,26 @@ export function parseModels(res: unknown, defaults: CodexDefaults): ModelCatalog
     models.unshift({ id: defaults.model, label: defaults.model, description: 'From your Codex config' });
   }
   for (const m of models) if (m.id === defaultModel) m.isDefault = true;
-  const efforts = [...effortSet].sort((a, b) => {
-    const ia = EFFORT_ORDER.indexOf(a);
-    const ib = EFFORT_ORDER.indexOf(b);
-    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-  });
-  return { models, efforts, byId, defaultModel };
+  // The configured effort is offered even when the listed models do not name it.
+  if (defaults.effort) effortSet.add(defaults.effort);
+  const defaultEffort = defaults.effort ?? (defaultModel ? byId.get(defaultModel)?.defaultEffort : undefined);
+  const out: ModelCatalog = { models, efforts: sortEfforts(effortSet), byId, defaultModel };
+  if (defaultEffort) out.defaultEffort = defaultEffort;
+  return out;
+}
+
+/**
+ * Efforts the model offers: its own list when model/list described it, else every known effort
+ * (a model the catalog does not list, e.g. one only named in config.toml).
+ */
+export function effortsFor(catalog: ModelCatalog, model: string | undefined): string[] {
+  const own = model ? catalog.byId.get(model)?.efforts : undefined;
+  return own && own.length ? own : catalog.efforts;
+}
+
+/** Whether the model runs Codex's multi-agent ("ultra") effort. */
+export function supportsUltra(catalog: ModelCatalog, model: string | undefined): boolean {
+  return catalog.efforts.includes(EFFORT_ULTRA) && effortsFor(catalog, model).includes(EFFORT_ULTRA);
 }
 
 /** Whether `collaborationMode/list` offers plan mode. */

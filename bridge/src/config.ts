@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ensureDirSync, readFileIfExists, writeFileAtomicSync } from './fsutil.js';
 import { log } from './log.js';
-import { DEFAULT_PORT, type AwayMode, type BridgeSettings } from './protocol.js';
+import { BatonError, DEFAULT_PORT, type AwayMode, type BridgeSettings } from './protocol.js';
 
 /** A paired phone. Only the SHA-256 of its bearer token is stored. */
 export interface DeviceRecord {
@@ -36,7 +36,7 @@ export const DEFAULT_SETTINGS: Readonly<BridgeSettings> = Object.freeze({
 
 export const AWAY_IDLE_MIN_SECONDS = 30;
 export const AWAY_IDLE_MAX_SECONDS = 24 * 60 * 60;
-const NAME_MAX = 64;
+export const NAME_MAX = 64;
 const DEVICE_FIELD_MAX = 80;
 const TOUCH_SAVE_DELAY_MS = 5_000;
 
@@ -63,7 +63,26 @@ export function sanitizeName(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string') return fallback;
   // eslint-disable-next-line no-control-regex
   const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
-  return cleaned ? cleaned.slice(0, NAME_MAX) : fallback;
+  // Count characters, not UTF-16 units: an emoji must never be cut in half.
+  return cleaned ? Array.from(cleaned).slice(0, NAME_MAX).join('').trim() : fallback;
+}
+
+/** Control characters, line/paragraph separators and bidirectional overrides (they could disguise a name). */
+const NAME_FORBIDDEN = /[\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
+
+/**
+ * A new machine name for `machine.rename` / `baton rename`: trimmed (inner runs of white space become
+ * one space), 1–64 characters, no control characters. `""` (or only white space) means the default,
+ * the host name. Throws `bad_request` otherwise.
+ */
+export function validateMachineName(raw: unknown, hostname: string = os.hostname()): string {
+  if (typeof raw !== 'string') throw new BatonError('bad_request', 'The name must be a string');
+  if (NAME_FORBIDDEN.test(raw)) throw new BatonError('bad_request', 'The name must not contain control characters or line breaks');
+  const name = raw.replace(/\s+/g, ' ').trim();
+  if (!name) return defaultMachineName(hostname);
+  if (Array.from(name).length > NAME_MAX) throw new BatonError('bad_request', `The name is too long (at most ${NAME_MAX} characters)`);
+  if (!/[\p{L}\p{N}\p{P}\p{S}]/u.test(name)) throw new BatonError('bad_request', 'The name needs at least one visible character');
+  return name;
 }
 
 export function isValidPort(port: unknown): port is number {

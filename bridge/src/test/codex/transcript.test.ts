@@ -106,6 +106,74 @@ describe('codex transcript paging', () => {
   });
 });
 
+describe('codex transcript paging: size budget', () => {
+  // 12 turns × (user + command with ~1 KB of output + answer); every item has its own size.
+  const big = Array.from({ length: 12 }, (_, i) =>
+    turn(i + 1, [
+      { type: 'userMessage', id: `u${i + 1}`, clientId: null, content: [{ type: 'text', text: `q${i + 1}`, text_elements: [] }] },
+      { type: 'commandExecution', id: `c${i + 1}`, command: 'cat log', cwd: '/w', processId: null, source: 'agent', status: 'completed', commandActions: [], aggregatedOutput: 'x'.repeat(1000 + i), exitCode: 0, durationMs: 1, pluginId: null, scriptPath: null },
+      msg(`a${i + 1}`, `answer ${i + 1}`),
+    ]),
+  );
+  const order = big.flatMap((t) => (t.items as Json[]).map((i) => `${String(t.id)}:${String(i.id)}`));
+
+  it('a page stops at the budget (fewer than limit items); the cursor continues without gaps', async () => {
+    const { list } = lister(big);
+    const maxChars = 3500; // about two commands' worth
+    const seen: string[] = [];
+    let page = await loadTranscriptPage(list, 'th', 200, undefined, { maxChars });
+    let pages = 1;
+    for (;;) {
+      const size = page.items.reduce((n, i) => n + JSON.stringify(i).length + 1, 0);
+      assert.ok(page.items.length >= 1, 'never empty');
+      assert.ok(page.items.length < 200, 'short page');
+      assert.ok(size <= maxChars || page.items.length === 1, `page within budget (${size})`);
+      seen.unshift(...page.items.map((i) => i.id));
+      if (!page.cursor) break;
+      page = await loadTranscriptPage(list, 'th', 200, page.cursor, { maxChars });
+      pages++;
+      assert.ok(pages < 100, 'terminates');
+    }
+    assert.ok(pages >= 4, `several pages (${pages})`);
+    assert.deepEqual(seen, order, 'every item exactly once, in order');
+  });
+
+  it('a single item larger than the budget still comes alone', async () => {
+    const { list } = lister(big.slice(0, 2));
+    const page = await loadTranscriptPage(list, 'th', 50, undefined, { maxChars: 10 });
+    assert.equal(page.items.length, 1);
+    assert.equal(page.items[0].id, 'turn-2:a2');
+    const next = await loadTranscriptPage(list, 'th', 50, page.cursor, { maxChars: 10 });
+    assert.deepEqual(next.items.map((i) => i.id), ['turn-2:c2']);
+  });
+
+  it('the default budget is about 4 MB', async () => {
+    // 80 assistant messages at the 64 KB text cap ≈ 5 MB unbudgeted.
+    const huge = Array.from({ length: 80 }, (_, i) => turn(i + 1, [msg(`h${i + 1}`, 'y'.repeat(70_000))]));
+    const { list } = lister(huge);
+    const page = await loadTranscriptPage(list, 'th', 200, undefined);
+    const size = page.items.reduce((n, i) => n + JSON.stringify(i).length + 1, 0);
+    assert.ok(size <= 4 * 1024 * 1024, `≤ 4 MB (${size})`);
+    assert.ok(page.items.length < 80 && page.items.length >= 60, `cut by size (${page.items.length})`);
+    assert.ok(page.cursor);
+  });
+
+  it('fallback paging honours the budget too', () => {
+    const first = pageFromAllTurns(big, 200, undefined, { maxChars: 3500 });
+    assert.ok(first.items.length < 36 && first.items.length >= 1);
+    assert.equal(first.items.at(-1)?.id, 'turn-12:a12');
+    const seen = [...first.items.map((i) => i.id)];
+    let cursor = first.cursor;
+    let guard = 0;
+    while (cursor && guard++ < 100) {
+      const p = pageFromAllTurns(big, 200, cursor, { maxChars: 3500 });
+      seen.unshift(...p.items.map((i) => i.id));
+      cursor = p.cursor;
+    }
+    assert.deepEqual(seen, order);
+  });
+});
+
 describe('codex transcript via the app-server', () => {
   let h: Harness;
   const everyItem: Json[] = [
@@ -156,6 +224,8 @@ describe('codex transcript via the app-server', () => {
         ['i9', 'tool', 'other'],
         ['i10', 'tool', 'task'],
         ['i11', 'tool', 'task'],
+        // The sub-agent activity brought an agent: the turn's agents card follows it.
+        ['agents', 'tool', 'workflow'],
         ['i12', 'tool', 'web'],
         ['i13', 'tool', 'other'],
         ['i14', 'system', null],
@@ -177,7 +247,7 @@ describe('codex transcript via the app-server', () => {
     assert.equal(first.items.length, 5);
     assert.ok(first.cursor);
     const older = await h.adapter.loadHistory(T1, first.cursor as string, 100);
-    assert.equal(older.items.length, 14);
+    assert.equal(older.items.length, 15);
     assert.equal(older.cursor, undefined);
     assert.equal(older.items[0].id, 'turn-1:i1');
   });

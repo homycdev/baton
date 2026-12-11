@@ -192,6 +192,11 @@ export function translateTurnItem(item: unknown): Record<string, unknown> | unde
         model: str(item.model) ?? null,
         reasoningEffort: str(item.reasoning_effort) ?? null,
         agentsStates: isRecord(item.agents_states) ? item.agents_states : {},
+        // Rollout-only `CollabAgentRef`s (thread id, nickname, role): orchestration card labels.
+        receiverAgents: arr(item.receiver_agents)
+          .filter(isRecord)
+          .map((r) => ({ threadId: str(r.thread_id) ?? '', agentNickname: str(r.agent_nickname) ?? null, agentRole: str(r.agent_role) ?? null }))
+          .filter((r) => r.threadId),
       };
     case 'SubAgentActivity':
       return {

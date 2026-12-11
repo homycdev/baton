@@ -74,6 +74,8 @@ describe('codex adapter: handshake and discovery', () => {
     );
     assert.equal(info.modes.find((m) => m.isDefault)?.id, 'on-request');
     assert.deepEqual(info.efforts, ['low', 'high']);
+    assert.equal(info.defaultEffort, 'low', "the default model's default effort");
+    assert.equal(info.ultracode, undefined, 'no ultra effort in this catalog');
   });
 
   it('lists threads of all sources and providers from the state DB, newest first', async () => {
@@ -103,7 +105,7 @@ describe('codex adapter: handshake and discovery', () => {
     assert.equal(s1.control, 'history');
     assert.equal(s1.status, 'ended');
     assert.equal(s1.resumeCommand, `cd '/work/project-a' && codex resume ${T1}`);
-    assert.deepEqual(s1.capabilities, { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: false });
+    assert.deepEqual(s1.capabilities, { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: false, setEffort: false, ultracode: false });
 
     const s3 = session(h, T3);
     assert.ok(s3);

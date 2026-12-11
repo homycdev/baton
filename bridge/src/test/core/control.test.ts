@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -43,6 +44,10 @@ function handlers(): ControlHandlers & { devicesList: DeviceSummary[] } {
     },
     installHooks: async () => ({ settingsPath: '/s', events: ['PermissionRequest'], machine: { ...MACHINE, hooksInstalled: true } }),
     uninstallHooks: async () => ({ removed: true, machine: MACHINE }),
+    renameMachine: (name) => {
+      if (name.includes('\n')) throw new BatonError('bad_request', 'The name must not contain control characters or line breaks');
+      return { ...MACHINE, name: name.trim() || 'Box' };
+    },
   };
 }
 
@@ -81,6 +86,29 @@ describe('control socket', () => {
     assert.equal(h.devicesList.length, 0);
     assert.equal((await c.installHooks()).machine.hooksInstalled, true);
     assert.equal((await c.uninstallHooks()).removed, true);
+    assert.equal((await c.renameMachine('  Studio  ')).name, 'Studio');
+    assert.equal((await c.renameMachine('')).name, 'Box');
+    await assert.rejects(c.renameMachine('two\nlines'), (e: unknown) => {
+      assert.ok(e instanceof ControlRequestError);
+      assert.equal(e.status, 400);
+      assert.equal(e.code, 'bad_request');
+      assert.match(e.message, /control characters/);
+      return true;
+    });
+  });
+
+  it('answers 400 to a rename without a name', async () => {
+    const res = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request({ socketPath, path: '/machine/rename', method: 'POST', headers: { 'Content-Type': 'application/json' } }, (r) => {
+        let body = '';
+        r.on('data', (c: Buffer) => (body += c.toString('utf8')));
+        r.on('end', () => resolve({ status: r.statusCode ?? 0, body }));
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify({ name: 42 }));
+    });
+    assert.equal(res.status, 400);
+    assert.match(res.body, /bad_request/);
   });
 
   it('passes expected errors through with their code and message', async () => {

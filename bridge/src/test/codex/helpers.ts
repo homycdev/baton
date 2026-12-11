@@ -125,6 +125,11 @@ export class FakeProcess {
     this.cmd({ op: 'load', threadId });
   }
 
+  /** Append a turn to the thread's stored history (thread/turns/list). */
+  storeTurn(threadId: string, turn: Json): void {
+    this.cmd({ op: 'storeTurn', threadId, turn });
+  }
+
   /** Client → server messages with this method (requests and notifications). */
   calls(method: string): Json[] {
     return this.inbox.filter((m) => m.msg.method === method).map((m) => m.msg);

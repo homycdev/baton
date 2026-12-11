@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 import type { AgentAdapter, StartOptions, TranscriptPage } from '../../adapters/types.js';
-import { Bridge, type BridgeOptions, type HookFunctions } from '../../bridge.js';
+import { Bridge, type BridgeOptions, type HookFunctions, type TrustChecker } from '../../bridge.js';
 import type { Hub } from '../../hub.js';
 import { log } from '../../log.js';
 import { batonPaths } from '../../paths.js';
@@ -55,6 +55,17 @@ export class FakeAdapter implements AgentAdapter {
   hub?: Hub;
   readonly watched = new Set<string>();
   readonly sent: { nativeId: string; text: string }[] = [];
+  readonly startCalls: StartOptions[] = [];
+  readonly stopped: string[] = [];
+  readonly interrupted: string[] = [];
+  /** Merged into info() (efforts, ultracode, …). */
+  infoPatch: Partial<AgentInfo> = {};
+  /** Replaces the default start (which publishes a running managed session). */
+  startImpl?: (opts: StartOptions) => Promise<Session>;
+  /** Optional adapter methods; tests assign them where an agent supports them. */
+  setEffort?(nativeId: string, effort: string): Promise<void>;
+  setUltracode?(nativeId: string, enabled: boolean): Promise<void>;
+  private startCount = 0;
   readonly hookCalls: { event: string; payload: unknown; managedHint?: string }[] = [];
   hookImpl: (event: string, payload: unknown, opts: { managedHint?: string; signal: AbortSignal }) => Promise<unknown> = async () =>
     null;
@@ -77,6 +88,7 @@ export class FakeAdapter implements AgentAdapter {
       version: '9.9.9-test',
       models: [{ id: 'm1', label: 'Model 1', isDefault: true }],
       modes: [{ id: 'default', label: 'Ask', isDefault: true }],
+      ...this.infoPatch,
     };
   }
 
@@ -98,7 +110,9 @@ export class FakeAdapter implements AgentAdapter {
   }
 
   async start(opts: StartOptions): Promise<Session> {
-    const s = makeSession(this.agent, `new-${this.sent.length}`, { cwd: opts.cwd, status: 'running' });
+    this.startCalls.push(opts);
+    if (this.startImpl) return this.startImpl(opts);
+    const s = makeSession(this.agent, `new-${this.startCount++}`, { cwd: opts.cwd, status: 'running', projectName: path.basename(opts.cwd) });
     this.hub?.upsertSession(s);
     return s;
   }
@@ -107,13 +121,20 @@ export class FakeAdapter implements AgentAdapter {
     this.sent.push({ nativeId, text });
   }
 
-  async interrupt(): Promise<void> {}
+  async interrupt(nativeId: string): Promise<void> {
+    this.interrupted.push(nativeId);
+  }
   async takeover(nativeId: string): Promise<Session> {
     return makeSession(this.agent, nativeId);
   }
   async setMode(): Promise<void> {}
   async setModel(): Promise<void> {}
-  async stop(): Promise<void> {}
+  async stop(nativeId: string): Promise<void> {
+    this.stopped.push(nativeId);
+    const id = `${this.agent}:${nativeId}`;
+    const s = this.hub?.getBaseSession(id);
+    if (s) this.hub?.upsertSession({ ...s, status: 'ended', control: 'history', capabilities: { ...s.capabilities, send: false, interrupt: false, stop: false, takeover: true } });
+  }
   async rename(): Promise<void> {}
   async projects(): Promise<Project[]> {
     return [];
@@ -162,18 +183,31 @@ export interface TestBridge {
   stop(): Promise<void>;
 }
 
+/** Claude Code workspace trust from a fixed list of trusted folders (and their subfolders). */
+export class FakeTrust implements TrustChecker {
+  readonly asked: string[] = [];
+  constructor(readonly trusted: string[] = []) {}
+  async isTrusted(dir: string): Promise<boolean> {
+    this.asked.push(dir);
+    return this.trusted.some((t) => dir === t || dir.startsWith(t + path.sep));
+  }
+}
+
 /**
- * A bridge on an ephemeral port with fake adapters, in a temp BATON_HOME, mDNS off. Real adapters are
- * never constructed (they would read ~/.claude and ~/.codex).
+ * A bridge on an ephemeral port with fake adapters, in a temp BATON_HOME (or `home`), mDNS off and
+ * workspace trust not reported unless given. Real adapters are never constructed (they would read
+ * ~/.claude and ~/.codex).
  */
 export async function startTestBridge(
-  overrides: Omit<Partial<BridgeOptions>, 'adapters'> & { claude?: FakeAdapter; codex?: FakeAdapter } = {},
+  overrides: Omit<Partial<BridgeOptions>, 'adapters'> & { claude?: FakeAdapter; codex?: FakeAdapter; home?: string } = {},
 ): Promise<TestBridge> {
-  const { dir, cleanup } = tempDir();
-  const { claude = new FakeAdapter('claude'), codex = new FakeAdapter('codex', []), ...rest } = overrides;
+  const { dir, cleanup } = overrides.home ? { dir: '', cleanup: () => undefined } : tempDir();
+  const { claude = new FakeAdapter('claude'), codex = new FakeAdapter('codex', []), home: givenHome, ...rest } = overrides;
+  const home = givenHome ?? path.join(dir, 'home');
   const hooks = new FakeHooks();
   const bridge = await Bridge.start({
-    paths: batonPaths(path.join(dir, 'home')),
+    paths: batonPaths(home),
+    workspaceTrust: null,
     port: 0,
     host: '127.0.0.1',
     insecure: true,
@@ -194,7 +228,7 @@ export async function startTestBridge(
     claude,
     codex,
     hooks,
-    home: path.join(dir, 'home'),
+    home,
     stop: async () => {
       await bridge.stop();
       cleanup();

@@ -44,7 +44,9 @@ describe('codex adapter: managed sessions', () => {
     assert.equal(s.projectName, 'new-project');
     assert.equal(s.mode, 'untrusted');
     assert.equal(s.status, 'running');
-    assert.deepEqual(s.capabilities, { send: true, interrupt: true, setMode: true, setModel: true, takeover: false, rename: true, stop: true, nudge: false });
+    assert.deepEqual(s.capabilities, { send: true, interrupt: true, setMode: true, setModel: true, takeover: false, rename: true, stop: true, nudge: false, setEffort: true, ultracode: false });
+    assert.equal(s.effort, 'high');
+    assert.equal(s.ultracode, undefined, 'no ultra effort in this catalog');
     const start = await fake.waitCall('thread/start');
     const sp = start.params as Record<string, unknown>;
     assert.equal(sp.cwd, '/work/new-project');
