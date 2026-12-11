@@ -222,7 +222,15 @@ describe('discovery', () => {
     const info = env.adapter.info();
     assert.equal(info.available, true);
     assert.match(info.version ?? '', /^\d+\.\d+\.\d+$/);
-    assert.deepEqual(info.modes.map((m) => [m.id, m.label]), [['default', 'Ask'], ['acceptEdits', 'Auto-edit'], ['plan', 'Plan'], ['bypassPermissions', 'Full auto']]);
+    // Every mode a session can report is listed (Session.mode is an id from AgentInfo.modes).
+    assert.deepEqual(info.modes.map((m) => [m.id, m.label]), [
+      ['default', 'Ask'],
+      ['acceptEdits', 'Auto-edit'],
+      ['plan', 'Plan'],
+      ['auto', 'Auto'],
+      ['dontAsk', "Don't ask"],
+      ['bypassPermissions', 'Full auto'],
+    ]);
     assert.deepEqual(info.models.map((m) => m.id), ['default', 'opus', 'sonnet', 'haiku']);
     assert.deepEqual(info.efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
   });

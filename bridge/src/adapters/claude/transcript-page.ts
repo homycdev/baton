@@ -4,6 +4,21 @@ import type { TranscriptPage } from '../types.js';
 
 const PREFIX = 'c1.';
 const USER_ECHO_WINDOW_MS = 120_000;
+/**
+ * Serialized size budget of one page. A reply is one WebSocket frame the phone decodes in one piece;
+ * 200 items of near-limit diffs and outputs would be 17 MB. Older items stay reachable by cursor.
+ */
+export const PAGE_CHARS_MAX = 4 * 1024 * 1024;
+
+/** Start index ≥ `from` such that items[start, end) fits `maxChars` serialized (always keeps the newest one). */
+function fitStart(items: TranscriptItem[], from: number, end: number, maxChars: number): number {
+  let size = 0;
+  for (let i = end - 1; i >= from; i--) {
+    size += JSON.stringify(items[i]).length + 1;
+    if (size > maxChars && i < end - 1) return i + 1;
+  }
+  return from;
+}
 
 export function encodeCursor(itemId: string): string {
   return PREFIX + Buffer.from(itemId, 'utf8').toString('base64url');
@@ -18,21 +33,21 @@ export function decodeCursor(cursor: string): string {
   return id;
 }
 
-/** The newest `limit` items (oldest → newest) with a cursor when older ones exist. */
-export function tailPage(items: TranscriptItem[], limit: number): TranscriptPage {
+/** The newest `limit` items (oldest → newest, within the size budget) with a cursor when older ones exist. */
+export function tailPage(items: TranscriptItem[], limit: number, maxChars = PAGE_CHARS_MAX): TranscriptPage {
   const n = Math.max(1, Math.floor(limit));
-  const start = Math.max(0, items.length - n);
+  const start = fitStart(items, Math.max(0, items.length - n), items.length, maxChars);
   const page = items.slice(start);
   return start > 0 && page[0] ? { items: page, cursor: encodeCursor(page[0].id) } : { items: page };
 }
 
-/** Items older than the cursor's item. An unknown cursor (item evicted, file rewritten) yields nothing. */
-export function olderPage(items: TranscriptItem[], cursor: string, limit: number): TranscriptPage {
+/** Items older than the cursor's item (within the size budget). An unknown cursor (item evicted, file rewritten) yields nothing. */
+export function olderPage(items: TranscriptItem[], cursor: string, limit: number, maxChars = PAGE_CHARS_MAX): TranscriptPage {
   const id = decodeCursor(cursor);
   const idx = items.findIndex((i) => i.id === id);
   if (idx <= 0) return { items: [] };
   const n = Math.max(1, Math.floor(limit));
-  const start = Math.max(0, idx - n);
+  const start = fitStart(items, Math.max(0, idx - n), idx, maxChars);
   const page = items.slice(start, idx);
   return start > 0 && page[0] ? { items: page, cursor: encodeCursor(page[0].id) } : { items: page };
 }

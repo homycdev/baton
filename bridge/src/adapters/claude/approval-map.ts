@@ -6,11 +6,15 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { PermissionResult, PermissionUpdate } from '@anthropic-ai/claude-agent-sdk';
 import type { ApprovalOutcome, ApprovalRequest } from '../../hub.js';
-import type { ApprovalKind, ApprovalQuestion, Decision, Risk } from '../../protocol.js';
+import { LIMITS, truncateMiddle, type ApprovalKind, type ApprovalQuestion, type Decision, type Risk } from '../../protocol.js';
 import { commandRisk, editRisk, toolRisk } from '../../risk.js';
 import { unifiedDiff } from './diff.js';
+import { isInside } from './paths.js';
+import { isSecretPath } from './secrets.js';
 import { inputDiff, prettyJson, toolPath, toolTitle } from './tools.js';
 import { displayPath, firstLine, homeAbbrev, isRecord, oneLine, str, text } from './util.js';
+
+export { isSecretPath };
 
 export const MODE_LABELS: Record<string, string> = {
   default: 'Ask',
@@ -159,26 +163,31 @@ export function answersFor(input: Record<string, unknown>, answers: Record<strin
   return out;
 }
 
-/** Files whose current content is never read for a diff (it would be shown on the phone). */
-const SECRET_FILE_RE = /(^|\/)(\.env(\..*)?|\.netrc|\.npmrc|\.pypirc|auth\.json|\.?credentials(\.json)?|id_(rsa|dsa|ecdsa|ed25519)[^/]*|[^/]*\.(key|pem|p12|pfx|keystore|jks))$|(^|\/)\.(ssh|aws|gnupg|kube|docker)\//i;
-
-export function isSecretPath(p: string): boolean {
-  return SECRET_FILE_RE.test(p.replace(/\\/g, '/'));
-}
-
+/**
+ * A Write's diff against the file's current content. That content goes to every paired phone, so it
+ * is read only for a regular file (not a symlink) inside the session's folder (by real path) whose
+ * name and real path do not look like secrets.
+ */
 async function writeDiffWithOriginal(input: Record<string, unknown>, cwd: string | undefined): Promise<string | undefined> {
   const p = text(input.file_path);
-  if (!p || typeof input.content !== 'string') return undefined;
-  const abs = path.resolve(cwd ?? '/', p);
+  if (!p || typeof input.content !== 'string' || !cwd) return undefined;
+  const abs = path.resolve(cwd, p);
   if (isSecretPath(abs)) return undefined; // show only what Claude wants to write
   try {
-    const st = await fs.stat(abs);
+    const st = await fs.lstat(abs);
     if (!st.isFile() || st.size > MAX_ORIGINAL_BYTES) return undefined;
-    const original = await fs.readFile(abs, 'utf8');
+    const real = await fs.realpath(abs);
+    if (isSecretPath(real) || !isInside(real, await fs.realpath(cwd))) return undefined;
+    const original = await fs.readFile(real, 'utf8');
     return unifiedDiff(original, input.content, { path: displayPath(p, cwd) }) || undefined;
   } catch {
     return undefined; // new file (or unreadable): fall back to the all-added diff
   }
+}
+
+/** A command on one line for the approval card, keeping its end when it is long (the end can be what matters). */
+function commandSummary(command: string): string {
+  return truncateMiddle(command.replace(/\s+/g, ' ').trim(), LIMITS.approvalSummaryMax) ?? '';
 }
 
 function planSummary(plan: string | undefined): string {
@@ -216,7 +225,7 @@ export async function buildApprovalRequest(ctx: PermissionContext): Promise<Appr
         kind,
         title: 'Approve plan',
         summary: planSummary(plan),
-        detail: plan ?? prettyJson(input),
+        detail: plan ?? prettyJson(input, Infinity),
         risk: 'medium',
         decisions: ['allow', 'allowAlways', 'deny'],
         alwaysLabel: PLAN_ALWAYS_LABEL,
@@ -231,20 +240,22 @@ export async function buildApprovalRequest(ctx: PermissionContext): Promise<Appr
   const reason = reasons(kind === 'command' ? text(input.description) : undefined);
   const common = { ...base, decisions, ...(always ? { alwaysLabel: always } : {}), ...(reason ? { reason } : {}) };
 
+  // Texts go to the hub in full: it shortens them for the phone, keeping head and tail, and marks a
+  // request whose text could not be shown whole as high risk.
   if (kind === 'command') {
     const command = str(input.command) ?? '';
     return {
       ...common,
       kind,
       title: 'Run command',
-      summary: oneLine(command, 500) || toolTitle(toolName, input, cwd),
+      summary: commandSummary(command) || toolTitle(toolName, input, cwd),
       detail: command || undefined,
       risk: command ? commandRisk(command, cwd) : 'medium',
     };
   }
   if (kind === 'edit') {
     const p = toolPath(toolName, input);
-    const diff = (toolName === 'Write' ? await writeDiffWithOriginal(input, cwd) : undefined) ?? inputDiff(toolName, input, cwd);
+    const diff = (toolName === 'Write' ? await writeDiffWithOriginal(input, cwd) : undefined) ?? inputDiff(toolName, input, cwd, Infinity);
     const risk: Risk = editRisk(p, cwd);
     return {
       ...common,
@@ -261,7 +272,7 @@ export async function buildApprovalRequest(ctx: PermissionContext): Promise<Appr
     kind,
     title: `Use ${shownName}`,
     summary: ctx.title ? oneLine(ctx.title, 500) : ctx.blockedPath ? `Access ${homeAbbrev(ctx.blockedPath)}` : toolTitle(toolName, input, cwd),
-    detail: Object.keys(input).length ? prettyJson(input) : undefined,
+    detail: Object.keys(input).length ? prettyJson(input, Infinity) : undefined,
     risk: toolRisk(toolName),
   };
 }

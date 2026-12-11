@@ -196,6 +196,7 @@ export class FakeQuery implements QueryHandle {
 export class FakeSdk implements ClaudeSdk {
   readonly queries: FakeQuery[] = [];
   readonly renames: { id: string; title: string; dir?: string }[] = [];
+  readonly defaultModeCalls: { cwd: string; trusted?: boolean }[] = [];
   defaultModeValue: string | undefined;
 
   query(params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }): QueryHandle {
@@ -208,7 +209,8 @@ export class FakeSdk implements ClaudeSdk {
     this.renames.push({ id, title, ...(dir ? { dir } : {}) });
   }
 
-  async defaultMode(): Promise<string | undefined> {
+  async defaultMode(cwd: string, opts?: { trusted?: boolean }): Promise<string | undefined> {
+    this.defaultModeCalls.push({ cwd, ...(opts ? { trusted: opts.trusted } : {}) });
     return this.defaultModeValue;
   }
 

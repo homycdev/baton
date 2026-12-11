@@ -11,7 +11,9 @@ import {
   type ToolKind,
   type ToolStatus,
 } from '../../protocol.js';
+import path from 'node:path';
 import { renderStructuredPatch, unifiedDiff, type StructuredHunk } from './diff.js';
+import { isSecretPath } from './secrets.js';
 import { displayPath, firstLine, isRecord, num, oneLine, str, stripAnsi, text } from './util.js';
 
 const TITLE_MAX = 120;
@@ -257,8 +259,8 @@ export function todosFrom(input: unknown): TodoEntry[] | undefined {
   return out;
 }
 
-/** Diff an Edit / MultiEdit call from its input (before it runs). */
-export function inputDiff(name: string, input: unknown, cwd?: string): string | undefined {
+/** Diff an Edit / MultiEdit call from its input (before it runs), cut to `max` characters. */
+export function inputDiff(name: string, input: unknown, cwd?: string, max: number = LIMITS.diffMax): string | undefined {
   const i = inputOf(input);
   const p = toolPath(name, input);
   const shown = p ? displayPath(p, cwd) : undefined;
@@ -276,7 +278,7 @@ export function inputDiff(name: string, input: unknown, cwd?: string): string | 
   } else if (name === 'Write' && typeof i.content === 'string') {
     diff = unifiedDiff('', i.content, { path: shown, newFile: true });
   }
-  return diff ? truncateHead(diff, LIMITS.diffMax) : undefined;
+  return diff ? truncateHead(diff, max) : undefined;
 }
 
 function structuredHunks(v: unknown): StructuredHunk[] | undefined {
@@ -294,11 +296,16 @@ function structuredHunks(v: unknown): StructuredHunk[] | undefined {
   return out;
 }
 
-/** Diff after an Edit / MultiEdit / Write ran, preferring the real line numbers of the result. */
+/**
+ * Diff after an Edit / MultiEdit / Write ran, preferring the real line numbers of the result. For
+ * secret-looking files only the call's own input is diffed: the stored original and the patch's
+ * context lines are the file's previous content.
+ */
 export function resultDiff(name: string, input: unknown, structured: unknown, cwd?: string): string | undefined {
   if (name !== 'Edit' && name !== 'MultiEdit' && name !== 'Write') return undefined;
   const p = toolPath(name, input);
   const shown = p ? displayPath(p, cwd) : undefined;
+  if (p && isSecretPath(path.resolve(cwd ?? '/', p))) return inputDiff(name, input, cwd);
   if (isRecord(structured)) {
     const isNew = structured.type === 'create' || structured.originalFile === null;
     if (name === 'Write' && typeof structured.originalFile === 'string' && typeof structured.content === 'string') {

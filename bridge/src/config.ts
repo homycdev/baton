@@ -221,28 +221,19 @@ export class ConfigStore {
 
   setName(name: string): string {
     const next = sanitizeName(name, this.data.name);
-    if (next !== this.data.name) {
-      this.data.name = next;
-      this.save();
-    }
+    if (next !== this.data.name) this.commit({ ...this.data, name: next });
     return next;
   }
 
   setPort(port: number): void {
     if (!isValidPort(port)) throw new ConfigError(`Invalid port ${port}`);
-    if (port !== this.data.port) {
-      this.data.port = port;
-      this.save();
-    }
+    if (port !== this.data.port) this.commit({ ...this.data, port });
   }
 
   /** Validate, apply and persist a settings patch. Returns the new settings. */
   updateSettings(patch: Partial<BridgeSettings>): BridgeSettings {
     const merged = normalizeSettings({ ...this.data.settings, ...stripUndefined(patch) });
-    if (JSON.stringify(merged) !== JSON.stringify(this.data.settings)) {
-      this.data.settings = merged;
-      this.save();
-    }
+    if (JSON.stringify(merged) !== JSON.stringify(this.data.settings)) this.commit({ ...this.data, settings: merged });
     return this.settings;
   }
 
@@ -264,17 +255,16 @@ export class ConfigStore {
     const rec = normalizeDevice({ ...input, pairedAt: input.pairedAt ?? Date.now() });
     if (!rec) throw new ConfigError('Invalid device record');
     if (this.data.devices.some((d) => d.id === rec.id)) throw new ConfigError(`Duplicate device id ${rec.id}`);
-    this.data.devices.push(rec);
-    this.save();
+    this.commit({ ...this.data, devices: [...this.data.devices, rec] });
     return { ...rec };
   }
 
+  /** Forget a device. Throws (and changes nothing) when config.json cannot be written. */
   removeDevice(id: string): DeviceRecord | undefined {
-    const i = this.data.devices.findIndex((d) => d.id === id);
-    if (i < 0) return undefined;
-    const [removed] = this.data.devices.splice(i, 1);
-    this.save();
-    return removed ? { ...removed } : undefined;
+    const removed = this.data.devices.find((d) => d.id === id);
+    if (!removed) return undefined;
+    this.commit({ ...this.data, devices: this.data.devices.filter((d) => d !== removed) });
+    return { ...removed };
   }
 
   /** Record that a device was seen. Persisted lazily (a few seconds later, or on flush). */
@@ -307,6 +297,17 @@ export class ConfigStore {
 
   dispose(): void {
     this.flush();
+  }
+
+  /**
+   * Persist `next`, then make it the current state: when the write fails (disk full, read-only
+   * volume) memory keeps matching the file, so nothing is half applied (a revoked phone that is
+   * still listed can be revoked again, not one that is gone from the list but back after a restart).
+   */
+  private commit(next: BatonConfig): void {
+    writeFileAtomicSync(this.file, JSON.stringify(next, null, 2) + '\n', 0o600);
+    this.data = next;
+    this.dirtyTouch = false; // device records are shared with `next`: pending lastSeenAt went out too
   }
 
   private save(opts: { ifPermissionsWrong?: boolean } = {}): void {

@@ -123,7 +123,6 @@ function delay(ms: number): { promise: Promise<void>; cancel: () => void } {
 export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext {
   readonly hub = new Hub();
   readonly paths: BatonPaths;
-  readonly config: ConfigStore;
   readonly presence: PresenceMonitor;
   readonly startedAt = Date.now();
   readonly insecure: boolean;
@@ -143,13 +142,15 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
   private adaptersStarted = false;
   private codexShared: Promise<void> = Promise.resolve();
   private stopping?: Promise<void>;
+  private configStore?: ConfigStore;
+  /** Devices being revoked: refused even while config.json cannot be written. */
+  private readonly revoked = new Set<string>();
 
   private constructor(private readonly opts: BridgeOptions) {
     super();
     this.paths = opts.paths ?? batonPaths();
     this.insecure = !!opts.insecure;
     ensureDirSync(this.paths.home, 0o700);
-    this.config = ConfigStore.load(this.paths.configFile);
     this.presence = new PresenceMonitor({
       settings: () => this.config.settings,
       probe: opts.presenceProbe,
@@ -158,6 +159,16 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
     this.hooks = opts.hooks ?? DEFAULT_HOOKS;
     this.claude = opts.adapters?.claude ?? new ClaudeAdapter({ presence: this.presence, hookHoldMs: HOOK_HOLD_MS });
     this.codex = opts.adapters?.codex ?? new CodexAdapter({ presence: this.presence, batonHome: this.paths.home });
+  }
+
+  /**
+   * config.json, loaded once this process owns the control socket: a second `baton start` never
+   * touches a running bridge's config, and a `baton devices revoke` that found no control socket
+   * cannot be undone by a bridge that read the old device list just before (cli.ts re-checks).
+   */
+  get config(): ConfigStore {
+    if (!this.configStore) throw new BatonError('conflict', 'The bridge is still starting; try again in a moment.');
+    return this.configStore;
   }
 
   /** Start the bridge. On failure everything already started is stopped again. */
@@ -186,6 +197,7 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
       uninstallHooks: () => this.uninstallHooksDetailed(),
     });
     await this.controlServer.start();
+    this.configStore = ConfigStore.load(this.paths.configFile);
 
     if (opts.name !== undefined) this.config.setName(opts.name);
     if (opts.port !== undefined && isValidPort(opts.port)) this.config.setPort(opts.port);
@@ -350,12 +362,24 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
     return this.config.devices().map((d) => summarize(d, connected.has(d.id)));
   }
 
-  /** Forget a device and close its connections. */
+  /**
+   * Forget a device and close its connections. Fails closed: the device is cut off and refused
+   * before config.json is written, and stays refused (for this run) when that write fails; the
+   * error then reaches the caller and the device stays listed so the revoke can be retried.
+   */
   revokeDevice(id: string): boolean {
-    const removed = this.config.removeDevice(id);
-    if (!removed) return false;
+    const device = this.config.getDevice(id);
+    if (!device) return false;
+    this.revoked.add(id);
     const closed = this.server?.disconnectDevice(id) ?? 0;
-    log.info(`revoked ${removed.name} (${id})${closed ? `, closed ${closed} connection(s)` : ''}`);
+    try {
+      this.config.removeDevice(id);
+    } catch (e) {
+      log.error(`could not save the revocation of ${device.name} (${id}); it stays disconnected until the bridge restarts`, e);
+      throw e;
+    }
+    this.revoked.delete(id);
+    log.info(`revoked ${device.name} (${id})${closed ? `, closed ${closed} connection(s)` : ''}`);
     return true;
   }
 
@@ -401,7 +425,7 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
     await this.disposeAdapters();
     await this.hookServer?.close().catch((e: unknown) => log.warn('closing the hook relay failed', e));
     await this.controlServer?.close().catch((e: unknown) => log.warn('closing the control socket failed', e));
-    this.config.dispose();
+    this.configStore?.dispose();
     log.info('stopped');
   }
 
@@ -506,7 +530,7 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
 
   private authenticate(token: string): { deviceId: string; deviceName: string } | null {
     const match = findDeviceByToken(this.config.deviceHashes(), token);
-    if (!match) return null;
+    if (!match || this.revoked.has(match.id)) return null;
     return { deviceId: match.id, deviceName: this.config.getDevice(match.id)?.name ?? 'Phone' };
   }
 
@@ -519,6 +543,7 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
   }
 
   private onConnectionChange(deviceId: string, connected: boolean): void {
+    if (!this.configStore) return;
     this.config.touchDevice(deviceId);
     const rec = this.config.getDevice(deviceId);
     if (!rec) return;

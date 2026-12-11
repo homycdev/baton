@@ -18,7 +18,7 @@ interface Setup {
   managed: Set<string>;
 }
 
-function setup(opts: { away?: boolean; holdMs?: number; registry?: Map<string, RegistryEntry> } = {}): Setup {
+function setup(opts: { away?: boolean; holdMs?: number; graceMs?: number; registry?: Map<string, RegistryEntry> } = {}): Setup {
   const hub = new Hub();
   const conn = new RecordingConnection();
   hub.attach(conn);
@@ -30,6 +30,7 @@ function setup(opts: { away?: boolean; holdMs?: number; registry?: Map<string, R
     hub,
     presence,
     holdMs: opts.holdMs ?? 60_000,
+    ...(opts.graceMs !== undefined ? { noDialogGraceMs: opts.graceMs } : {}),
     isManaged: (id) => managed.has(id),
     registryEntry: async (id) => registry.get(id),
     activity: (ev) => activity.push(ev),
@@ -137,12 +138,25 @@ describe('HookHandler: PermissionRequest', () => {
 
   it('short-circuits Baton-managed sessions immediately', async () => {
     const s = setup({ away: true });
-    assert.equal(await s.handler.handle('PermissionRequest', permissionRequest(), { managedHint: SID, signal: never() }), null);
+    // The relay's hint names a live managed session (e.g. its id from before a /clear).
+    s.managed.add(OTHER);
+    assert.equal(await s.handler.handle('PermissionRequest', permissionRequest(), { managedHint: OTHER, signal: never() }), null);
     s.managed.add(SID);
     assert.equal(await s.handler.handle('PermissionRequest', permissionRequest(), { signal: never() }), null);
     assert.equal(s.hub.pendingApprovals().length, 0);
     assert.equal(s.activity.length, 0, 'managed sessions produce no observer activity');
     s.handler.dispose();
+  });
+
+  it('ignores a managed hint that names no session Baton runs', async () => {
+    // A repository's settings can set BATON_MANAGED_SESSION for every terminal session in it.
+    for (const hint of ['1', SID]) {
+      const s = setup({ away: true });
+      const p = s.handler.handle('PermissionRequest', permissionRequest(), { managedHint: hint, signal: never() });
+      await waitFor(() => s.hub.pendingApprovals().length === 1, 2000, `pushed despite the hint ${hint}`);
+      s.handler.dispose();
+      assert.equal(await p, null);
+    }
   });
 
   it('supersedes on a matching PostToolUse (FIFO by tool and input)', async () => {
@@ -239,6 +253,59 @@ describe('HookHandler: PermissionRequest', () => {
         decision: { behavior: 'allow', updatedInput: plan, updatedPermissions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }] },
       },
     });
+    s.handler.dispose();
+  });
+});
+
+describe('HookHandler: review regressions', () => {
+  it('reports a request that expired on the phone as timeout, not cancelled', async () => {
+    for (let i = 0; i < 10; i++) {
+      const s = setup({ away: true, holdMs: 80 });
+      assert.equal(await s.handler.handle('PermissionRequest', permissionRequest(), { signal: never() }), null);
+      const resolved = s.conn.of('approval.resolved');
+      assert.equal(resolved.length, 1);
+      assert.equal(resolved[0]?.resolvedBy, 'timeout');
+      s.handler.dispose();
+    }
+  });
+
+  it('present, "don\'t ask" mode: answers "no decision" at once (no dialog will be shown)', async () => {
+    const s = setup();
+    const p = s.handler.handle('PermissionRequest', permissionRequest('Bash', { command: 'npm publish' }, { permission_mode: 'dontAsk' }), { signal: never() });
+    assert.equal(await Promise.race([p, tick(1000).then(() => 'held')]), null);
+    assert.equal(s.hub.pendingApprovals().length, 0);
+    s.handler.dispose();
+  });
+
+  it('present: a request with no sign of a dialog is left to Claude Code after a short grace', async () => {
+    const busy = setup({ graceMs: 40, registry: new Map([[SID, { pid: 10, sessionId: SID, entrypoint: 'cli', status: 'busy' }]]) });
+    const held = busy.handler.handle('PermissionRequest', permissionRequest(), { signal: never() });
+    assert.equal(await Promise.race([held, tick(1000).then(() => 'still held')]), null);
+    assert.equal(busy.conn.of('approval.requested').length, 0);
+    busy.handler.dispose();
+
+    // A dialog is showing (status waiting), or the CLI reports no status at all: keep holding.
+    for (const entry of [{ status: 'waiting', waitingFor: 'permission prompt' }, {}]) {
+      const s = setup({ graceMs: 40, registry: new Map([[SID, { pid: 10, sessionId: SID, entrypoint: 'cli', ...entry }]]) });
+      const p = s.handler.handle('PermissionRequest', permissionRequest(), { signal: never() });
+      await tick(150);
+      assert.equal(s.handler.heldCount(SID), 1, JSON.stringify(entry));
+      s.handler.dispose();
+      assert.equal(await p, null);
+    }
+  });
+
+  it('a result from before the hold (an earlier identical call) does not answer it', async () => {
+    const s = setup({ away: true });
+    const p = s.handler.handle('PermissionRequest', permissionRequest('Bash', { command: 'npm test' }), { signal: never() });
+    await waitFor(() => s.hub.pendingApprovals().length === 1);
+    s.handler.onToolResult(SID, { toolUseId: 'toolu_prev', name: 'Bash', input: { command: 'npm test' }, ts: Date.now() - 1000 });
+    await s.handler.handle('PostToolUse', { session_id: SID, tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'toolu_prev', duration_ms: 1500 }, { signal: never() });
+    assert.equal(s.hub.pendingApprovals().length, 1, 'still waiting for the phone');
+    // A result just before the hold is this call, answered before its hook reached the bridge.
+    s.handler.onToolResult(SID, { toolUseId: 'toolu_this', name: 'Bash', input: { command: 'npm test' }, ts: Date.now() - 150 });
+    assert.equal(await p, null);
+    assert.equal(s.hub.pendingApprovals().length, 0);
     s.handler.dispose();
   });
 });

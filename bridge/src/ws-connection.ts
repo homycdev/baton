@@ -24,6 +24,13 @@ export interface WsConnectionLimits {
 
 const MAX_PROTOCOL_VIOLATIONS = 10;
 const ERROR_MESSAGE_MAX = 500;
+/**
+ * Frames at least this large (one long transcript page) do not count towards the slow-network
+ * backlog while they are being written: a single big reply is not a stalled phone.
+ */
+const LARGE_FRAME_CHARS = 1024 * 1024;
+/** At most this much of such large frames is excused at once. */
+const LARGE_FRAME_ALLOWANCE = 64 * 1024 * 1024;
 
 type RequestId = string | number;
 
@@ -49,7 +56,10 @@ export class WsConnection implements HubConnection {
   private ready = false;
   private attached = false;
   private closed = false;
+  /** close() was called (revoked, shutting down, protocol violation): no more requests are run. */
+  private closing = false;
   private inFlight = 0;
+  private largeQueued = 0;
   private violations = 0;
   private queue: [string, string][] = [];
 
@@ -81,7 +91,9 @@ export class WsConnection implements HubConnection {
 
   handleMessage(raw: RawData, isBinary: boolean): void {
     this.alive = true;
-    if (this.closed) return;
+    // A socket being closed (e.g. its device was just revoked) still delivers frames until the
+    // close handshake ends; none of them may run.
+    if (this.closed || this.closing) return;
     if (isBinary) return this.violation('binary frames are not supported');
     let frame: unknown;
     try {
@@ -92,7 +104,7 @@ export class WsConnection implements HubConnection {
     if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return this.violation('frame is not an object');
     const f = frame as Record<string, unknown>;
     if (f.type !== 'req') {
-      log.debug(`${this.id}: ignoring frame of type ${String(f.type)}`);
+      log.debug(`${this.id}: ignoring frame of type ${typeof f.type === 'string' ? f.type.slice(0, 40) : typeof f.type}`);
       return;
     }
     const id = f.id;
@@ -111,20 +123,26 @@ export class WsConnection implements HubConnection {
       return;
     }
     if (method === 'hello') {
-      void this.hello(id, f.params);
+      this.hello(id, f.params).catch((e: unknown) => log.warn(`${this.id}: hello failed`, e));
       return;
     }
     void this.dispatch(id, method, f.params);
   }
 
-  /** Close gracefully (e.g. revoke, shutdown). */
+  /** Close gracefully (e.g. revoke, shutdown). Frames that still arrive are ignored from now on. */
   close(code: number, reason: string): void {
     if (this.closed) return;
+    this.closing = true;
     try {
       this.ws.close(code, reason);
     } catch {
       this.ws.terminate();
     }
+  }
+
+  /** A frame the bridge could not handle counts like any other protocol violation. */
+  protocolViolation(why: string): void {
+    this.violation(why);
   }
 
   terminate(why: string): void {
@@ -151,15 +169,12 @@ export class WsConnection implements HubConnection {
       this.attached = true;
       this.ctx.hub.attach(this);
     }
+    // Only plain strings are taken from the client (never coerced: an object's toString can throw).
     const p = params && typeof params === 'object' ? (params as Record<string, unknown>) : {};
     const c = p.client && typeof p.client === 'object' ? (p.client as Record<string, unknown>) : undefined;
     if (c) {
-      this.client = {
-        name: String(c.name ?? ''),
-        version: String(c.version ?? ''),
-        platform: String(c.platform ?? ''),
-        device: String(c.device ?? ''),
-      };
+      const field = (v: unknown): string => (typeof v === 'string' ? v.slice(0, 200) : '');
+      this.client = { name: field(c.name), version: field(c.version), platform: field(c.platform), device: field(c.device) };
     }
     if (typeof p.protocol === 'number' && p.protocol !== 1) {
       log.info(`${this.id}: client speaks protocol ${p.protocol}; answering with protocol 1`);
@@ -230,10 +245,16 @@ export class WsConnection implements HubConnection {
 
   private sendRaw(text: string): void {
     if (this.closed || this.ws.readyState !== WebSocket.OPEN) return;
+    const large = text.length >= LARGE_FRAME_CHARS ? text.length : 0;
+    this.largeQueued += large;
     this.ws.send(text, (err) => {
+      this.largeQueued -= large;
       if (err) log.debug(`${this.id}: send failed: ${err.message}`);
     });
-    if (this.ws.bufferedAmount > this.limits.maxBufferedBytes) {
+    // bufferedAmount includes the frame just queued until the OS takes it; a reply larger than the
+    // limit must still go out, so large frames in flight are left out of the backlog.
+    const backlog = this.ws.bufferedAmount - Math.min(this.largeQueued, LARGE_FRAME_ALLOWANCE);
+    if (backlog > this.limits.maxBufferedBytes) {
       this.terminate(`more than ${Math.round(this.limits.maxBufferedBytes / 1048576)} MB queued (slow network)`);
     }
   }

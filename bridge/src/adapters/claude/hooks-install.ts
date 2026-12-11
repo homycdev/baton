@@ -61,8 +61,7 @@ EVENT="$1"
 case "$EVENT" in
   ''|*[!A-Za-z]*) cat >/dev/null 2>&1; exit 0 ;;
 esac
-SOCK="\${BATON_HOOK_SOCKET:-}"
-[ -n "$SOCK" ] || SOCK=${singleQuote(socketPath)}
+SOCK=${singleQuote(socketPath)}
 case "$EVENT" in
   PermissionRequest) MAX=3590 ;;
   SessionEnd)        MAX=1 ;;

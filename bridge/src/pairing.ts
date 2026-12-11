@@ -1,5 +1,6 @@
 import { randomInt, timingSafeEqual } from 'node:crypto';
 import { generateToken, hashToken } from './auth.js';
+import { log } from './log.js';
 import type { MachineInfo } from './protocol.js';
 import { RateLimiter, remoteKey } from './rate-limit.js';
 
@@ -49,8 +50,12 @@ export interface PairingCodesOptions {
   now?: () => number;
   /** Attempts per remote address per minute (default 5). */
   perAddressPerMinute?: number;
-  /** Attempts across all addresses per minute (default 30). */
-  globalPerMinute?: number;
+  /**
+   * Wrong codes (from all addresses together) after which every outstanding code is cancelled
+   * (default 30). There is no global attempt limit: one peer must not be able to lock out the phone
+   * that holds the right code; it can only burn codes, visibly, and `baton pair` makes a fresh one.
+   */
+  maxFailures?: number;
 }
 
 /** Outstanding one-time pairing codes: 10 minute expiry, single use, rate limited. */
@@ -59,13 +64,15 @@ export class PairingCodes {
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly perAddress: RateLimiter;
-  private readonly global: RateLimiter;
+  private readonly maxFailures: number;
+  /** Wrong codes since the newest code was created (or the outstanding ones were cancelled). */
+  private failures = 0;
 
   constructor(opts: PairingCodesOptions = {}) {
     this.ttlMs = opts.ttlMs ?? PAIRING_CODE_TTL_MS;
     this.now = opts.now ?? Date.now;
     this.perAddress = new RateLimiter({ limit: opts.perAddressPerMinute ?? 5, windowMs: 60_000, now: this.now });
-    this.global = new RateLimiter({ limit: opts.globalPerMinute ?? 30, windowMs: 60_000, now: this.now });
+    this.maxFailures = Math.max(1, opts.maxFailures ?? 30);
   }
 
   /** Create a new code (display form `XXXX-XXXX`). Older outstanding codes stay valid. */
@@ -77,15 +84,14 @@ export class PairingCodes {
     const entry: CodeEntry = { code: normalizePairingCode(display)!, createdAt: now, expiresAt: now + this.ttlMs };
     this.entries.push(entry);
     while (this.entries.length > MAX_CODES) this.entries.shift();
+    this.failures = 0;
     return { code: display, expiresAt: entry.expiresAt };
   }
 
-  /** Count an attempt from `remoteAddress` against the rate limits. */
+  /** Count an attempt from `remoteAddress` against the per-address limit. */
   checkRate(remoteAddress: string | undefined): RedeemResult {
     const perAddress = this.perAddress.hit(remoteKey(remoteAddress));
     if (!perAddress.allowed) return { ok: false, error: 'rate_limited', retryAfterMs: perAddress.retryAfterMs };
-    const global = this.global.hit('*');
-    if (!global.allowed) return { ok: false, error: 'rate_limited', retryAfterMs: global.retryAfterMs };
     return { ok: true };
   }
 
@@ -110,10 +116,30 @@ export class PairingCodes {
       const stored = Buffer.from(e.code, 'ascii');
       if (timingSafeEqual(stored, presented) && !match) match = e;
     }
-    if (!match) return { ok: false, error: 'invalid_code' };
+    if (!match) {
+      this.failed();
+      return { ok: false, error: 'invalid_code' };
+    }
     this.entries = this.entries.filter((e) => e !== match);
     if (match.expiresAt <= this.now()) return { ok: false, error: 'expired' };
     return { ok: true };
+  }
+
+  /** A wrong code: after too many, cancel the outstanding codes (they answer `expired` from now on). */
+  private failed(): void {
+    if (++this.failures < this.maxFailures) return;
+    this.failures = 0;
+    const now = this.now();
+    let cancelled = 0;
+    for (const e of this.entries) {
+      if (e.expiresAt > now) {
+        e.expiresAt = now;
+        cancelled++;
+      }
+    }
+    if (cancelled) {
+      log.warn(`${this.maxFailures} wrong pairing codes were tried; the outstanding pairing codes were cancelled. Run "baton pair" for a new one.`);
+    }
   }
 
   /** Codes that can still be redeemed. */

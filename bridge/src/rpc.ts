@@ -16,6 +16,7 @@ import {
   type MethodName,
   type Project,
 } from './protocol.js';
+import { wireItems, wireProject } from './wire.js';
 
 /** What the RPC layer needs from the rest of the bridge (implemented in bridge.ts). */
 export interface BridgeContext {
@@ -127,7 +128,10 @@ async function mergedProjects(hub: Hub): Promise<Project[]> {
       }
     }
   }
-  return [...byPath.values()].sort((a, b) => b.lastUsed - a.lastUsed).slice(0, 60);
+  return [...byPath.values()]
+    .sort((a, b) => b.lastUsed - a.lastUsed)
+    .slice(0, 60)
+    .map(wireProject);
 }
 
 /**
@@ -171,7 +175,7 @@ export async function handleRequest(
       hub.subscribe(conn, id);
       try {
         const page = await adapter.loadTranscript(nativeId, limit);
-        return { session: hub.requireSession(id), items: page.items, cursor: page.cursor };
+        return { session: hub.requireSession(id), items: wireItems(page.items), cursor: page.cursor };
       } catch (e) {
         hub.unsubscribe(conn, id);
         throw e;
@@ -188,7 +192,8 @@ export async function handleRequest(
       hub.requireSession(id);
       const { adapter, nativeId } = hub.route(id);
       const limit = optInt(p, 'limit', 1, 500) ?? LIMITS.defaultHistoryPage;
-      return adapter.loadHistory(nativeId, str(p, 'cursor'), limit);
+      const page = await adapter.loadHistory(nativeId, str(p, 'cursor'), limit);
+      return { ...page, items: wireItems(page.items) };
     }
 
     case 'session.send': {

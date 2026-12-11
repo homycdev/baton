@@ -1,6 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { parseBearer } from './auth.js';
@@ -38,6 +38,8 @@ export interface BridgeServerOptions {
 
 const PAIR_BODY_MAX = 16 * 1024;
 const AUTH_LOG_INTERVAL_MS = 60_000;
+/** Longest close() waits for the listener after every socket was destroyed. */
+const CLOSE_DEADLINE_MS = 2_000;
 
 const STATUS_TEXT: Record<number, string> = {
   401: 'Unauthorized',
@@ -71,7 +73,10 @@ export class BridgeServer {
   private readonly server: http.Server | https.Server;
   private readonly wss: WebSocketServer;
   private readonly conns = new Set<WsConnection>();
+  /** Every TCP socket, also those still in the TLS handshake (closeAllConnections() misses those). */
+  private readonly sockets = new Set<Socket>();
   private readonly authLogAt = new Map<string, number>();
+  private readonly pairLog = new Map<string, { at: number; suppressed: number }>();
   private pingTimer?: NodeJS.Timeout;
   private closing = false;
   private nextId = 1;
@@ -90,6 +95,10 @@ export class BridgeServer {
     this.server.headersTimeout = 15_000;
     this.server.requestTimeout = 30_000;
     this.server.keepAliveTimeout = 5_000;
+    this.server.on('connection', (socket: Socket) => {
+      this.sockets.add(socket);
+      socket.once('close', () => this.sockets.delete(socket));
+    });
     this.server.on('upgrade', (req: http.IncomingMessage, socket: Duplex, head: Buffer) => this.onUpgrade(req, socket, head));
     this.server.on('clientError', (err, socket) => {
       log.debug('client error', err.message);
@@ -172,8 +181,13 @@ export class BridgeServer {
     while (this.conns.size > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
     for (const c of this.conns) c.ws.terminate();
     this.server.closeAllConnections();
+    // A client stuck in the TLS handshake is not an HTTP connection yet; it would hold close() for
+    // up to the 120 s handshake timeout and with it the rest of the shutdown.
+    for (const s of this.sockets) s.destroy();
     this.wss.close();
-    await closed;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([closed, new Promise<void>((r) => (timer = setTimeout(r, CLOSE_DEADLINE_MS)))]);
+    clearTimeout(timer);
   }
 
   // ------------------------------------------------------------------------------- HTTP
@@ -215,8 +229,26 @@ export class BridgeServer {
     const remote = req.socket.remoteAddress;
     const out = this.opts.pair(body, remote);
     if (out.status === 200) log.debug(`pairing request from ${remote ?? 'unknown address'} accepted`);
-    else log.info(`pairing attempt from ${remote ?? 'unknown address'} rejected (${out.status})`);
+    else this.logPairRejection(remote, out.status);
     sendJson(res, out.status, out.body, out.headers);
+  }
+
+  /**
+   * At most one line per address and minute (with a count of what was left out): an unauthenticated
+   * peer must not be able to fill the disk through the service log.
+   */
+  private logPairRejection(address: string | undefined, status: number): void {
+    const key = remoteKey(address);
+    const now = Date.now();
+    const prev = this.pairLog.get(key);
+    if (prev && now - prev.at < AUTH_LOG_INTERVAL_MS) {
+      prev.suppressed++;
+      return;
+    }
+    if (!prev && this.pairLog.size >= 1000) this.pairLog.clear();
+    this.pairLog.set(key, { at: now, suppressed: 0 });
+    const more = prev?.suppressed ? `; ${prev.suppressed} more rejected since the last report` : '';
+    log.info(`pairing attempt from ${address ?? 'unknown address'} rejected (${status})${more}`);
   }
 
   // ------------------------------------------------------------------------------- WebSocket
@@ -258,10 +290,22 @@ export class BridgeServer {
     this.conns.add(conn);
     log.info(`${conn.id}: ${device.deviceName} connected from ${conn.info.remoteAddress}`);
     this.notifyConnection(device.deviceId, true);
-    ws.on('message', (data, isBinary) => conn.handleMessage(data, isBinary));
-    ws.on('pong', () => {
-      conn.alive = true;
+    ws.on('message', (data, isBinary) => {
+      // Nothing a phone sends may throw into the socket's emitter (that would end the process).
+      try {
+        conn.handleMessage(data, isBinary);
+      } catch (e) {
+        log.warn(`${conn.id}: could not handle a frame`, e);
+        conn.protocolViolation('frame handling failed');
+      }
     });
+    // Either side may ping (PROTOCOL §1): a phone that pings us is alive even when our own ping's
+    // pong is stuck behind a large frame.
+    const alive = (): void => {
+      conn.alive = true;
+    };
+    ws.on('pong', alive);
+    ws.on('ping', alive);
     ws.on('error', (e) => log.debug(`${conn.id}: socket error: ${e.message}`));
     ws.on('close', (code) => {
       conn.onClosed();

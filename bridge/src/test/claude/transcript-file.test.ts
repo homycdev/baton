@@ -128,6 +128,54 @@ describe('TranscriptFile', () => {
     assert.equal((await tf.catchUp()).advanced, false, 'nothing left to read');
   });
 
+  it('a load reports the lines it consumed (they are not read again by the next catch-up)', async () => {
+    const file = path.join(t.dir, 'consumed.jsonl');
+    writeLines(file, [userLine(ctx, 'u-1', 'Run the build', 0)]);
+    const tf = new TranscriptFile(file);
+    await tf.load();
+    appendLines(file, [
+      assistantLine(ctx, 'a-1', 'msg_1', { type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'make' } }, 0, 1, { stop: 'tool_use' }),
+      toolResultLine(ctx, 'u-2', 'toolu_1', 'built', 2, { toolUseResult: { stdout: 'built', stderr: '', interrupted: false } }),
+    ]);
+    const { mapper, result } = await tf.loadWithChanges();
+    assert.deepEqual(mapper.list().map((i) => i.id), ['u-1', 'toolu_1']);
+    assert.deepEqual(result.changes.map((c) => [c.op, c.item.id]), [['add', 'toolu_1'], ['update', 'toolu_1']]);
+    assert.deepEqual(result.toolResults.map((r) => r.toolUseId), ['toolu_1']);
+    assert.equal((await tf.catchUp()).advanced, false);
+
+    // A first load reports the tool results of lines past what was read before.
+    const file2 = path.join(t.dir, 'consumed2.jsonl');
+    writeLines(file2, [userLine(ctx, 'u-1', 'Run the build', 0)]);
+    const tf2 = new TranscriptFile(file2);
+    await tf2.catchUp();
+    appendLines(file2, [
+      assistantLine(ctx, 'a-1', 'msg_1', { type: 'tool_use', id: 'toolu_2', name: 'Bash', input: { command: 'make' } }, 0, 1, { stop: 'tool_use' }),
+      toolResultLine(ctx, 'u-2', 'toolu_2', 'built', 2),
+    ]);
+    const first = await tf2.loadWithChanges();
+    assert.deepEqual(first.result.toolResults.map((r) => r.toolUseId), ['toolu_2']);
+  });
+
+  it('a file that appears after its (empty) items were loaded yields every line as a change', async () => {
+    const file = path.join(t.dir, 'appears.jsonl');
+    const tf = new TranscriptFile(file);
+    assert.equal((await tf.load()).size, 0);
+    writeLines(file, [userLine(ctx, 'u-1', 'first prompt', 0), assistantLine(ctx, 'a-1', 'msg_1', { type: 'text', text: 'Hi.' }, 0, 1, { stop: 'end_turn' })]);
+    const r = await tf.catchUp();
+    assert.deepEqual(r.changes.map((c) => [c.op, c.item.id]), [['add', 'u-1'], ['add', 'msg_1#0']]);
+  });
+
+  it('a window that starts inside a line longer than 1 MB still loads the lines after it', async () => {
+    const file = path.join(t.dir, 'longline.jsonl');
+    const before = Array.from({ length: 5 }, (_, i) => userLine(ctx, `u-a${i}`, `early ${i}`, i));
+    const huge = userLine(ctx, 'u-img', [{ type: 'text', text: 'see image' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(3 * 1024 * 1024) } }], 10);
+    const late = Array.from({ length: 5 }, (_, i) => userLine(ctx, `u-b${i}`, `late ${i}`, 20 + i));
+    writeLines(file, [...before, huge, ...late]);
+    const tf = new TranscriptFile(file, { windowBytes: 2 * 1024 * 1024 });
+    const ids = (await tf.load()).list().map((i) => i.id);
+    assert.deepEqual(ids, ['u-b0', 'u-b1', 'u-b2', 'u-b3', 'u-b4']);
+  });
+
   it('copes with a missing file and picks it up once it appears', async () => {
     const file = path.join(t.dir, 'later.jsonl');
     const tf = new TranscriptFile(file);

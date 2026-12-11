@@ -4,6 +4,7 @@ import {
   BatonError,
   LIMITS,
   truncateHead,
+  truncateMiddle,
   type Agent,
   type Approval,
   type Decision,
@@ -14,6 +15,7 @@ import {
   type TranscriptItem,
 } from './protocol.js';
 import { log } from './log.js';
+import { wireInt, wireItem, wireSession } from './wire.js';
 
 /** A connected phone, as seen by the hub. Implemented by the WebSocket server. */
 export interface HubConnection {
@@ -102,7 +104,7 @@ export class Hub {
   /** Insert or replace a session as the adapter sees it. Events are coalesced per tick. */
   upsertSession(session: Session): void {
     session.lastActivity = truncateHead(session.lastActivity, LIMITS.lastActivityMax);
-    this.base.set(session.id, session);
+    this.base.set(session.id, wireSession(session));
     this.markDirty(session.id);
   }
 
@@ -148,11 +150,11 @@ export class Hub {
   // ---------------------------------------------------------------- transcript (adapter side)
 
   addItem(sessionId: string, item: TranscriptItem): void {
-    this.toSubscribers(sessionId, 'item.added', { sessionId, item });
+    this.toSubscribers(sessionId, 'item.added', { sessionId, item: wireItem(item) });
   }
 
   updateItem(sessionId: string, item: TranscriptItem): void {
-    this.toSubscribers(sessionId, 'item.updated', { sessionId, item });
+    this.toSubscribers(sessionId, 'item.updated', { sessionId, item: wireItem(item) });
   }
 
   appendDelta(sessionId: string, itemId: string, field: 'text' | 'output', text: string): void {
@@ -175,31 +177,37 @@ export class Hub {
     const { agent } = parseSessionId(req.sessionId);
     const id = req.id ?? `ap_${randomUUID().slice(0, 12)}`;
     const createdAt = Date.now();
+    const timeoutMs = wireInt(req.timeoutMs);
+    // What the phone decides on must never lose its end silently: long text keeps its head and its
+    // tail with a marker in between, and a request whose full text cannot be shown at all (a command
+    // or input over the detail limit, a diff over the diff limit) is high risk, which the app guards
+    // with hold-to-allow and the device credential.
+    const cut = (req.detail?.length ?? 0) > LIMITS.approvalDetailMax || (req.diff?.length ?? 0) > LIMITS.diffMax;
     const approval: Approval = {
       id,
       sessionId: req.sessionId,
       agent,
       kind: req.kind,
       title: req.title,
-      summary: truncateHead(req.summary, LIMITS.approvalSummaryMax) ?? '',
-      detail: truncateHead(req.detail, LIMITS.approvalDetailMax),
-      diff: truncateHead(req.diff, LIMITS.diffMax),
+      summary: truncateMiddle(req.summary, LIMITS.approvalSummaryMax) ?? '',
+      detail: truncateMiddle(req.detail, LIMITS.approvalDetailMax),
+      diff: truncateMiddle(req.diff, LIMITS.diffMax),
       cwd: req.cwd,
       reason: req.reason,
-      risk: req.risk,
+      risk: cut ? 'high' : req.risk,
       questions: req.questions,
       decisions: req.decisions,
       alwaysLabel: req.alwaysLabel,
       createdAt,
-      expiresAt: req.timeoutMs ? createdAt + req.timeoutMs : undefined,
+      expiresAt: timeoutMs ? createdAt + timeoutMs : undefined,
       source: req.source,
     };
     const outcome = new Promise<ApprovalOutcome>((resolve) => {
       const pending: PendingApproval = { approval, resolve };
-      if (req.timeoutMs) {
+      if (timeoutMs) {
         pending.timer = setTimeout(
           () => this.finishApproval(id, { decision: 'timeout' }, 'timeout'),
-          req.timeoutMs,
+          timeoutMs,
         );
         pending.timer.unref?.();
       }
@@ -228,9 +236,12 @@ export class Hub {
     this.finishApproval(approvalId, { decision, message, answers }, 'phone');
   }
 
-  /** The agent resolved it elsewhere (answered in the terminal, turn aborted, …). */
-  cancelApproval(approvalId: string, resolvedBy: 'local' | 'cancelled' = 'cancelled'): void {
-    this.finishApproval(approvalId, { decision: 'cancelled' }, resolvedBy);
+  /**
+   * The agent resolved it elsewhere (answered in the terminal, turn aborted, …), or (`timeout`) the
+   * adapter's own deadline for the request passed.
+   */
+  cancelApproval(approvalId: string, resolvedBy: 'local' | 'cancelled' | 'timeout' = 'cancelled'): void {
+    this.finishApproval(approvalId, { decision: resolvedBy === 'timeout' ? 'timeout' : 'cancelled' }, resolvedBy);
   }
 
   cancelApprovalsForSession(sessionId: string, resolvedBy: 'local' | 'cancelled' = 'cancelled'): void {
@@ -282,7 +293,7 @@ export class Hub {
   // ---------------------------------------------------------------- notices
 
   notice(n: Omit<Notice, 'id' | 'ts'> & { ts?: number }): void {
-    const notice: Notice = { ...n, id: `n_${randomUUID().slice(0, 12)}`, ts: n.ts ?? Date.now() };
+    const notice: Notice = { ...n, id: `n_${randomUUID().slice(0, 12)}`, ts: wireInt(n.ts) ?? Date.now() };
     notice.body = truncateHead(notice.body, 600);
     this.recentNotices.push(notice);
     if (this.recentNotices.length > MAX_NOTICES) this.recentNotices.shift();

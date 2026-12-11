@@ -389,3 +389,18 @@ export function truncateTail(s: string | undefined, max: number): string | undef
   if (s == null) return s;
   return s.length <= max ? s : '…' + s.slice(s.length - (max - 1));
 }
+
+/**
+ * Keep the head and the tail of `s` with an explicit marker in between (≤ `max` characters). For
+ * text someone decides on (approval commands, diffs): the end is often the part that matters.
+ */
+export function truncateMiddle(s: string | undefined, max: number): string | undefined {
+  if (s == null || s.length <= max) return s;
+  const marker = ` … [${s.length - max} more characters] … `;
+  const keep = max - marker.length - 16; // the omitted count in the marker can grow by a few digits
+  if (keep < 2) return truncateHead(s, max);
+  const head = Math.ceil(keep / 2);
+  const tail = keep - head;
+  const out = `${s.slice(0, head)} … [${s.length - head - tail} more characters] … ${s.slice(s.length - tail)}`;
+  return out.length <= max ? out : truncateHead(s, max);
+}

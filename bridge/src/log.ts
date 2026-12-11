@@ -15,10 +15,22 @@ function fmt(v: unknown): string {
   }
 }
 
+// eslint-disable-next-line no-control-regex
+const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
+
+/**
+ * Log lines carry agent-chosen text (commands, paths, error messages). Escape C0/C1 control
+ * characters (keeping newlines and tabs) so nothing written to the log can drive the terminal of
+ * whoever tails it: no OSC 52 clipboard writes, no erased lines.
+ */
+export function escapeControls(s: string): string {
+  return s.replace(CONTROL_RE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
 function emit(level: Level, args: unknown[]): void {
   if (ORDER[level] < ORDER[threshold]) return;
   const ts = new Date().toISOString().slice(11, 23);
-  process.stderr.write(`${ts} ${level.toUpperCase().padEnd(5)} ${args.map(fmt).join(' ')}\n`);
+  process.stderr.write(`${ts} ${level.toUpperCase().padEnd(5)} ${escapeControls(args.map(fmt).join(' '))}\n`);
 }
 
 export const log = {

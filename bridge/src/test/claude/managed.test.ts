@@ -32,6 +32,8 @@ async function makeEnv(extra: Partial<ClaudeAdapterOptions> = {}): Promise<Env> 
   fs.mkdirSync(path.join(home, 'projects'), { recursive: true });
   fs.mkdirSync(path.join(home, 'sessions'), { recursive: true });
   fs.mkdirSync(cwd, { recursive: true });
+  // The user trusted the project folder in Claude Code (its global config, read for workspace trust).
+  fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ projects: { [cwd]: { hasTrustDialogAccepted: true } } }));
   const sdk = new FakeSdk();
   const alive = new Set<number>();
   const adapter = new ClaudeAdapter({

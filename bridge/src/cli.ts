@@ -258,12 +258,28 @@ async function cmdDevices(args: string[], paths: BatonPaths): Promise<Exit> {
   if (running) {
     if (!(await client.revoke(device.id))) throw new UsageError(`No paired phone ${device.id}`);
   } else {
-    const store = ConfigStore.load(paths.configFile);
-    if (!store.removeDevice(device.id)) throw new UsageError(`No paired phone ${device.id}`);
-    store.dispose();
+    if (!(await revokeOffline(paths, device.id, client))) throw new UsageError(`No paired phone ${device.id}`);
   }
   out(`  ${st.ok('✓')} Unpaired ${st.bold(device.name)} ${st.dim(`(${device.id})`)}${running ? st.dim(' and closed its connections') : ''}`);
   return 0;
+}
+
+/**
+ * Revoke with no bridge answering on the control socket: edit config.json directly. A bridge that
+ * started meanwhile may have read the old device list (it loads config.json right after taking the
+ * control socket), so ask it to revoke too; otherwise it would accept the phone and later write
+ * the device back. Resolves false when the device was not paired.
+ */
+export async function revokeOffline(paths: BatonPaths, id: string, client: Pick<ControlClient, 'revoke'>): Promise<boolean> {
+  const store = ConfigStore.load(paths.configFile);
+  const removed = store.removeDevice(id);
+  store.dispose();
+  try {
+    await client.revoke(id);
+  } catch (e) {
+    if (!(e instanceof DaemonNotRunningError)) throw e;
+  }
+  return !!removed;
 }
 
 // ------------------------------------------------------------------------------- hooks

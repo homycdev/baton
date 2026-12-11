@@ -41,8 +41,9 @@ import {
   type SessionInput,
 } from './session-model.js';
 import { loginShellPath } from './shell-env.js';
-import { TranscriptFile } from './transcript-file.js';
+import { TranscriptFile, type CatchUpResult } from './transcript-file.js';
 import { mergeLive, olderPage, tailPage } from './transcript-page.js';
+import { globalConfigFiles, WorkspaceTrust } from './trust.js';
 import { errorMessage, mapLimit, oneLine } from './util.js';
 import { installedCliVersions, probeCliVersion, sdkBundleInfo, type SdkBundleInfo } from './version.js';
 
@@ -53,6 +54,11 @@ export interface ClaudeAdapterOptions {
   hookHoldMs: number;
   /** Defaults to $CLAUDE_CONFIG_DIR or ~/.claude (tests override). */
   claudeHome?: string;
+  /**
+   * Claude Code's global config, read only for workspace trust (default ~/.claude.json, or
+   * $CLAUDE_CONFIG_DIR/.claude.json; with `claudeHome` set, `<claudeHome>/.claude.json`).
+   */
+  globalConfigPath?: string;
   /** Agent SDK seam (tests pass a fake; default: the real SDK, imported on first use). */
   sdk?: ClaudeSdk;
   /** Process liveness probes for the registry (tests). */
@@ -95,6 +101,8 @@ interface Rec {
   closedAt?: number;
   /** Started or taken over by Baton during this bridge run. */
   baton: boolean;
+  /** A phone was sent this session's transcript while it had no file yet: send the file once it appears. */
+  awaitingFile?: boolean;
   lastFindAt?: number;
   published?: string;
   lastStatus?: SessionStatus;
@@ -106,10 +114,14 @@ const HOOK_LIVE_MS = 5 * 60_000;
 const MAX_LOADED_UNWATCHED = 6;
 const MAX_PROJECTS = 100;
 
+// Every mode a session can report (Session.mode is an id from this list, PROTOCOL §5.1): the user's
+// settings may start sessions in "Don't ask" or "Auto", and terminal sessions can switch to them.
 const MODES: ModeOption[] = [
   { id: 'default', label: 'Ask', description: 'Ask before editing files or running commands', isDefault: true },
   { id: 'acceptEdits', label: 'Auto-edit', description: 'Edit files without asking; ask before commands' },
   { id: 'plan', label: 'Plan', description: 'Read and plan only; no changes' },
+  { id: 'auto', label: 'Auto', description: 'A safety check approves or blocks each action; asks when unsure' },
+  { id: 'dontAsk', label: "Don't ask", description: 'Never ask: anything not already allowed is denied' },
   { id: 'bypassPermissions', label: 'Full auto', description: 'Run everything without asking' },
 ];
 
@@ -147,9 +159,13 @@ export class ClaudeAdapter implements AgentAdapter {
   private sdkPromise: Promise<ClaudeSdk> | undefined;
   private envPromise: Promise<Record<string, string | undefined>> | undefined;
   private readonly managedHost: ManagedHost;
+  private readonly trust: WorkspaceTrust;
 
   constructor(private readonly opts: ClaudeAdapterOptions) {
     this.home = resolveClaudeHome(opts.claudeHome);
+    this.trust = new WorkspaceTrust(
+      globalConfigFiles(this.home, opts.globalConfigPath ?? (opts.claudeHome ? path.join(this.home, '.claude.json') : undefined)),
+    );
     this.scanner = new RegistryScanner(registryDir(this.home), opts.processProbe ?? systemProbe);
     this.managedHost = this.createManagedHost();
     this.bundle = sdkBundleInfo();
@@ -251,7 +267,15 @@ export class ClaudeAdapter implements AgentAdapter {
 
   async loadTranscript(nativeId: string, limit: number): Promise<TranscriptPage> {
     const rec = this.requireRec(nativeId);
-    return tailPage(await this.transcriptItems(rec), clampLimit(limit));
+    // This is a subscribe snapshot (the phone is already subscribed): chunks a managed session
+    // streams while it is built go out after it, never both inside it and as deltas.
+    const managed = rec.managed;
+    managed?.holdDeltas();
+    try {
+      return tailPage(await this.transcriptItems(rec), clampLimit(limit));
+    } finally {
+      managed?.releaseDeltas();
+    }
   }
 
   async loadHistory(nativeId: string, cursor: string, limit: number): Promise<TranscriptPage> {
@@ -538,15 +562,45 @@ export class ClaudeAdapter implements AgentAdapter {
     if (!p) return undefined;
     rec.path = p;
     if (!rec.file) {
-      rec.file = new TranscriptFile(p);
-      await rec.file.catchUp().catch((e: unknown) => log.debug(`claude: reading ${p} failed`, e));
+      const file = new TranscriptFile(p);
+      rec.file = file;
+      if (rec.awaitingFile && this.watched.has(rec.nativeId)) await this.attachLateFile(rec, file);
+      else await file.catchUp().catch((e: unknown) => log.debug(`claude: reading ${p} failed`, e));
     }
     return rec.file;
   }
 
+  /**
+   * A watched session's transcript appeared after the phone received its (empty) transcript: send
+   * everything the file holds now, then tail it like any watched transcript.
+   */
+  private async attachLateFile(rec: Rec, file: TranscriptFile): Promise<void> {
+    rec.awaitingFile = false;
+    let loaded;
+    try {
+      loaded = await file.loadWithChanges();
+    } catch (e) {
+      log.debug(`claude: reading ${file.path} failed`, e);
+      return;
+    }
+    for (const r of loaded.result.toolResults) this.hooks?.onToolResult(rec.nativeId, r);
+    const hub = this.hub;
+    if (hub && !rec.managed && this.watched.has(rec.nativeId)) {
+      for (const item of loaded.mapper.list()) hub.addItem(`claude:${rec.nativeId}`, item);
+    }
+    if (this.watched.has(rec.nativeId)) this.startFileWatcher(rec);
+    this.publish(rec); // title, activity and status now come from the file too
+  }
+
   // ------------------------------------------------------------------ tailing
 
+  /**
+   * Known only from hooks: live while hooks keep coming, and while one of its permission requests is
+   * held (a session blocked on a prompt sends no more hooks; unpublishing it would withdraw the
+   * request from the phone).
+   */
   private hookLive(rec: Rec): boolean {
+    if ((this.hooks?.heldCount(rec.nativeId) ?? 0) > 0) return true;
     return !!rec.hook && !rec.hook.ended && Date.now() - rec.hook.at < HOOK_LIVE_MS;
   }
 
@@ -583,7 +637,8 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 
   private async catchUpRec(rec: Rec): Promise<void> {
-    const file = rec.file ?? (await this.ensureFile(rec));
+    const watched = this.watched.has(rec.nativeId);
+    const file = rec.file ?? (await this.ensureFile(rec, watched));
     if (!file) return;
     let result;
     try {
@@ -592,6 +647,18 @@ export class ClaudeAdapter implements AgentAdapter {
       log.debug(`claude: tailing ${file.path} failed`, e);
       return;
     }
+    this.dispatchCatchUp(rec, result);
+    // A watched transcript that did not exist yet when the phone subscribed gets its watcher now.
+    if (result.advanced && file.loaded && this.watched.has(rec.nativeId) && !this.fileWatchers.has(rec.nativeId)) this.startFileWatcher(rec);
+  }
+
+  /**
+   * Hand what a read of the transcript consumed to everyone who needs it: held hook requests (tool
+   * results supersede them), watching phones (item changes) and the session list. Every read that
+   * consumes new lines comes through here, tail catch-ups and on-demand loads alike, or the lines it
+   * took would never reach anyone.
+   */
+  private dispatchCatchUp(rec: Rec, result: CatchUpResult): void {
     if (!result.advanced) return;
     for (const r of result.toolResults) this.hooks?.onToolResult(rec.nativeId, r);
     const hub = this.hub;
@@ -606,11 +673,23 @@ export class ClaudeAdapter implements AgentAdapter {
     this.publish(rec);
   }
 
+  /** Load (or bring up to date) a transcript's items, forwarding what the read consumed. */
+  private async loadItems(owner: Rec, file: TranscriptFile): Promise<TranscriptItem[]> {
+    const { mapper, result } = await file.loadWithChanges();
+    this.dispatchCatchUp(owner, result);
+    return mapper.list();
+  }
+
   private async prepareWatch(rec: Rec): Promise<void> {
     const file = await this.ensureFile(rec, true);
-    if (!file || !this.watched.has(rec.nativeId)) return;
-    await file.load(); // from now on catch-ups yield item changes
-    this.startFileWatcher(rec);
+    if (!this.watched.has(rec.nativeId) || this.disposed) return;
+    if (!file) {
+      if (!rec.managed) rec.awaitingFile = true; // the phone's transcript is empty until the file appears
+      return;
+    }
+    await this.loadItems(rec, file); // from now on catch-ups yield item changes
+    // The last phone may have left while the file loaded.
+    if (this.watched.has(rec.nativeId) && !this.disposed) this.startFileWatcher(rec);
   }
 
   private startFileWatcher(rec: Rec): void {
@@ -633,16 +712,19 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 
   private async transcriptItems(rec: Rec): Promise<TranscriptItem[]> {
+    let owner = rec;
     let file = await this.ensureFile(rec, true);
+    rec.awaitingFile = !file && !rec.managed;
     if (!file && rec.forkedFrom) {
       // A copy that has not run yet shows the conversation it continues.
       const parent = this.records.get(rec.forkedFrom);
       file = parent ? await this.ensureFile(parent, true) : undefined;
+      if (parent) owner = parent;
     }
     let items: TranscriptItem[] = [];
     if (file) {
-      items = (await file.load()).list();
-      this.touchLoaded(rec.nativeId);
+      items = await this.loadItems(owner, file);
+      this.touchLoaded(owner.nativeId);
     }
     return rec.managed ? mergeLive(items, rec.managed.recentItems()) : items;
   }
@@ -786,6 +868,7 @@ export class ClaudeAdapter implements AgentAdapter {
       sdk: () => self.sdk(),
       env: () => self.sessionEnv(),
       beforeOpen: (s) => self.beforeOpen(s),
+      workspaceTrusted: (cwd) => self.trust.isTrusted(cwd),
       changed: (s) => {
         const rec = self.records.get(s.nativeId);
         if (rec?.managed === s) self.publish(rec);
@@ -908,7 +991,8 @@ export class ClaudeAdapter implements AgentAdapter {
       return requested;
     }
     try {
-      const mode = await (await this.sdk()).defaultMode(cwd);
+      const trusted = await this.trust.isTrusted(cwd).catch(() => false);
+      const mode = await (await this.sdk()).defaultMode(cwd, { trusted });
       if (isPermissionMode(mode)) return mode;
     } catch (e) {
       log.debug('claude: could not read the default permission mode', e);
@@ -937,6 +1021,9 @@ export class ClaudeAdapter implements AgentAdapter {
       activity: (ev) => self.hookActivity(ev),
       heldChanged: (id, count) => {
         if (count > 0) self.scheduleCatchUp(id);
+        // Held requests keep a hook-only session listed (hookLive); republish when that changes.
+        const rec = self.records.get(id);
+        if (rec) self.publish(rec);
       },
       projectName: (cwd) => projectName(cwd),
     };

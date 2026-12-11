@@ -42,7 +42,10 @@ The code is also shown as text (`XXXX-XXXX`, Crockford base32) for manual pairin
 Response 200: `{"token":"<token>","deviceId":"dev_…","machine":MachineInfo}`
 Errors: 400 `{"error":"bad_request"}` (malformed body), 401 `{"error":"invalid_code"}`, 405 (method other than
 POST), 410 `{"error":"expired"}`, 413 `{"error":"too_large"}` (body over 16 KB), 429 `{"error":"rate_limited"}`
-with a `Retry-After` header in seconds (5 attempts per minute per address, 30 per minute overall).
+with a `Retry-After` header in seconds (5 attempts per minute per address). There is no overall limit: after 30
+wrong codes (from all addresses together) the outstanding pairing codes are cancelled and answer 410
+`{"error":"expired"}`; a new `baton pair` code works at once. Link-local (fe80::/10) and Tailscale
+(fd7a:115c:a1e0::/48) IPv6 peers are counted per address, other IPv6 peers per /64.
 
 Development only: a bridge started with `--insecure` serves plain `http://` / `ws://` and adds `tls=0` to the link.
 
@@ -80,15 +83,19 @@ The client must send `hello` first; other requests before it fail with `bad_requ
 | `sessions.list` | `{}` | `{sessions: Session[]}` |
 | `session.subscribe` | `{sessionId, limit?=200}` | `{session: Session, items: TranscriptItem[], cursor?: string}` — also starts item events for that session on this connection |
 | `session.unsubscribe` | `{sessionId}` | `{}` |
-| `session.history` | `{sessionId, cursor, limit?=100}` | `{items: TranscriptItem[], cursor?: string}` — older items, oldest first; no `cursor` = beginning reached |
+| `session.history` | `{sessionId, cursor, limit?=100}` | `{items: TranscriptItem[], cursor?: string}` — older items, oldest first; no `cursor` = beginning reached. A page (here and in `session.subscribe`) holds at most about 4 MB of serialized items, so it can contain fewer than `limit` items: page by `cursor`, never treat a short page as the end |
 | `session.send` | `{sessionId, text}` | `{}` — while `running`, managed sessions steer/queue the message. For an observed session with `capabilities.nudge` it is delivered as a labelled note from Baton through the agent's cross-session inbox (not a user prompt) |
 | `session.interrupt` | `{sessionId}` | `{}` |
-| `session.start` | `{agent, cwd, prompt, model?, mode?, effort?}` | `{session: Session}` |
+| `session.start` | `{agent, cwd, prompt, model?, mode?, effort?, ultracode?, group?, isolate?}` | `{session: Session}` — fan-out fields: see §6 |
 | `session.takeover` | `{sessionId}` | `{session: Session}` — resumes an `observed`/`history` session as `managed` (may fork: returned `session.id` can differ) |
 | `session.setMode` | `{sessionId, mode}` | `{}` |
 | `session.setModel` | `{sessionId, model}` | `{}` |
 | `session.stop` | `{sessionId}` | `{}` — ends the managed process; session becomes `history` |
 | `session.rename` | `{sessionId, title}` | `{}` |
+| `session.setEffort` | `{sessionId, effort}` | `{}` — one of the agent's `AgentInfo.efforts`; needs `capabilities.setEffort`; applies from the next turn |
+| `session.setUltracode` | `{sessionId, enabled}` | `{}` — Claude multi-agent orchestration ("ultracode") for the session's next turns; needs `capabilities.ultracode` |
+| `session.discardWorktree` | `{sessionId, deleteBranch}` | `{}` — fan-out cleanup (§6): stops the session if live, removes its worktree (`git worktree remove --force`) and optionally its branch. Destructive: the phone confirms first |
+| `machine.rename` | `{name}` | `{machine: MachineInfo}` — renames this computer for every phone: saved in the bridge config, re-advertised over mDNS, broadcast as `machine.updated`. Trimmed, 1–64 characters, no control characters; `""` restores the hostname |
 | `approval.respond` | `{approvalId, decision, message?, answers?}` | `{}` — `decision`: `allow` \| `allowAlways` \| `deny`; `answers` for `question` approvals: `{ "<questionId>": "<option label or free text>" }` |
 | `projects.list` | `{}` | `{projects: Project[]}` |
 | `fs.list` | `{path?}` (default home) | `{path, parent?, entries: [{name, path, isDir, isProject}]}` — directories only, hidden dirs skipped |
@@ -141,10 +148,15 @@ interface Session {
   usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number; contextPercent?: number };
   capabilities: { send: boolean; interrupt: boolean; setMode: boolean; setModel: boolean;
                   takeover: boolean; rename: boolean; stop: boolean;
-                  nudge: boolean };   // send = labelled note into an observed session (UI: "Nudge")
+                  nudge: boolean;     // send = labelled note into an observed session (UI: "Nudge")
+                  setEffort: boolean; ultracode: boolean; discardWorktree: boolean };
   resumeCommand?: string;     // e.g. `claude --resume <id>` / `codex resume <id>` to continue on the computer
   waitingFor?: string;        // what a waiting session waits for, e.g. "permission prompt"
   progress?: { done: number; total: number; current?: string };  // latest plan/todos: "3/7"
+  effort?: string;            // current reasoning effort, when known
+  ultracode?: boolean;        // Claude: multi-agent orchestration is on for this session
+  group?: { id: string; label?: string; index: number; size: number };   // fan-out run it belongs to (§6)
+  worktree?: { path: string; branch: string; baseBranch?: string; repoPath: string };  // isolated fan-out checkout
 }
 
 type ItemKind = 'user' | 'assistant' | 'reasoning' | 'tool' | 'system' | 'error';
@@ -157,9 +169,11 @@ interface TranscriptItem {
   streaming?: boolean;        // deltas still arriving
   tool?: ToolCall;            // kind === 'tool'
   turnId?: string;
+  via?: 'nudge' | 'queued';   // user items: a note sent from Baton (cross-session message) or a message queued while busy
+  from?: string;              // nudge sender name, e.g. "Baton"
 }
 
-type ToolKind = 'shell' | 'edit' | 'write' | 'read' | 'search' | 'web' | 'task' | 'todo' | 'mcp' | 'plan' | 'other';
+type ToolKind = 'shell' | 'edit' | 'write' | 'read' | 'search' | 'web' | 'task' | 'todo' | 'mcp' | 'plan' | 'workflow' | 'other';
 
 interface ToolCall {
   name: string;               // raw: Bash, Edit, commandExecution, fileChange, mcp__x__y …
@@ -173,6 +187,22 @@ interface ToolCall {
   path?: string;
   todos?: { text: string; status: 'pending' | 'in_progress' | 'completed' }[];
   durationMs?: number;
+  orchestration?: Orchestration;   // kind 'workflow' (a multi-agent run) or 'task' (one sub-agent)
+}
+
+interface Orchestration {
+  name?: string;              // workflow name, or the sub-agent's description
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  phases: { title: string; status: 'pending' | 'running' | 'done'; done: number; total: number }[];
+  agents: { id: string; label: string; phase?: string;
+            status: 'queued' | 'running' | 'done' | 'failed' | 'skipped';
+            startedAt?: number; endedAt?: number;
+            activity?: string;        // latest tool title or text, ≤ 120 chars
+            tokens?: number }[];      // at most 100, newest first when trimmed
+  agentsDone: number;
+  agentsTotal: number;
+  startedAt?: number;
+  endedAt?: number;
 }
 
 type ApprovalKind = 'command' | 'edit' | 'tool' | 'question' | 'plan' | 'permissions';
@@ -183,9 +213,9 @@ interface Approval {
   agent: Agent;
   kind: ApprovalKind;
   title: string;              // "Run command", "Edit file", "Use WebFetch", "Claude has a question", "Approve plan"
-  summary: string;            // command / path / one line, ≤ 500 chars
-  detail?: string;            // full input / plan markdown, ≤ 16 KB
-  diff?: string;
+  summary: string;            // ≤ 500 chars; longer text keeps head and tail around ` … [N more characters] … `
+  detail?: string;            // full input / plan markdown, ≤ 16 KB, shortened the same way
+  diff?: string;              // ≤ 64 KB, shortened the same way
   cwd?: string;
   reason?: string;            // agent's justification
   risk: 'low' | 'medium' | 'high';
@@ -215,6 +245,8 @@ interface AgentInfo {
   models: { id: string; label: string; description?: string; isDefault?: boolean }[];
   modes:  { id: string; label: string; description?: string; isDefault?: boolean }[];
   efforts?: string[];
+  defaultEffort?: string;
+  ultracode?: boolean;        // supports session.setUltracode and session.start {ultracode}
 }
 
 interface MachineInfo {
@@ -251,7 +283,9 @@ interface Project { path: string; name: string; lastUsed: number; agents: Agent[
 ### 5.1 Modes
 
 Claude (`AgentInfo.modes` ids = SDK permission modes): `default` ("Ask"), `acceptEdits`
-("Auto-edit"), `plan` ("Plan"), `bypassPermissions` ("Full auto").
+("Auto-edit"), `plan` ("Plan"), `auto` ("Auto": a safety check approves or blocks each action), `dontAsk`
+("Don't ask": anything not already allowed is denied), `bypassPermissions` ("Full auto"). Every mode a Claude session
+can report is listed.
 
 Codex (ids = approval policy, sandbox implied): `untrusted` ("Ask"), `on-request` ("Auto"
 — workspace-write sandbox), `never` ("Full auto" — danger-full-access sandbox).
@@ -281,3 +315,27 @@ for switching a session to a "Full auto" mode.
 `chmod -R`, `mkfs`, `dd`, writes outside cwd, `DROP TABLE`, `kubectl delete`, `terraform apply`.
 `medium`: other shell commands that write/install (`npm i`, `pip install`, `git push`, `git commit`), file edits.
 `low`: read-only tools and commands (`ls`, `cat`, `git status`, `grep`, web search/fetch).
+
+Any command over 16 KB, and any approval whose detail (over 16 KB) or diff (over 64 KB) had to be shortened, is
+`high`. `low` is an allow-list of read-only forms: redirections, command or process substitution, `VAR=`/`env`
+prefixes, `find -exec/-delete`, `sed` other than `sed -n '<lines>p'`, `awk`, output-file options and package scripts
+(`npm run …`) are never `low`. Edits are judged by their symlink-resolved path.
+
+## 6. Fan-out (one task, several agents)
+
+The phone runs one prompt on several targets at once (computer × agent × project), then compares the runs and keeps
+the best:
+
+1. The phone makes a group id (UUID) and sends one `session.start` per target, possibly to different computers, each
+   with `group: {id, label, index, size}` (`label` = the prompt's first line, ≤ 60 characters; `index` from 0).
+2. `isolate: "worktree"` (the default when two runs share one git repository on a computer) makes the bridge create a
+   git worktree for that run before starting it: `~/.baton/worktrees/<repo>-<group8>-<index>` on a new branch
+   `baton/<group8>-<index>` from the repository's current HEAD (`group8` = first 8 characters of the group id). The
+   session runs there and reports `worktree`. If `cwd` is not inside a git repository the start fails with
+   `bad_request` ("not a git repository"); `isolate: "none"` runs in `cwd` as is.
+3. Bridges persist `group` and `worktree` per session across restarts. The phone assembles groups (also across
+   computers) from sessions that share `group.id`.
+4. Keeping a winner needs no special method: the phone stops the other runs (`session.stop`, or `session.interrupt`
+   for runs it does not own) and can ask the winner to merge its branch with `session.send`. Losing runs' worktrees
+   stay until the user discards them with `session.discardWorktree` (after a confirmation on the phone).
+

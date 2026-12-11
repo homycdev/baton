@@ -27,6 +27,27 @@ describe('transcript paging', () => {
   });
 });
 
+describe('transcript paging size budget', () => {
+  const big = Array.from({ length: 60 }, (_, i) => item(`b${i}`, 'assistant', 'x'.repeat(100_000)));
+
+  it('stops at the size budget and returns a cursor to the rest', () => {
+    const p1 = tailPage(big, 200, 1_000_000);
+    assert.ok(p1.items.length >= 1 && p1.items.length < 11, String(p1.items.length));
+    assert.equal(p1.items.at(-1)?.id, 'b59');
+    assert.ok(p1.cursor);
+    const p2 = olderPage(big, p1.cursor, 100, 1_000_000);
+    assert.equal(p2.items.at(-1)?.id, big[big.length - p1.items.length - 1]!.id);
+    assert.ok(p2.cursor);
+    assert.ok(JSON.stringify(p2.items).length <= 1_000_000 + 200);
+  });
+
+  it('always returns at least the newest item', () => {
+    const p = tailPage([item('only', 'assistant', 'y'.repeat(50_000))], 10, 1000);
+    assert.deepEqual(p.items.map((i) => i.id), ['only']);
+    assert.equal(p.cursor, undefined);
+  });
+});
+
 describe('mergeLive', () => {
   it('lays live items over file items and appends the ones the file lacks', () => {
     const file = [item('u1', 'user', 'go', 1000), item('msg_A#0', 'assistant', 'partial')];

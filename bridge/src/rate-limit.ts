@@ -54,7 +54,9 @@ export class RateLimiter {
 
 /**
  * Rate-limit key for a remote address: the IPv4 address itself (also for IPv4-mapped IPv6), or the
- * /64 prefix of an IPv6 address (a single host can trivially rotate through its /64).
+ * /64 prefix of an IPv6 address (a single host can trivially rotate through its /64). Link-local
+ * (fe80::/10) and Tailscale (fd7a:115c:a1e0::/48) addresses are keyed in full: every host on the
+ * link, or every node of the tailnet, shares one /64 there.
  */
 export function remoteKey(address: string | undefined): string {
   if (!address) return 'unknown';
@@ -64,7 +66,11 @@ export function remoteKey(address: string | undefined): string {
   const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(a);
   if (mapped?.[1]) return mapped[1];
   if (net.isIPv4(a)) return a;
-  if (net.isIPv6(a)) return ipv6Prefix64(a);
+  if (net.isIPv6(a)) {
+    const lower = a.toLowerCase();
+    if (/^fe[89ab][0-9a-f]:/.test(lower) || /^fd7a:115c:a1e0:/.test(lower)) return lower;
+    return ipv6Prefix64(a);
+  }
   return a.slice(0, 64);
 }
 

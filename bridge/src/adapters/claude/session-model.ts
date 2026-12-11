@@ -118,7 +118,8 @@ export function buildSession(input: SessionInput): Session {
   const status: SessionStatus =
     control === 'managed' ? (managed?.status ?? 'idle') : control === 'observed' ? observedStatus(live, hook, meta, input.now) : 'ended';
   const origin: Origin = input.baton || control === 'managed' ? 'baton' : originFromEntrypoint(live?.entrypoint ?? meta.entrypoint);
-  const createdAt = managed?.createdAt ?? meta.createdAt ?? live?.startedAt ?? input.fileMtime ?? input.now;
+  // The conversation's own start comes first: taking a session over (same id) must not make it new.
+  const createdAt = meta.createdAt ?? managed?.createdAt ?? live?.startedAt ?? input.fileMtime ?? input.now;
   const updatedAt = Math.max(
     createdAt,
     meta.updatedAt ?? 0,

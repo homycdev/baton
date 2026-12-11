@@ -36,7 +36,9 @@ export async function listTranscriptFiles(claudeHome: string): Promise<Transcrip
       const file = path.join(dir, f);
       try {
         const st = await fs.stat(file);
-        if (st.isFile() && st.size > 0) out.push({ sessionId, path: file, mtimeMs: st.mtimeMs, size: st.size });
+        // mtimeMs is fractional on APFS/ext4; it ends up in Session.updatedAt/Project.lastUsed, which
+        // the app decodes as Long (a fraction fails the whole frame).
+        if (st.isFile() && st.size > 0) out.push({ sessionId, path: file, mtimeMs: Math.floor(st.mtimeMs), size: st.size });
       } catch {
         /* vanished */
       }

@@ -4,6 +4,7 @@
  * `windowBytes` of very large files). All access is serialised per file.
  */
 import { promises as fs } from 'node:fs';
+import type { TranscriptItem } from '../../protocol.js';
 import { LineSplitter, parseLine, readHeadTail, readRange } from './jsonl.js';
 import { MetaTracker, type ToolResultSeen } from './meta.js';
 import { TranscriptMapper, type ItemChange } from './transcript-map.js';
@@ -28,8 +29,28 @@ export interface CatchUpResult {
   advanced: boolean;
 }
 
+export interface LoadResult {
+  mapper: TranscriptMapper;
+  /** What this load consumed beyond the previous read position: dispatch it like a catch-up. */
+  result: CatchUpResult;
+}
+
 const CHUNK = 4 * 1024 * 1024;
+/** Read size when looking for the first line boundary of a windowed load. */
+const BOUNDARY_PROBE = 1024 * 1024;
 const EMPTY: CatchUpResult = { changes: [], toolResults: [], advanced: false };
+
+/** Changes that turn `before` into `after` (a re-read mapper): new items are adds, changed ones updates. */
+function diffItems(before: TranscriptItem[], after: TranscriptItem[]): ItemChange[] {
+  const prev = new Map(before.map((i) => [i.id, i]));
+  const out: ItemChange[] = [];
+  for (const item of after) {
+    const old = prev.get(item.id);
+    if (!old) out.push({ op: 'add', item });
+    else if (old !== item && JSON.stringify(old) !== JSON.stringify(item)) out.push({ op: 'update', item });
+  }
+  return out;
+}
 
 export class TranscriptFile {
   meta = new MetaTracker();
@@ -78,11 +99,19 @@ export class TranscriptFile {
   }
 
   /** Ensure the full item mapping is loaded and current; returns it. */
-  load(): Promise<TranscriptMapper> {
+  async load(): Promise<TranscriptMapper> {
+    return (await this.loadWithChanges()).mapper;
+  }
+
+  /**
+   * Like load(), and also returns what the read consumed beyond the previous position (item changes
+   * when a mapper was loaded already, tool results). The caller must forward that like a catch-up:
+   * those lines are not read again.
+   */
+  loadWithChanges(): Promise<LoadResult> {
     return this.serial(async () => {
-      if (!this.mapper) await this.fullLoad();
-      else await this.doCatchUp();
-      return this.mapper ?? new TranscriptMapper({ maxItems: this.o.maxItems });
+      const result = this.mapper ? await this.doCatchUp() : await this.fullLoad();
+      return { mapper: this.mapper ?? new TranscriptMapper({ maxItems: this.o.maxItems }), result };
     });
   }
 
@@ -118,17 +147,19 @@ export class TranscriptFile {
     const size = await this.size();
     if (size === undefined) return EMPTY;
     if (!this.initialized) {
-      if (this.mapper) await this.fullLoad();
-      else await this.init();
+      // E.g. the file appeared after a phone started watching it: its (empty) mapper is replaced,
+      // and the difference goes out as changes.
+      if (this.mapper) return { ...(await this.reload(this.mapper)), advanced: true };
+      await this.init();
       return { ...EMPTY, advanced: true };
     }
     if (size < this.readPos) {
       // Truncated or rewritten: start over.
-      const hadMapper = !!this.mapper;
+      const old = this.mapper;
       this.mapper = undefined;
       this.initialized = false;
-      if (hadMapper) await this.fullLoad();
-      else await this.init();
+      if (old) return { ...(await this.reload(old)), advanced: true };
+      await this.init();
       return { ...EMPTY, advanced: true };
     }
     if (size === this.readPos) return EMPTY;
@@ -153,24 +184,38 @@ export class TranscriptFile {
     return result;
   }
 
-  private async fullLoad(): Promise<void> {
+  /** A fresh full load replacing `old`; the differences come back as changes. */
+  private async reload(old: TranscriptMapper): Promise<CatchUpResult> {
+    const before = old.list();
+    const result = await this.fullLoad();
+    return { ...result, changes: diffItems(before, this.mapper?.list() ?? []) };
+  }
+
+  /** First line boundary at or after `from` (scanning as far as needed), or `size` when there is none. */
+  private async nextLineStart(from: number, size: number): Promise<number> {
+    for (let pos = from; pos < size; pos += BOUNDARY_PROBE) {
+      const probe = await readRange(this.path, pos, Math.min(size, pos + BOUNDARY_PROBE));
+      if (probe.length === 0) break;
+      const nl = probe.indexOf(0x0a);
+      if (nl >= 0) return pos + nl + 1;
+    }
+    return size;
+  }
+
+  /** Load the item mapping from scratch; returns the tool results of lines past the previous read position. */
+  private async fullLoad(): Promise<CatchUpResult> {
     const size = await this.size();
     const mapper = new TranscriptMapper({ maxItems: this.o.maxItems });
     if (size === undefined) {
       this.mapper = mapper;
-      return;
+      return EMPTY;
     }
     if (!this.initialized) await this.init();
-    let start = 0;
-    if (size > this.o.windowBytes) {
-      start = size - this.o.windowBytes;
-      // Begin at the next line boundary.
-      const probe = await readRange(this.path, start, Math.min(size, start + 1024 * 1024));
-      const nl = probe.indexOf(0x0a);
-      start = nl < 0 ? size : start + nl + 1;
-    }
+    // Begin at a line boundary inside the trailing window (a line can be several MB: base64 images).
+    const start = size > this.o.windowBytes ? await this.nextLineStart(size - this.o.windowBytes, size) : 0;
     const splitter = new LineSplitter();
     const meta = this.meta;
+    const result: CatchUpResult = { changes: [], toolResults: [], advanced: false };
     // Metadata already covers the lines before this offset (a line boundary); only newer ones update it.
     const metaPos = Math.max(start, this.readPos - this.splitter.pendingBytes);
     const consume = (buf: Buffer, withMeta: boolean) => {
@@ -178,7 +223,10 @@ export class TranscriptFile {
         const rec = parseLine(line);
         if (!rec) continue;
         mapper.consume(rec);
-        if (withMeta) meta.apply(rec);
+        if (withMeta) {
+          result.advanced = true;
+          result.toolResults.push(...meta.apply(rec));
+        }
       }
     };
     let pos = start;
@@ -199,5 +247,6 @@ export class TranscriptFile {
     this.splitter = splitter;
     this.readPos = pos;
     this.initialized = true;
+    return result;
   }
 }

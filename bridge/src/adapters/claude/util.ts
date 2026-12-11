@@ -80,8 +80,10 @@ export function errorCode(e: unknown): string | undefined {
   return isRecord(e) && typeof e.code === 'string' ? e.code : undefined;
 }
 
+// CSI sequences, and OSC sequences up to BEL or ST. The OSC body excludes ESC and BEL, so an
+// unterminated `ESC ]` costs a scan to the next ESC only (linear time on agent-controlled output).
 // eslint-disable-next-line no-control-regex
-const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(\u0007|\u001b\\)/g;
+const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
 
 export function stripAnsi(s: string): string {
   return s.replace(ANSI_RE, '');

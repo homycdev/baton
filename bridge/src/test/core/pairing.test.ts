@@ -87,10 +87,29 @@ describe('pairing codes', () => {
     assert.equal((codes.redeem('ZZZZ-ZZZZ', '192.168.1.9') as { error?: string }).error, 'invalid_code');
   });
 
-  it('rate limit attempts globally', () => {
-    const codes = new PairingCodes({ globalPerMinute: 3 });
+  it('never lock out the right code because other addresses guessed wrong', () => {
+    const c = clock();
+    const codes = new PairingCodes({ now: c.now });
+    const { code } = codes.create();
+    // 6 addresses × 5 wrong guesses used to exhaust a global 30-per-minute budget for everyone.
+    for (let a = 1; a <= 6; a++) for (let i = 0; i < 5; i++) codes.redeem('ZZZZ-ZZZZ', `192.168.1.${a}`);
+    const fresh = codes.create();
+    assert.deepEqual(codes.redeem(fresh.code, '192.168.1.77'), { ok: true });
+    // The code that was outstanding during the attack was cancelled (a wrong guess cap, not a lockout).
+    assert.deepEqual(codes.redeem(code, '192.168.1.78'), { ok: false, error: 'expired' });
+  });
+
+  it('cancel the outstanding codes after too many wrong ones; a new code works at once', () => {
+    const c = clock();
+    const codes = new PairingCodes({ now: c.now, maxFailures: 4 });
+    const { code } = codes.create();
     for (let i = 0; i < 3; i++) codes.redeem('ZZZZ-ZZZZ', `10.0.0.${i}`);
-    assert.equal((codes.redeem('ZZZZ-ZZZZ', '10.0.0.99') as { error?: string }).error, 'rate_limited');
+    assert.equal(codes.activeCount(), 1, 'below the cap nothing changes');
+    codes.redeem('ZZZZ-ZZZZ', '10.0.0.9');
+    assert.equal(codes.activeCount(), 0);
+    assert.deepEqual(codes.redeem(code, '10.0.0.10'), { ok: false, error: 'expired' });
+    const next = codes.create();
+    assert.deepEqual(codes.redeem(next.code, '10.0.0.11'), { ok: true });
   });
 });
 
@@ -111,9 +130,14 @@ describe('rate limiter', () => {
   it('keys IPv6 clients by /64', () => {
     assert.equal(remoteKey('2001:db8:1:2:aaaa::1'), '2001:db8:1:2::/64');
     assert.equal(remoteKey('2001:db8:1:2:bbbb::9'), '2001:db8:1:2::/64');
-    assert.equal(remoteKey('fe80::1%en0'), 'fe80:0:0:0::/64');
     assert.equal(remoteKey('::ffff:10.1.2.3'), '10.1.2.3');
     assert.equal(remoteKey(undefined), 'unknown');
+  });
+
+  it('keys link-local and Tailscale IPv6 clients by full address (they share one /64)', () => {
+    assert.equal(remoteKey('fe80::1%en0'), 'fe80::1');
+    assert.notEqual(remoteKey('fe80::1%en0'), remoteKey('fe80::2%en0'));
+    assert.notEqual(remoteKey('fd7a:115c:a1e0:ab12:4843:cd96:6258:1'), remoteKey('fd7a:115c:a1e0:ab12:4843:cd96:6258:2'));
   });
 });
 

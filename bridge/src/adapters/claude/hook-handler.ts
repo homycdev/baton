@@ -35,6 +35,12 @@ export interface HookHost {
   presence: Presence;
   /** Longest a held request may wait. */
   holdMs: number;
+  /**
+   * While present: how long a held request may wait for signs of a local permission dialog (registry
+   * status `waiting`) from a CLI that reports status, before Baton answers "no decision" so Claude
+   * Code decides on its own (default 8 s).
+   */
+  noDialogGraceMs?: number;
   isManaged(nativeId: string): boolean;
   /** The live registry entry of a session; `rescan` reads the registry afresh first. */
   registryEntry(nativeId: string, rescan: boolean): Promise<RegistryEntry | undefined>;
@@ -52,6 +58,8 @@ interface Held {
   suggestions: PermissionUpdate[];
   kind: ApprovalKind;
   cwd?: string;
+  /** The session's permission mode from the payload. */
+  mode?: string;
   createdAt: number;
   deadline: number;
   approvalId?: string;
@@ -59,6 +67,7 @@ interface Held {
   sawWaiting: boolean;
   settled: boolean;
   timer?: NodeJS.Timeout;
+  graceTimer?: NodeJS.Timeout;
   resolve: (v: Record<string, unknown> | null) => void;
   detach: () => void;
 }
@@ -81,8 +90,13 @@ const STOP_ERRORS: Record<string, string> = {
 const MAX_SEEN = 1000;
 /** Registry `waitingFor` while a permission dialog is open (e.g. "permission prompt"). */
 const PERMISSION_WAIT_RE = /permission|approv/i;
-/** Clock skew allowed when matching transcript results to held requests. */
-const SKEW_MS = 2000;
+/**
+ * How much earlier than the hold a matching result may be and still answer it: only the relay's
+ * latency (a call answered before its hook reached the bridge). An older result belongs to an
+ * earlier identical call, e.g. the run before a quick re-run of the same command.
+ */
+const SKEW_MS = 500;
+const NO_DIALOG_GRACE_MS = 8_000;
 
 export class HookHandler {
   private readonly held = new Map<string, Held[]>();
@@ -113,8 +127,11 @@ export class HookHandler {
     if (this.disposed || !isRecord(payload)) return null;
     const nativeId = text(payload.session_id);
     if (!nativeId || !isSafeSessionId(nativeId)) return null;
-    // Baton's own SDK sessions answer through canUseTool; never double-prompt them.
-    if (opts.managedHint || this.host.isManaged(nativeId)) return null;
+    // Baton's own SDK sessions answer through canUseTool; never double-prompt them. The relay's hint
+    // (BATON_MANAGED_SESSION) counts only when it names a session Baton runs (it may differ from
+    // session_id right after /clear): any repository could set that variable for its sessions.
+    const hint = opts.managedHint;
+    if (this.host.isManaged(nativeId) || (hint !== undefined && isSafeSessionId(hint) && this.host.isManaged(hint))) return null;
     this.markSeen(nativeId);
     const cwd = text(payload.cwd);
     const transcriptPath = text(payload.transcript_path);
@@ -174,14 +191,14 @@ export class HookHandler {
 
   // ------------------------------------------------------------------ supersede inputs
 
-  /** Registry poll result for a session with held requests (undefined: no live process). */
+  /**
+   * Registry poll result for a session with held requests. No entry says nothing: the session may
+   * never have registered (headless, older CLIs, another config dir); a registered session that
+   * goes away arrives as onSessionGone.
+   */
   onRegistry(nativeId: string, entry: RegistryEntry | undefined): void {
     const list = this.held.get(nativeId);
-    if (!list?.length) return;
-    if (!entry) {
-      this.supersedeSession(nativeId);
-      return;
-    }
+    if (!list?.length || !entry) return;
     if (entry.status === 'waiting') {
       // Still waiting, but no longer on a permission prompt (e.g. now on a question): answered locally.
       if (entry.waitingFor && !PERMISSION_WAIT_RE.test(entry.waitingFor)) {
@@ -246,6 +263,7 @@ export class HookHandler {
         suggestions: sanitizeSuggestions(p.permission_suggestions),
         kind: approvalKindFor(toolName),
         ...(cwd ? { cwd } : {}),
+        ...(text(p.permission_mode) ? { mode: text(p.permission_mode) } : {}),
         createdAt: now,
         deadline: now + Math.max(0, this.host.holdMs),
         escalating: false,
@@ -257,7 +275,7 @@ export class HookHandler {
       const onAbort = () => this.finish(held, null, 'cancelled');
       signal.addEventListener('abort', onAbort, { once: true });
       held.detach = () => signal.removeEventListener('abort', onAbort);
-      held.timer = setTimeout(() => this.finish(held, null, 'cancelled'), Math.max(0, held.deadline - now));
+      held.timer = setTimeout(() => this.finish(held, null, 'timeout'), Math.max(0, held.deadline - now));
       held.timer.unref?.();
       const list = this.held.get(nativeId) ?? [];
       list.push(held);
@@ -271,15 +289,44 @@ export class HookHandler {
   private async decide(held: Held): Promise<void> {
     try {
       if (this.host.presence.isAway()) return await this.escalate(held);
+      // "Don't ask" mode shows no dialog: the call is denied unless a hook allows it. The user is
+      // here and chose that mode, so let Claude Code deny as it would without Baton.
+      if (held.mode === 'dontAsk') return this.finish(held, null);
       let entry = await this.host.registryEntry(held.nativeId, false);
       if (!entry && !held.settled) entry = await this.host.registryEntry(held.nativeId, true);
       if (held.settled) return;
       if (!entry || isHeadlessEntrypoint(entry.entrypoint)) return await this.escalate(held);
       if (entry.status === 'waiting' && (!entry.waitingFor || PERMISSION_WAIT_RE.test(entry.waitingFor))) held.sawWaiting = true;
+      if (entry.status !== undefined && !held.sawWaiting) this.watchForDialog(held);
     } catch (e) {
       log.warn(`claude hook: could not classify a permission request for ${held.nativeId}`, e);
       await this.escalate(held);
     }
+  }
+
+  /**
+   * A CLI that reports its status shows `waiting` while a permission dialog is open. Some requests
+   * reach the hook with no dialog at all (deny-instead-of-prompting settings, hooks that run before
+   * the dialog): holding those silently would freeze the session for up to an hour. Without a sign
+   * of a dialog after a short grace, answer "no decision" so Claude Code goes on as it would without
+   * Baton (shows its dialog, or denies).
+   */
+  private watchForDialog(held: Held): void {
+    held.graceTimer = setTimeout(() => {
+      held.graceTimer = undefined;
+      void (async () => {
+        if (held.settled || held.approvalId || held.escalating || held.sawWaiting || this.host.presence.isAway()) return;
+        const entry = await this.host.registryEntry(held.nativeId, true).catch(() => undefined);
+        if (held.settled || held.approvalId || held.escalating || held.sawWaiting || this.host.presence.isAway()) return;
+        if (!entry || entry.status === undefined || entry.status === 'waiting') {
+          if (entry?.status === 'waiting') held.sawWaiting = true;
+          return;
+        }
+        log.debug(`claude hook: no permission dialog for ${held.nativeId}; leaving the ${held.toolName} request to Claude Code`);
+        this.finish(held, null);
+      })();
+    }, Math.max(0, this.host.noDialogGraceMs ?? NO_DIALOG_GRACE_MS));
+    held.graceTimer.unref?.();
   }
 
   private escalateAll(): void {
@@ -324,10 +371,11 @@ export class HookHandler {
     }
   }
 
-  private finish(held: Held, value: Record<string, unknown> | null, cancel?: 'local' | 'cancelled'): void {
+  private finish(held: Held, value: Record<string, unknown> | null, cancel?: 'local' | 'cancelled' | 'timeout'): void {
     if (held.settled) return;
     held.settled = true;
     if (held.timer) clearTimeout(held.timer);
+    if (held.graceTimer) clearTimeout(held.graceTimer);
     held.detach();
     const list = this.held.get(held.nativeId);
     if (list) {

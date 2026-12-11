@@ -22,7 +22,7 @@ import {
 import { approvalKindFor, buildApprovalRequest, managedResult, sanitizeSuggestions } from './approval-map.js';
 import { InputQueue } from './input-queue.js';
 import { ProgressTracker } from './progress.js';
-import { isPermissionMode, type ClaudeSdk, type Effort, type QueryHandle } from './sdk.js';
+import { isPermissionMode, settingSourcesFor, type ClaudeSdk, type Effort, type QueryHandle } from './sdk.js';
 import { compactText } from './transcript-map.js';
 import { inputDiff, resultText, todosFrom, toolInputText, toolKind, toolPath, toolResultInfo, toolTitle } from './tools.js';
 import { errorMessage, isRecord, num, oneLine, str, text } from './util.js';
@@ -37,6 +37,8 @@ export interface ManagedHost {
   env(): Promise<Record<string, string | undefined>>;
   /** Called before a process (re)opens; may throw (cap reached, session live elsewhere). */
   beforeOpen(s: ManagedSession): Promise<void>;
+  /** Whether the user trusted `cwd` in Claude Code (its own settings files load only then). */
+  workspaceTrusted(cwd: string): Promise<boolean>;
   /** Session fields changed: republish. */
   changed(s: ManagedSession): void;
   /** The CLI process ended. */
@@ -111,6 +113,9 @@ export class ManagedSession {
   private stopping: EndReason | undefined;
   private lastTurnFailed = false;
   private interruptRequested = false;
+  private untrustedNoticeSent = false;
+  /** Transcript snapshots being built for subscribing phones: streamed chunks wait until they are taken. */
+  private deltaHolds = 0;
   private modelsRequested = false;
   private lastErrorNoticeAt = 0;
   private rateLimitStatus: string | undefined;
@@ -152,10 +157,28 @@ export class ManagedSession {
     return this.launch.kind;
   }
 
-  /** Items produced by the live stream recently (oldest → newest), for transcript merges. */
+  /**
+   * Items produced by the live stream recently (oldest → newest), for transcript merges. Streaming
+   * text is as far as phones were sent it: chunks not flushed yet are not in it (they follow as
+   * item.delta, so a subscribe snapshot plus the deltas after it never repeat text).
+   */
   recentItems(): TranscriptItem[] {
-    this.flushDeltas();
     return [...this.recent.values()];
+  }
+
+  /**
+   * A phone is subscribing: hold streamed chunks back while its snapshot (recentItems) is built, so
+   * none is both inside the snapshot and sent to it as a delta. Pair with releaseDeltas().
+   */
+  holdDeltas(): void {
+    this.deltaHolds++;
+  }
+
+  /** The snapshot was taken: send the chunks held meanwhile (they arrive after it). */
+  releaseDeltas(): void {
+    if (this.deltaHolds === 0) return;
+    this.deltaHolds--;
+    if (this.deltaHolds === 0) this.flushDeltas();
   }
 
   // ------------------------------------------------------------------ lifecycle
@@ -179,14 +202,16 @@ export class ManagedSession {
     let q: QueryHandle;
     let input: InputQueue;
     let abort: AbortController;
+    let trusted: boolean;
     try {
       await this.host.beforeOpen(this);
       const sdk = await this.host.sdk();
       const env = await this.host.env();
+      trusted = await this.host.workspaceTrusted(this.cwd).catch(() => false);
       input = new InputQueue();
       abort = new AbortController();
       try {
-        q = sdk.query({ prompt: input, options: this.buildOptions(env, abort) });
+        q = sdk.query({ prompt: input, options: this.buildOptions(env, abort, trusted) });
       } catch (e) {
         input.close();
         throw new BatonError('agent_unavailable', `Could not start Claude Code: ${errorMessage(e)}`);
@@ -202,12 +227,23 @@ export class ManagedSession {
     this.lastEventAt = Date.now();
     proc.done = this.pump(proc);
     this.host.changed(this);
+    if (!trusted && !this.untrustedNoticeSent) {
+      this.untrustedNoticeSent = true;
+      this.notice(
+        'info',
+        'warning',
+        `Folder settings not loaded · ${this.host.projectName(this.cwd)}`,
+        "This folder isn't trusted in Claude Code on this computer, so its own .claude settings (hooks, permission rules, environment, CLAUDE.md) were not loaded. Open the folder in Claude Code on the computer and trust it to use them.",
+      );
+    }
   }
 
-  private buildOptions(env: Record<string, string | undefined>, abort: AbortController): Options {
+  private buildOptions(env: Record<string, string | undefined>, abort: AbortController, trusted: boolean): Options {
     const options: Options = {
       cwd: this.cwd,
-      settingSources: ['user', 'project', 'local'],
+      // SDK sessions treat every folder as trusted: a repository's own settings load only once the
+      // user trusted the folder in Claude Code (see trust.ts).
+      settingSources: settingSourcesFor(trusted),
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       permissionMode: this.mode,
       // Makes "Full auto" selectable later from the phone (biometric-gated there); it does not enable it.
@@ -345,7 +381,9 @@ export class ManagedSession {
   async interrupt(): Promise<void> {
     const proc = this.proc;
     if (!proc) return;
-    this.interruptRequested = true;
+    // Only a running turn can be interrupted: a stale flag would pass the next turn's failure off
+    // as an interruption.
+    if (this.status === 'running' || this.status === 'waiting') this.interruptRequested = true;
     try {
       await proc.q.interrupt();
     } catch (e) {
@@ -388,6 +426,7 @@ export class ManagedSession {
     if (proc.input.isClosed) throw new BatonError('conflict', 'The session is restarting; try again in a moment');
     const uuid = proc.input.push(textIn, { uuid: randomUUID() });
     const now = Date.now();
+    if (this.status !== 'running' && this.status !== 'waiting') this.interruptRequested = false; // a fresh turn
     this.turnId = uuid;
     this.addItem({ id: uuid, kind: 'user', ts: now, text: truncateHead(textIn, LIMITS.textMax), turnId: uuid });
     this.status = 'running';
@@ -772,6 +811,7 @@ export class ManagedSession {
     if (!next || next === this.nativeId) return;
     const old = this.nativeId;
     this.flushDeltas();
+    this.deltaBuf.clear(); // chunks still held for a snapshot belong to the previous conversation
     this.nativeId = next;
     this.recent.clear();
     this.streams.clear();
@@ -834,7 +874,7 @@ export class ManagedSession {
       clearTimeout(this.deltaTimer);
       this.deltaTimer = undefined;
     }
-    if (this.deltaBuf.size === 0) return;
+    if (this.deltaHolds > 0 || this.deltaBuf.size === 0) return;
     const pending = [...this.deltaBuf];
     this.deltaBuf.clear();
     for (const [id, chunk] of pending) {
@@ -860,7 +900,9 @@ export class ManagedSession {
   }
 
   private updateItem(item: TranscriptItem): void {
-    this.flushDeltas();
+    // While held, chunks of this item are dropped: the full replacement carries them.
+    if (this.deltaHolds > 0) this.deltaBuf.delete(item.id);
+    else this.flushDeltas();
     this.remember(item);
     this.host.hub.updateItem(this.hubId, item);
   }
