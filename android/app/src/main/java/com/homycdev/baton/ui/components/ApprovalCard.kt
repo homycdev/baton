@@ -876,7 +876,7 @@ private fun DetailBlock(detail: String?, key: String) {
         ExpandToggle(open, onToggle = { open = !open }, more = "Show details", less = "Hide details")
         AnimatedVisibility(visible = open, label = "approvalDetail") {
             Text(
-                text = if (detail.length > DetailMaxChars) detail.take(DetailMaxChars) + "\n…" else detail,
+                text = headAndTail(detail),
                 style = BatonCode.small,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier
@@ -1648,6 +1648,13 @@ private const val HoldToAllowMillis = 700
 private const val CommandPreviewLines = 6
 private const val DiffPreviewLines = 10
 private const val DetailMaxChars = 4_000
+
+/** Never hide the end of a long command or input: keep both ends and say how much was left out. */
+private fun headAndTail(text: String): String {
+    if (text.length <= DetailMaxChars) return text
+    val half = DetailMaxChars / 2
+    return text.take(half) + "\n… [${text.length - 2 * half} more characters] …\n" + text.takeLast(half)
+}
 private const val FreeTextQuestionId = "__baton_free_text__"
 private val ApprovalButtonHeight = 48.dp
 private val PlanPreviewHeight = 280.dp

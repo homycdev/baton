@@ -90,6 +90,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import com.homycdev.baton.data.protocol.SetEffortParams
+import com.homycdev.baton.data.protocol.SetUltracodeParams
+import com.homycdev.baton.data.protocol.DiscardWorktreeParams
 
 /**
  * The real [BatonRepository]: one [MachineConnection] per paired computer, aggregated into the
@@ -943,6 +946,41 @@ internal class BatonRepositoryImpl(
             }
         }
 
+    override suspend fun setEffort(machineId: String, sessionId: String, effort: String): Result<Unit> =
+        withMachine(machineId) { rt ->
+            rt.connection.call(Methods.SESSION_SET_EFFORT, encode(SetEffortParams(sessionId, effort)), JsonElement.serializer())
+            withContext(serial) {
+                patchSession(rt, sessionId) { it.copy(effort = effort) }
+                publish()
+            }
+        }
+
+    override suspend fun setUltracode(machineId: String, sessionId: String, enabled: Boolean): Result<Unit> =
+        withMachine(machineId) { rt ->
+            rt.connection.call(
+                Methods.SESSION_SET_ULTRACODE,
+                encode(SetUltracodeParams(sessionId, enabled)),
+                JsonElement.serializer(),
+            )
+            withContext(serial) {
+                patchSession(rt, sessionId) { it.copy(ultracode = enabled) }
+                publish()
+            }
+        }
+
+    override suspend fun discardWorktree(machineId: String, sessionId: String, deleteBranch: Boolean): Result<Unit> =
+        withMachine(machineId) { rt ->
+            rt.connection.call(
+                Methods.SESSION_DISCARD_WORKTREE,
+                encode(DiscardWorktreeParams(sessionId, deleteBranch)),
+                JsonElement.serializer(),
+                MachineConnection.LONG_TIMEOUT_MS,
+            )
+        }
+
+    override suspend fun startFanOut(prompt: String, targets: List<FanOutTarget>, isolate: Boolean): Result<FanOutResult> =
+        runFanOut(prompt, targets, isolate) { machineId, params -> startSession(machineId, params) }
+
     override suspend fun stop(machineId: String, sessionId: String): Result<Unit> =
         withMachine(machineId) { rt ->
             rt.connection.call(Methods.SESSION_STOP, encode(SessionIdParams(sessionId)), JsonElement.serializer())
@@ -1121,7 +1159,7 @@ internal class BatonRepositoryImpl(
         paired
     }
 
-    override suspend fun renameMachine(machineId: String, name: String) {
+    override suspend fun renameMachine(machineId: String, name: String): Result<Unit> {
         val change = withContext(serial) {
             val rt = runtimes[machineId] ?: return@withContext null
             val trimmed = name.trim().take(MAX_MACHINE_NAME)
@@ -1135,12 +1173,14 @@ internal class BatonRepositoryImpl(
             linksDirty = true
             publish()
             newName to custom
-        } ?: return
+        } ?: return Result.failure(BatonException("not_found", "That computer is no longer paired"))
         try {
             store.update(machineId) { it.copy(name = change.first, nameCustom = change.second) }
         } catch (e: BatonException) {
             Log.w(TAG, "Couldn't save the new name: ${e.message}")
+            return Result.failure(e)
         }
+        return Result.success(Unit)
     }
 
     override suspend fun forgetMachine(machineId: String) {

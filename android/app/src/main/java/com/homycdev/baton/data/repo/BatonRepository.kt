@@ -15,6 +15,7 @@ import com.homycdev.baton.data.protocol.TranscriptItem
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import com.homycdev.baton.data.protocol.Agent
 
 /*
  * The contract between the data layer and the UI. UI code depends only on this file, the protocol
@@ -69,6 +70,24 @@ data class SessionEntry(
 ) {
     /** Globally unique key across machines. */
     val key: String get() = "$machineId/${session.id}"
+}
+
+/** One target of a fan-out: a computer, an agent and a folder (PROTOCOL §6). */
+data class FanOutTarget(
+    val machineId: String,
+    val agent: Agent,
+    val cwd: String,
+    val model: String? = null,
+    val mode: String? = null,
+    val effort: String? = null,
+    val ultracode: Boolean = false,
+)
+
+/** What happened to one fan-out target: the started session, or why it didn't start. */
+data class FanOutRun(val target: FanOutTarget, val session: Session?, val error: String?)
+
+data class FanOutResult(val groupId: String, val runs: List<FanOutRun>) {
+    val started: List<FanOutRun> get() = runs.filter { it.session != null }
 }
 
 data class ApprovalEntry(
@@ -144,6 +163,24 @@ interface BatonRepository {
     suspend fun takeover(machineId: String, sessionId: String): Result<Session>
     suspend fun setMode(machineId: String, sessionId: String, mode: String): Result<Unit>
     suspend fun setModel(machineId: String, sessionId: String, model: String): Result<Unit>
+
+    /** Change the reasoning effort (needs `capabilities.setEffort`); applies from the next turn. */
+    suspend fun setEffort(machineId: String, sessionId: String, effort: String): Result<Unit>
+
+    /** Turn Claude's multi-agent orchestration ("ultracode") on or off (needs `capabilities.ultracode`). */
+    suspend fun setUltracode(machineId: String, sessionId: String, enabled: Boolean): Result<Unit>
+
+    /**
+     * Fan-out cleanup (PROTOCOL §6): stop the run, remove its worktree and, if [deleteBranch], its branch. Destructive:
+     * the UI confirms first.
+     */
+    suspend fun discardWorktree(machineId: String, sessionId: String, deleteBranch: Boolean): Result<Unit>
+
+    /**
+     * Fan-out (PROTOCOL §6): start [prompt] on every target as one group. When [isolate] is on, runs that share a folder on
+     * one computer each get their own git worktree. Never fails as a whole once started: each run reports its own error.
+     */
+    suspend fun startFanOut(prompt: String, targets: List<FanOutTarget>, isolate: Boolean): Result<FanOutResult>
     suspend fun stop(machineId: String, sessionId: String): Result<Unit>
     suspend fun rename(machineId: String, sessionId: String, title: String): Result<Unit>
 
@@ -180,7 +217,11 @@ interface BatonRepository {
     /** Manual pairing step 2 (after the user confirmed [fingerprint]). */
     suspend fun pairManual(host: String, port: Int, code: String, fingerprint: String): Result<PairedMachine>
 
-    suspend fun renameMachine(machineId: String, name: String)
+    /**
+     * Renames a computer. Fails with a [BatonException] the UI can show (unknown computer, invalid name, or
+     * the bridge refused). An empty name restores the computer's own name.
+     */
+    suspend fun renameMachine(machineId: String, name: String): Result<Unit>
     suspend fun forgetMachine(machineId: String)
 
     /** Reconnect every machine now (pull-to-refresh, network regained). */

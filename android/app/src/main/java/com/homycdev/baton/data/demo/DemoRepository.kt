@@ -67,6 +67,9 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.homycdev.baton.data.repo.FanOutResult
+import com.homycdev.baton.data.repo.FanOutTarget
+import com.homycdev.baton.data.repo.runFanOut
 
 /** Realistic, animated sample machines/sessions/approvals for first-run demo mode and screenshots. */
 fun demoRepository(scope: CoroutineScope): BatonRepository = DemoRepository(scope)
@@ -414,6 +417,18 @@ internal class DemoRepository(
         Result.success(Unit)
     }
 
+    override suspend fun setEffort(machineId: String, sessionId: String, effort: String): Result<Unit> =
+        Result.failure(BatonException("unsupported", "Changing effort isn't in the demo yet."))
+
+    override suspend fun setUltracode(machineId: String, sessionId: String, enabled: Boolean): Result<Unit> =
+        Result.failure(BatonException("unsupported", "Ultracode isn't in the demo yet."))
+
+    override suspend fun discardWorktree(machineId: String, sessionId: String, deleteBranch: Boolean): Result<Unit> =
+        Result.failure(BatonException("unsupported", "Demo runs have no worktrees."))
+
+    override suspend fun startFanOut(prompt: String, targets: List<FanOutTarget>, isolate: Boolean): Result<FanOutResult> =
+        runFanOut(prompt, targets, isolate) { machineId, params -> startSession(machineId, params) }
+
     override suspend fun setModel(machineId: String, sessionId: String, model: String): Result<Unit> = withContext(dispatcher) {
         val sim = sims[key(machineId, sessionId)] ?: return@withContext notFound()
         if (!sim.session.capabilities.setModel) return@withContext notControllable(sim)
@@ -558,12 +573,16 @@ internal class DemoRepository(
 
     override suspend fun pairManual(host: String, port: Int, code: String, fingerprint: String): Result<PairedMachine> = pairingOff()
 
-    override suspend fun renameMachine(machineId: String, name: String) = withContext(dispatcher) {
+    override suspend fun renameMachine(machineId: String, name: String): Result<Unit> = withContext(dispatcher) {
         val clean = name.trim().take(60)
-        if (clean.isEmpty() || machineState(machineId) == null) return@withContext
+        if (machineState(machineId) == null) {
+            return@withContext Result.failure(BatonException("not_found", "That computer is no longer paired"))
+        }
+        if (clean.isEmpty()) return@withContext Result.failure(BatonException("bad_request", "Enter a name"))
         latency(150)
         updateMachine(machineId) { it.copy(machine = it.machine.copy(name = clean), info = it.info?.copy(name = clean)) }
         _inbox.value = _inbox.value.map { if (it.machineId == machineId) it.copy(machineName = clean) else it }
+        Result.success(Unit)
     }
 
     override suspend fun forgetMachine(machineId: String) = withContext(dispatcher) {

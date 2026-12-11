@@ -456,7 +456,8 @@ internal fun MachineCard(
                 haptics.play(HapticSignature.Press)
                 scope.launch {
                     repo.renameMachine(state.id, newName)
-                    onMessage("Renamed to $newName")
+                        .onSuccess { onMessage("Renamed to $newName") }
+                        .onFailure { onMessage(it.message ?: "Couldn't rename the computer") }
                 }
             },
         )

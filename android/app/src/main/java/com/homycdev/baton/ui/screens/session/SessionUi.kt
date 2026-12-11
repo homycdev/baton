@@ -63,6 +63,7 @@ internal fun toolIcon(kind: ToolKind): ImageVector = when (kind) {
     ToolKind.Todo -> Icons.Rounded.Checklist
     ToolKind.Mcp -> Icons.Rounded.Extension
     ToolKind.Plan -> Icons.Rounded.Map
+    ToolKind.Workflow -> Icons.Rounded.AccountTree
     ToolKind.Other -> Icons.Rounded.Build
 }
 
@@ -77,6 +78,7 @@ internal fun toolKindLabel(kind: ToolKind): String = when (kind) {
     ToolKind.Todo -> "Plan"
     ToolKind.Mcp -> "Tool"
     ToolKind.Plan -> "Plan"
+    ToolKind.Workflow -> "Agents"
     ToolKind.Other -> "Tool"
 }
 

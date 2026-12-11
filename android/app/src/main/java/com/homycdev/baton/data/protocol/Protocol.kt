@@ -85,6 +85,7 @@ enum class ToolKind {
     @SerialName("todo") Todo,
     @SerialName("mcp") Mcp,
     @SerialName("plan") Plan,
+    @SerialName("workflow") Workflow,
     @SerialName("other") Other,
 }
 
@@ -179,6 +180,12 @@ data class SessionCapabilities(
     val stop: Boolean = false,
     /** `session.send` delivers a labelled note ("from Baton") into this observed session. UI: "Nudge". */
     val nudge: Boolean = false,
+    /** `session.setEffort` works (PROTOCOL §3). */
+    val setEffort: Boolean = false,
+    /** `session.setUltracode` works: Claude multi-agent orchestration. */
+    val ultracode: Boolean = false,
+    /** A fan-out run with a worktree that `session.discardWorktree` can remove (PROTOCOL §6). */
+    val discardWorktree: Boolean = false,
 )
 
 @Serializable
@@ -215,6 +222,30 @@ data class Session(
     val waitingFor: String? = null,
     /** Latest plan/todo progress ("3/7"); `current` = in-progress step text. */
     val progress: SessionProgress? = null,
+    /** Current reasoning effort, when known. */
+    val effort: String? = null,
+    /** Claude: multi-agent orchestration ("ultracode") is on for this session. */
+    val ultracode: Boolean? = null,
+    /** The fan-out run this session belongs to (PROTOCOL §6). */
+    val group: SessionGroup? = null,
+    /** Isolated git worktree of a fan-out run. */
+    val worktree: Worktree? = null,
+)
+
+@Serializable
+data class SessionGroup(
+    val id: String,
+    val label: String? = null,
+    val index: WireInt = 0,
+    val size: WireInt = 1,
+)
+
+@Serializable
+data class Worktree(
+    val path: String = "",
+    val branch: String = "",
+    val baseBranch: String? = null,
+    val repoPath: String = "",
 )
 
 @Serializable
@@ -243,6 +274,65 @@ data class ToolCall(
     val path: String? = null,
     val todos: List<TodoEntry>? = null,
     val durationMs: WireLong? = null,
+    /** Kind Workflow (a multi-agent run) or Task (one sub-agent). */
+    val orchestration: Orchestration? = null,
+)
+
+@Serializable
+enum class OrchestrationStatus {
+    @SerialName("running") Running,
+    @SerialName("completed") Completed,
+    @SerialName("failed") Failed,
+    @SerialName("cancelled") Cancelled,
+}
+
+@Serializable
+enum class PhaseStatus {
+    @SerialName("pending") Pending,
+    @SerialName("running") Running,
+    @SerialName("done") Done,
+}
+
+@Serializable
+enum class AgentRunStatus {
+    @SerialName("queued") Queued,
+    @SerialName("running") Running,
+    @SerialName("done") Done,
+    @SerialName("failed") Failed,
+    @SerialName("skipped") Skipped,
+}
+
+@Serializable
+data class OrchestrationPhase(
+    val title: String = "",
+    val status: PhaseStatus = PhaseStatus.Pending,
+    val done: WireInt = 0,
+    val total: WireInt = 0,
+)
+
+@Serializable
+data class OrchestrationAgent(
+    val id: String,
+    val label: String = "",
+    val phase: String? = null,
+    val status: AgentRunStatus = AgentRunStatus.Queued,
+    val startedAt: WireLong? = null,
+    val endedAt: WireLong? = null,
+    /** Latest tool title or text, ≤ 120 chars. */
+    val activity: String? = null,
+    val tokens: WireLong? = null,
+)
+
+@Serializable
+data class Orchestration(
+    val name: String? = null,
+    val status: OrchestrationStatus = OrchestrationStatus.Running,
+    val phases: List<OrchestrationPhase> = emptyList(),
+    val agents: List<OrchestrationAgent> = emptyList(),
+    val agentsDone: WireInt = 0,
+    val agentsTotal: WireInt = 0,
+    val startedAt: WireLong? = null,
+    val endedAt: WireLong? = null,
 )
 
 @Serializable
@@ -254,7 +344,17 @@ data class TranscriptItem(
     val streaming: Boolean? = null,
     val tool: ToolCall? = null,
     val turnId: String? = null,
+    /** User items: sent from Baton as a nudge, or queued while the agent was busy. */
+    val via: MessageVia? = null,
+    /** Nudge sender name, e.g. "Baton". */
+    val from: String? = null,
 )
+
+@Serializable
+enum class MessageVia {
+    @SerialName("nudge") Nudge,
+    @SerialName("queued") Queued,
+}
 
 @Serializable
 data class QuestionOption(
@@ -329,6 +429,9 @@ data class AgentInfo(
     val models: List<ModelOption> = emptyList(),
     val modes: List<ModeOption> = emptyList(),
     val efforts: List<String>? = null,
+    val defaultEffort: String? = null,
+    /** Supports `session.setUltracode` and `session.start {ultracode}`. */
+    val ultracode: Boolean = false,
 )
 
 @Serializable
@@ -411,7 +514,15 @@ data class StartParams(
     val model: String? = null,
     val mode: String? = null,
     val effort: String? = null,
+    val ultracode: Boolean? = null,
+    val group: SessionGroup? = null,
+    /** "worktree" or "none" (PROTOCOL §6). */
+    val isolate: String? = null,
 )
+@Serializable data class SetEffortParams(val sessionId: String, val effort: String)
+@Serializable data class SetUltracodeParams(val sessionId: String, val enabled: Boolean)
+@Serializable data class DiscardWorktreeParams(val sessionId: String, val deleteBranch: Boolean)
+@Serializable data class MachineRenameParams(val name: String)
 @Serializable data class SetModeParams(val sessionId: String, val mode: String)
 @Serializable data class SetModelParams(val sessionId: String, val model: String)
 @Serializable data class RenameParams(val sessionId: String, val title: String)
@@ -509,6 +620,10 @@ object Methods {
     const val SESSION_SET_MODEL = "session.setModel"
     const val SESSION_STOP = "session.stop"
     const val SESSION_RENAME = "session.rename"
+    const val SESSION_SET_EFFORT = "session.setEffort"
+    const val SESSION_SET_ULTRACODE = "session.setUltracode"
+    const val SESSION_DISCARD_WORKTREE = "session.discardWorktree"
+    const val MACHINE_RENAME = "machine.rename"
     const val APPROVAL_RESPOND = "approval.respond"
     const val PROJECTS_LIST = "projects.list"
     const val FS_LIST = "fs.list"

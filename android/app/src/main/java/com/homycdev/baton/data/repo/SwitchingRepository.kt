@@ -132,6 +132,18 @@ internal class SwitchingRepository(
     override suspend fun setModel(machineId: String, sessionId: String, model: String): Result<Unit> =
         delegate.setModel(machineId, sessionId, model)
 
+    override suspend fun setEffort(machineId: String, sessionId: String, effort: String): Result<Unit> =
+        delegate.setEffort(machineId, sessionId, effort)
+
+    override suspend fun setUltracode(machineId: String, sessionId: String, enabled: Boolean): Result<Unit> =
+        delegate.setUltracode(machineId, sessionId, enabled)
+
+    override suspend fun discardWorktree(machineId: String, sessionId: String, deleteBranch: Boolean): Result<Unit> =
+        delegate.discardWorktree(machineId, sessionId, deleteBranch)
+
+    override suspend fun startFanOut(prompt: String, targets: List<FanOutTarget>, isolate: Boolean): Result<FanOutResult> =
+        delegate.startFanOut(prompt, targets, isolate)
+
     override suspend fun stop(machineId: String, sessionId: String): Result<Unit> =
         delegate.stop(machineId, sessionId)
 
@@ -169,7 +181,7 @@ internal class SwitchingRepository(
     override suspend fun pairManual(host: String, port: Int, code: String, fingerprint: String): Result<PairedMachine> =
         real.pairManual(host, port, code, fingerprint)
 
-    override suspend fun renameMachine(machineId: String, name: String) = delegate.renameMachine(machineId, name)
+    override suspend fun renameMachine(machineId: String, name: String): Result<Unit> = delegate.renameMachine(machineId, name)
 
     override suspend fun forgetMachine(machineId: String) = delegate.forgetMachine(machineId)
 
