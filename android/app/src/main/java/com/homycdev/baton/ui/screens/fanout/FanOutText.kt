@@ -35,3 +35,17 @@ internal fun runCountsText(board: FanOutBoard): String {
         }
     }.joinToString(" · ")
 }
+
+/**
+ * The fan-out banner while runs are going: runs blocked on the user are not "still working" (they never finish until
+ * the user answers). "2 runs need you · 1 still working. Open them to answer; you can keep one any time."
+ */
+internal fun runningBannerText(working: Int, needsYou: Int): String {
+    val waiting = if (needsYou == 1) "1 run needs you" else "$needsYou runs need you"
+    val busy = if (working == 1) "1 run still working" else "$working runs still working"
+    return when {
+        needsYou > 0 && working > 0 -> "$waiting · $working still working. Open ${if (needsYou == 1) "it" else "them"} to answer; you can keep one any time."
+        needsYou > 0 -> "$waiting. Open ${if (needsYou == 1) "it" else "them"} to answer, or keep one any time."
+        else -> "$busy. You can keep one any time."
+    }
+}

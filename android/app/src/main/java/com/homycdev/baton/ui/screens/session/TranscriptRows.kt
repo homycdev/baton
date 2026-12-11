@@ -1,6 +1,7 @@
 package com.homycdev.baton.ui.screens.session
 
 import com.homycdev.baton.data.protocol.ItemKind
+import com.homycdev.baton.data.protocol.MessageVia
 import com.homycdev.baton.data.protocol.ToolCall
 import com.homycdev.baton.data.protocol.ToolKind
 import com.homycdev.baton.data.protocol.ToolStatus
@@ -85,8 +86,29 @@ internal object TranscriptRows {
         return kind == ToolKind.Read || kind == ToolKind.Search
     }
 
-    /** A message that starts a turn (not a note or a message queued while the agent worked). */
-    private fun isPrompt(item: TranscriptItem): Boolean = item.kind == ItemKind.User && item.via == null
+    /**
+     * A message that starts a turn: a typed prompt, or a nudge that reached an agent that had finished its turn
+     * ([previous]: the item before it, the last that isn't a system line). A nudge delivered between tool calls joins
+     * the running turn, and so does a message queued while the agent worked.
+     */
+    private fun startsTurn(item: TranscriptItem, previous: TranscriptItem?): Boolean = when {
+        item.kind != ItemKind.User -> false
+        item.via == null -> true
+        item.via == MessageVia.Nudge -> previous == null || turnEndedBefore(previous, item)
+        else -> false
+    }
+
+    /**
+     * Whether the turn [previous] belongs to was over when [next] arrived: different turn ids when both have one (Codex),
+     * else the agent's last word was a finished message or an error (Claude ends a turn with text and no tool call; a
+     * nudge sent mid-turn is delivered between tool calls).
+     */
+    private fun turnEndedBefore(previous: TranscriptItem, next: TranscriptItem): Boolean {
+        val before = previous.turnId
+        val after = next.turnId
+        if (before != null && after != null) return before != after
+        return (previous.kind == ItemKind.Assistant && previous.streaming != true) || previous.kind == ItemKind.Error
+    }
 
     /**
      * Rows for [items] (oldest first).
@@ -145,9 +167,12 @@ internal object TranscriptRows {
             if (ChangesModel.isChange(item)) turnEdits += item
         }
 
+        // The last item that isn't a system line: what a nudge follows.
+        var lastSpoken: TranscriptItem? = null
         while (i < items.size) {
             val item = items[i]
-            if (isPrompt(item)) flushTurn()
+            if (startsTurn(item, lastSpoken)) flushTurn()
+            if (item.kind != ItemKind.System) lastSpoken = item
             if (item.ts > 0 && (previousTs == 0L || item.ts - previousTs > TIME_GAP_MS)) {
                 val repeatsStart = rows.isEmpty() && sessionStart != null && sessionStart > 0 &&
                     kotlin.math.abs(item.ts - sessionStart) <= TIME_GAP_MS
@@ -164,6 +189,7 @@ internal object TranscriptRows {
                     rows += TranscriptRow.Explore(item.id, group)
                     group.lastOrNull { it.ts > 0 }?.let { previousTs = it.ts }
                     group.forEach(::track)
+                    lastSpoken = group.last()
                     i = j
                     continue
                 }

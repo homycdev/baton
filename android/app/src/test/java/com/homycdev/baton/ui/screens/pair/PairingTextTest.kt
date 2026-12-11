@@ -119,4 +119,23 @@ class PairingTextTest {
         assertTrue(linkAddresses(emptyList()).isEmpty())
         assertTrue(linkSourceNote(external = true).contains("another app"))
     }
+
+    @Test
+    fun aPairingThatWouldSwapACertificateSaysWhatToDo() {
+        val problem = describePairingError(
+            BatonException(BatonException.ALREADY_PAIRED, com.homycdev.baton.data.repo.alreadyPairedMessage("Studio")),
+        )
+        assertEquals(PairProblemKind.AlreadyPaired, problem.kind)
+        assertTrue(problem.body, problem.body.contains("forget Studio"))
+        // Not mistaken for a certificate mismatch on the way (the message mentions a certificate).
+        assertTrue(problem.title.startsWith("Already paired"))
+    }
+
+    @Test
+    fun theReviewSaysWhenALinkNamesAPairedComputer() {
+        val again = knownComputerNote(KnownComputer("My Studio", sameCertificate = true))
+        assertTrue(again, again.contains("already pairs with this computer, as My Studio"))
+        val swap = knownComputerNote(KnownComputer("My Studio", sameCertificate = false))
+        assertTrue(swap, swap.contains("different certificate") && swap.contains("forget My Studio"))
+    }
 }

@@ -10,9 +10,17 @@ import { readFileIfExists, writeFileAtomicSync } from './fsutil.js';
 import { log } from './log.js';
 import type { SessionGroup, Worktree } from './protocol.js';
 
+/** Where a worktree Baton discarded was: its checkout folder and the repository it was checked out from. */
+export interface FormerWorktree {
+  path: string;
+  repoPath: string;
+}
+
 export interface SessionMeta {
   group?: SessionGroup;
   worktree?: Worktree;
+  /** The worktree the session ran in, discarded since: it is still named after that repository. Never sent to phones. */
+  formerWorktree?: FormerWorktree;
 }
 
 interface Entry extends SessionMeta {
@@ -83,6 +91,18 @@ export function checkWorktree(raw: unknown): Worktree | undefined {
   return wt;
 }
 
+/** A FormerWorktree record as the bridge writes it, or undefined. */
+export function checkFormerWorktree(raw: unknown): FormerWorktree | undefined {
+  if (!isRecord(raw) || !absPath(raw.path) || !absPath(raw.repoPath)) return undefined;
+  return { path: raw.path, repoPath: raw.repoPath };
+}
+
+/** `child` is `parent` or a folder inside it (lexically, both resolved). */
+export function isInside(child: string, parent: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
 function isSessionId(id: string): boolean {
   return id.length <= 512 && /^(claude|codex):\S/.test(id) && !UNPRINTABLE.test(id);
 }
@@ -91,17 +111,23 @@ function normalizeEntry(id: string, raw: unknown, now: number): Entry | undefine
   if (!isSessionId(id) || !isRecord(raw)) return undefined;
   const group = raw.group === undefined ? undefined : checkGroup(raw.group);
   const worktree = raw.worktree === undefined ? undefined : checkWorktree(raw.worktree);
+  const former = raw.formerWorktree === undefined ? undefined : checkFormerWorktree(raw.formerWorktree);
   if (typeof group === 'string') return undefined;
-  if (!group && !worktree) return undefined;
+  if (!group && !worktree && !former) return undefined;
   const ts = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : now);
   const entry: Entry = { createdAt: ts(raw.createdAt), lastSeen: ts(raw.lastSeen) };
   if (group) entry.group = group;
   if (worktree) entry.worktree = worktree;
+  if (former) entry.formerWorktree = former;
   return entry;
 }
 
 export class SessionMetaStore {
   private readonly entries = new Map<string, Entry>();
+  /** Worktrees being set up for runs that have no session id yet (in memory only). */
+  private readonly reserved = new Set<Worktree>();
+  /** The records that have a worktree, while no record changed. */
+  private holdersCache: [string, Worktree][] | undefined;
   private writeFailed = false;
 
   /** `file` undefined: in memory only. */
@@ -170,28 +196,61 @@ export class SessionMetaStore {
     const meta: SessionMeta = {};
     if (e.group) meta.group = { ...e.group };
     if (e.worktree) meta.worktree = { ...e.worktree };
+    if (e.formerWorktree) meta.formerWorktree = { ...e.formerWorktree };
     return meta;
   }
 
+  /** Session ids and worktrees of the records that have a worktree (not copies: read them only). */
+  worktreeHolders(): readonly (readonly [string, Worktree])[] {
+    this.holdersCache ??= [...this.entries].filter((e): e is [string, Entry & { worktree: Worktree }] => !!e[1].worktree).map(([id, e]) => [id, e.worktree]);
+    return this.holdersCache;
+  }
+
   /**
-   * The folder whose Claude Code workspace trust applies to `cwd`: inside a recorded fan-out worktree, the same
-   * subfolder of the repository it was checked out from (a worktree is a checkout of that repository, which the user
-   * trusted or not); otherwise undefined. Without this every Claude run in a worktree would count as untrusted.
+   * A worktree being created and started for a run that has no session yet: `trustRootFor` and `checkoutRepo` know it
+   * already (an agent decides about workspace trust while it starts). In memory only; call the result to forget it.
+   */
+  reserve(wt: Worktree): () => void {
+    const own = { ...wt };
+    this.reserved.add(own);
+    return () => {
+      this.reserved.delete(own);
+    };
+  }
+
+  /**
+   * The repository of the Baton checkout whose top folder `cwd` is: recorded for a session, being set up, or
+   * discarded since. Undefined for any other folder.
+   */
+  checkoutRepo(cwd: string): string | undefined {
+    const target = path.resolve(cwd);
+    const same = (p: string): boolean => path.resolve(p) === target;
+    for (const wt of this.reserved) if (same(wt.path)) return wt.repoPath;
+    for (const e of this.entries.values()) {
+      if (e.worktree && same(e.worktree.path)) return e.worktree.repoPath;
+      if (e.formerWorktree && same(e.formerWorktree.path)) return e.formerWorktree.repoPath;
+    }
+    return undefined;
+  }
+
+  /**
+   * The folder whose Claude Code workspace trust applies to `cwd`: inside a fan-out worktree (recorded, or being set up
+   * for a run that is starting), the same subfolder of the repository it was checked out from (a worktree is a checkout
+   * of that repository, which the user trusted or not); otherwise undefined. Without this every Claude run in a worktree
+   * would count as untrusted.
    */
   trustRootFor(cwd: string): string | undefined {
     const target = path.resolve(cwd);
-    for (const e of this.entries.values()) {
-      const wt = e.worktree;
-      if (!wt) continue;
-      const rel = path.relative(path.resolve(wt.path), target);
-      if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) return path.join(path.resolve(wt.repoPath), rel);
+    const worktrees = [...this.reserved, ...this.worktreeHolders().map(([, wt]) => wt)];
+    for (const wt of worktrees) {
+      if (isInside(target, wt.path)) return path.join(path.resolve(wt.repoPath), path.relative(path.resolve(wt.path), target));
     }
     return undefined;
   }
 
   /** Record or replace a session's group/worktree; an empty record forgets the session. */
   set(id: string, meta: SessionMeta, now: number = Date.now()): void {
-    if (!meta.group && !meta.worktree) {
+    if (!meta.group && !meta.worktree && !meta.formerWorktree) {
       this.delete(id);
       return;
     }
@@ -199,16 +258,21 @@ export class SessionMetaStore {
     if (typeof group === 'string') throw new Error(`invalid group for ${id}: ${group}`);
     const worktree = meta.worktree ? checkWorktree(meta.worktree) : undefined;
     if (meta.worktree && !worktree) throw new Error(`invalid worktree record for ${id}`);
+    const former = meta.formerWorktree ? checkFormerWorktree(meta.formerWorktree) : undefined;
+    if (meta.formerWorktree && !former) throw new Error(`invalid former worktree record for ${id}`);
     if (!isSessionId(id)) throw new Error(`invalid session id ${id}`);
     const entry: Entry = { createdAt: this.entries.get(id)?.createdAt ?? now, lastSeen: now };
     if (group) entry.group = group;
     if (worktree) entry.worktree = worktree;
+    if (former) entry.formerWorktree = former;
     this.entries.set(id, entry);
+    this.holdersCache = undefined;
     this.save();
   }
 
   delete(id: string): boolean {
     if (!this.entries.delete(id)) return false;
+    this.holdersCache = undefined;
     this.save();
     return true;
   }
@@ -219,7 +283,16 @@ export class SessionMetaStore {
     if (!e || from === to || !isSessionId(to)) return false;
     this.entries.delete(from);
     this.entries.set(to, { ...e, lastSeen: now });
+    this.holdersCache = undefined;
     this.save();
+    return true;
+  }
+
+  /** A takeover that forked a run still open elsewhere: both sessions are part of the run, in the same checkout. */
+  copy(from: string, to: string, now: number = Date.now()): boolean {
+    const meta = this.get(from);
+    if (!meta || from === to || !isSessionId(to)) return false;
+    this.set(to, meta, now);
     return true;
   }
 
@@ -246,6 +319,7 @@ export class SessionMetaStore {
       dropped++;
       changed = true;
     }
+    if (dropped) this.holdersCache = undefined;
     if (this.entries.size > MAX_ENTRIES) {
       const victims = [...this.entries]
         .filter(([id, e]) => !opts.isListed(id) && !keep(e))
@@ -256,6 +330,7 @@ export class SessionMetaStore {
         dropped++;
         changed = true;
       }
+      this.holdersCache = undefined;
     }
     if (changed || this.writeFailed) this.save();
     return dropped;

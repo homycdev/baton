@@ -300,6 +300,9 @@ internal object NotificationResponses {
         val known = container.repository.approvals.value.firstOrNull { it.key == key }
             ?: SystemIntegration.notifier?.known(key)
         val sending = NotificationText.sendingText(req.decision, known?.approval?.kind ?: req.kind)
+        // Until the answer lands, the "Allowing…" notification stays: the pending list that arrives meanwhile (this
+        // answer may have started Baton) must not repost the request with Allow / Deny, nor alert again.
+        SystemIntegration.notifier?.beginAnswer(key)
         BatonNotifications.post(
             context, tag, BatonNotifications.ID_APPROVAL,
             if (known != null) BatonNotifications.approval(context, known, alert = false, sending = sending, note = req.message)

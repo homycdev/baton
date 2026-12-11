@@ -91,6 +91,7 @@ import com.homycdev.baton.ui.components.plural
 import com.homycdev.baton.ui.components.relativeTime
 import com.homycdev.baton.ui.components.relativeTimeLong
 import com.homycdev.baton.ui.screens.computer.projectNameOf
+import com.homycdev.baton.ui.screens.session.ConfirmTakeoverDialog
 import com.homycdev.baton.ui.theme.BatonCode
 import com.homycdev.baton.ui.theme.LocalBatonColors
 import kotlinx.coroutines.launch
@@ -124,6 +125,12 @@ internal fun quickActionsFor(entry: SessionEntry): List<SessionQuickAction> {
         if (entry.online && caps.rename) add(SessionQuickAction.Rename)
     }
 }
+
+/**
+ * Whether "Take over in Baton" asks first: a session observed in a terminal or another app keeps running there, and
+ * taking it over may fork a copy in the same folder (the session screen warns the same way). History resumes at once.
+ */
+internal fun takeoverNeedsConfirmation(entry: SessionEntry): Boolean = entry.session.control == Control.Observed
 
 internal fun SessionQuickAction.label(): String = when (this) {
     SessionQuickAction.Open -> "Open session"
@@ -537,8 +544,41 @@ internal fun rememberSessionQuickActions(
     val uiScope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
     var renameKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var takeoverKey by rememberSaveable { mutableStateOf<String?>(null) }
     val open by rememberUpdatedState(onOpenSession)
     val openFanOut by rememberUpdatedState(onOpenFanOut)
+
+    fun takeOver(e: SessionEntry) {
+        val name = sessionDisplayTitle(e.session)
+        launchRequest(
+            uiScope = uiScope,
+            snackbar = snackbar,
+            machineName = e.machineName,
+            request = { repo.takeover(e.machineId, e.session.id) },
+            // A session still open in a terminal continues in Baton as a copy (a new session).
+            success = { taken -> if (taken.id != e.session.id) "“$name” continues in Baton as a copy" else "“$name” now runs in Baton" },
+            actionLabel = "Open",
+            onAction = { taken -> open(e.machineId, taken.id) },
+        )
+    }
+
+    // Taking over a session that runs elsewhere gets the same warning as on the session screen (two agents could edit
+    // the same files); history sessions resume at once.
+    takeoverKey?.let { key ->
+        val target = sessions.firstOrNull { it.key == key }
+        if (target == null) {
+            SideEffect { takeoverKey = null }
+        } else {
+            ConfirmTakeoverDialog(
+                entry = target,
+                onDismiss = { takeoverKey = null },
+                onConfirm = {
+                    takeoverKey = null
+                    takeOver(target)
+                },
+            )
+        }
+    }
 
     renameKey?.let { key ->
         val target = sessions.firstOrNull { it.key == key }
@@ -580,15 +620,7 @@ internal fun rememberSessionQuickActions(
                     request = { repo.interrupt(e.machineId, s.id) },
                     success = { "Interrupted “$name”" },
                 )
-                SessionQuickAction.TakeOver -> launchRequest(
-                    uiScope = uiScope,
-                    snackbar = snackbar,
-                    machineName = e.machineName,
-                    request = { repo.takeover(e.machineId, s.id) },
-                    success = { "“$name” now runs in Baton" },
-                    actionLabel = "Open",
-                    onAction = { taken -> open(e.machineId, taken.id) },
-                )
+                SessionQuickAction.TakeOver -> if (takeoverNeedsConfirmation(e)) takeoverKey = e.key else takeOver(e)
                 SessionQuickAction.CopyResume -> s.resumeCommand?.takeIf { it.isNotBlank() }?.let { command ->
                     uiScope.launch {
                         clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Resume command", command)))

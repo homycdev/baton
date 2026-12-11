@@ -32,9 +32,53 @@ export interface TaskNotice {
   summary?: string;
 }
 
+/** The first `<name …>body</name>` element of a text. */
+interface Element {
+  /** What stands between the name and the `>` of the opening tag (its attributes, with their leading space). */
+  attrs: string;
+  /** Index of the opening `<`. */
+  start: number;
+  /** Where the body starts (just after the opening tag). */
+  bodyStart: number;
+  /** Where the body ends: the first `</name>` after the opening tag. */
+  bodyEnd: number;
+}
+
+/**
+ * The first `<name>` or `<name attrs>` that a `</name>` follows; its body runs to the first such closing tag (what
+ * `<name(?:\s[^>]*)?>([\s\S]*?)</name>` matches). Linear in the length of the text: that backtracking regex is
+ * quadratic when openers come without a closer, and these run over whole transcript lines (megabytes of pasted text
+ * or `!cat` output, say) on the bridge's only thread.
+ */
+function element(raw: string, name: string): Element | undefined {
+  const open = `<${name}`;
+  const close = `</${name}>`;
+  for (let at = 0; ; ) {
+    const start = raw.indexOf(open, at);
+    if (start < 0) return undefined;
+    const after = start + open.length;
+    const c = raw.charAt(after);
+    let bodyStart: number;
+    if (c === '>') {
+      bodyStart = after + 1;
+    } else if (c !== '' && /\s/.test(c)) {
+      const gt = raw.indexOf('>', after);
+      if (gt < 0) return undefined; // and no later opening tag ends either
+      bodyStart = gt + 1;
+    } else {
+      at = after; // another name that starts the same (`<namex`)
+      continue;
+    }
+    // Any later opening tag ends at or after this one, so without a closer here there is none for them either.
+    const bodyEnd = raw.indexOf(close, bodyStart);
+    if (bodyEnd < 0) return undefined;
+    return { attrs: raw.slice(after, bodyStart - 1), start, bodyStart, bodyEnd };
+  }
+}
+
 function tag(raw: string, name: string): string | undefined {
-  const m = new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`).exec(raw);
-  return m ? m[1] : undefined;
+  const el = element(raw, name);
+  return el ? raw.slice(el.bodyStart, el.bodyEnd) : undefined;
 }
 
 const SKIP_TAGS = /^<(system-reminder|local-command-caveat|command-message|user-prompt-submit-hook|session-start-hook)[\s>]/;
@@ -54,12 +98,17 @@ export function senderName(name: unknown): string {
  * starts a turn in a short explanation).
  */
 export function crossSessionMessage(raw: string, whole = true): { from: string; body: string } | undefined {
-  const re = whole
-    ? /^<cross-session-message(?:\s+from-name="([^"]*)")?[^>]*>([\s\S]*?)<\/cross-session-message>\s*$/
-    : /<cross-session-message(?:\s+from-name="([^"]*)")?[^>]*>([\s\S]*?)<\/cross-session-message>/;
-  const m = re.exec(whole ? raw.trim() : raw);
-  if (!m) return undefined;
-  return { from: senderName(m[1]), body: (m[2] ?? '').trim() };
+  const name = 'cross-session-message';
+  const close = `</${name}>`;
+  const t = whole ? raw.trim() : raw;
+  // whole: the envelope opens the text and its closing tag ends it.
+  if (whole && !t.endsWith(close)) return undefined;
+  const el = element(t, name);
+  if (!el || (whole && el.start !== 0)) return undefined;
+  const body = t.slice(el.bodyStart, whole ? t.length - close.length : el.bodyEnd);
+  // Claude Code writes other attributes (from, from-session, …) before from-name.
+  const from = /(?:^|\s)from-name="([^"]*)"/.exec(el.attrs)?.[1];
+  return { from: senderName(from), body: body.trim() };
 }
 
 /** The pieces of a `<task-notification>` (the text is the whole envelope), or undefined. */

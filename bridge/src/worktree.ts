@@ -227,7 +227,7 @@ export async function createWorktree(opts: { cwd: string; worktreesDir: string; 
     } catch (e) {
       // git removes a half-made checkout itself but keeps the branch that `-b` made first; neither existed before.
       if (await exists(wtPath)) await fs.rm(wtPath, { recursive: true, force: true }).catch(() => undefined);
-      await git(['worktree', 'prune'], repo).catch(() => undefined);
+      await forgetCheckout(repo, wtPath);
       if (await branchExists(repo, branch).catch(() => false)) await git(['branch', '-D', branch], repo).catch(() => undefined);
       if (missingGit(e)) throw noGit();
       throw new BatonError('internal', `Could not create a worktree: ${e instanceof Error ? e.message : String(e)}`);
@@ -279,28 +279,62 @@ export interface RemoveResult {
 }
 
 /**
+ * Make the repository forget the checkout that was at `target` (its folder is gone): git's own record of it,
+ * `<git dir>/worktrees/<id>`, found by the path that record points back at. Never `git worktree prune`, which
+ * would also drop the records of the user's own worktrees whose folders are missing right now (on a disk that
+ * is not mounted, say), and with them those checkouts' index and HEAD. Never throws.
+ */
+async function forgetCheckout(repo: string, target: string): Promise<void> {
+  try {
+    // git 2.21 and later do it themselves once the folder is gone (and say "not a working tree" when it never was one).
+    await git(['worktree', 'remove', '--force', target], repo);
+    return;
+  } catch (e) {
+    log.debug(`git worktree remove of the gone ${target} failed; looking for its record`, e instanceof Error ? e.message : e);
+  }
+  try {
+    const common = path.resolve(repo, (await git(['rev-parse', '--git-common-dir'], repo)).stdout.replace(/\r?\n$/, ''));
+    const records = path.join(common, 'worktrees');
+    const want = path.join(target, '.git');
+    for (const id of await fs.readdir(records)) {
+      const dir = path.join(records, id);
+      const pointsAt = await fs.readFile(path.join(dir, 'gitdir'), 'utf8').then(
+        (t) => t.trim(),
+        () => '',
+      );
+      if (!pointsAt || path.resolve(dir, pointsAt) !== want) continue;
+      const st = await fs.lstat(dir);
+      if (st.isDirectory() && !st.isSymbolicLink()) await fs.rm(dir, { recursive: true, force: true });
+    }
+  } catch (e) {
+    log.debug(`could not clear git's record of ${target}`, e instanceof Error ? e.message : e);
+  }
+}
+
+/**
  * Remove a run's worktree (`git worktree remove --force`, or deleting the folder when git cannot,
  * e.g. because the repository is gone) and, when asked, its `baton/` branch. Only folders directly
- * inside `worktreesDir` are ever touched; anything else throws.
+ * inside `worktreesDir` are ever touched; anything else throws. In the repository only this
+ * checkout's own record and branch change: other worktrees are left alone, missing or not.
  */
 export async function removeWorktree(wt: Worktree, opts: { worktreesDir: string; deleteBranch: boolean }): Promise<RemoveResult> {
   const { target, present } = await ownedWorktree(wt.path, opts.worktreesDir);
   const repo = (await isDir(wt.repoPath)) ? wt.repoPath : undefined;
   const run = async (): Promise<RemoveResult> => {
-    if (present) {
-      let removedByGit = false;
-      if (repo) {
-        try {
-          await git(['worktree', 'remove', '--force', target], repo, CHECKOUT_TIMEOUT_MS);
-          removedByGit = true;
-        } catch (e) {
-          log.debug(`git worktree remove failed for ${target}; deleting the folder`, e instanceof Error ? e.message : e);
-        }
+    let removedByGit = false;
+    if (repo && present) {
+      try {
+        await git(['worktree', 'remove', '--force', target], repo, CHECKOUT_TIMEOUT_MS);
+        removedByGit = true;
+      } catch (e) {
+        log.debug(`git worktree remove failed for ${target}; deleting the folder`, e instanceof Error ? e.message : e);
       }
-      // A run that was just stopped may still be finishing a write: retry briefly.
-      if (!removedByGit && (await exists(target))) await fs.rm(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     }
-    if (repo) await git(['worktree', 'prune'], repo).catch(() => undefined);
+    if (!removedByGit) {
+      // A run that was just stopped may still be finishing a write: retry briefly.
+      if (present && (await exists(target))) await fs.rm(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      if (repo) await forgetCheckout(repo, target);
+    }
     const result: RemoveResult = { removed: present, branchDeleted: false };
     if (!opts.deleteBranch) return result;
     if (!RUN_BRANCH_RE.test(wt.branch)) {

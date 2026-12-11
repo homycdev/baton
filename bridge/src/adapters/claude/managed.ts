@@ -123,6 +123,9 @@ export class ManagedSession {
   ultracode: boolean;
   /** When Baton last switched ultracode (a later marker in the transcript is newer news). */
   ultracodeSetAt: number | undefined;
+  /** The ultracode setting a change on its way to the CLI asks for (setUltracode), and that change's number. */
+  private ultracodeTarget: boolean | undefined;
+  private ultracodeSeq = 0;
   status: SessionStatus = 'idle';
   /** `dormant` until the first open (sessions taken over open lazily on the first message). */
   state: ManagedState = 'dormant';
@@ -334,7 +337,7 @@ export class ManagedSession {
       ...(this.model ? { model: this.model } : {}),
       ...(this.effortOption ? { effort: this.effortOption } : {}),
       // Session-scoped: passed again on every (re)start of the process.
-      ...(this.ultracode ? { settings: { ultracode: true } } : {}),
+      ...(this.ultracodeWanted ? { settings: { ultracode: true } } : {}),
     };
     const launch = this.launch;
     if (launch.kind === 'new') options.sessionId = this.nativeId;
@@ -518,10 +521,22 @@ export class ManagedSession {
 
   /** Multi-agent orchestration ("ultracode") on or off from the next turn on. */
   async setUltracode(enabled: boolean): Promise<void> {
-    await this.applyFlags({ ultracode: enabled }, enabled ? 'Ultracode could not be turned on' : 'Ultracode could not be turned off');
+    // Known at once: a process that reports in (or starts) while the change is on its way must not undo it.
+    const seq = ++this.ultracodeSeq;
+    this.ultracodeTarget = enabled;
+    try {
+      await this.applyFlags({ ultracode: enabled }, enabled ? 'Ultracode could not be turned on' : 'Ultracode could not be turned off');
+    } finally {
+      if (seq === this.ultracodeSeq) this.ultracodeTarget = undefined;
+    }
     this.ultracode = enabled;
     this.ultracodeSetAt = Date.now();
     this.host.changed(this);
+  }
+
+  /** Ultracode as the user wants it: a change still on its way, else the current setting. */
+  private get ultracodeWanted(): boolean {
+    return this.ultracodeTarget ?? this.ultracode;
   }
 
   /**
@@ -532,7 +547,7 @@ export class ManagedSession {
     proc.q.applyFlagSettings({ ultracode: true }).then(
       () => undefined,
       (e: unknown) => {
-        if (this.proc !== proc || !this.ultracode) return;
+        if (this.proc !== proc || !this.ultracodeWanted) return;
         this.ultracode = false;
         this.ultracodeSetAt = Date.now();
         this.notice('info', 'warning', `Ultracode is off · ${this.host.projectName(this.cwd)}`, `Claude Code could not turn it on: ${oneLine(errorMessage(e), 300)}`);
@@ -673,7 +688,7 @@ export class ManagedSession {
         // The level the next message runs at, after settings, caps and model support (newer CLIs).
         if (isEffort(m.effort)) this.effort = m.effort;
         else if (m.effort === null) this.effort = undefined;
-        if (this.ultracode && !proc.ultracodeChecked) {
+        if (this.ultracodeWanted && !proc.ultracodeChecked) {
           proc.ultracodeChecked = true;
           this.confirmUltracode(proc);
         }

@@ -67,10 +67,13 @@ function promptText(p: unknown): string | undefined {
 
 /** The sender and body of a cross-session note from its `peer` origin, else from its envelope. */
 function peerNote(origin: Record<string, unknown> | undefined, raw: string | undefined): UserTextClass | undefined {
-  const env = raw ? crossSessionMessage(raw, false) : undefined;
-  const body = text(origin?.body)?.trim() ?? env?.body;
+  const originBody = text(origin?.body)?.trim();
+  const originName = text(origin?.name);
+  // The envelope is read only for what the origin does not say.
+  const env = raw && (!originBody || !originName) ? crossSessionMessage(raw, false) : undefined;
+  const body = originBody ?? env?.body;
   if (!body) return undefined;
-  return nudgeClass(text(origin?.name) ? senderName(origin?.name) : (env?.from ?? senderName(undefined)), body);
+  return nudgeClass(originName ? senderName(originName) : (env?.from ?? senderName(undefined)), body);
 }
 
 /** Duplicate check key: the visible text with whitespace collapsed. */

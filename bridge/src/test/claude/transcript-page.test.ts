@@ -66,4 +66,34 @@ describe('mergeLive', () => {
     const live = [item('b', 'user', 'continue', 10 * 60_000)];
     assert.deepEqual(mergeLive(file, live).map((i) => i.id), ['a', 'b']);
   });
+
+  it('shows a message sent while Claude worked once, where Claude took it in minutes later', () => {
+    const sent = 100_000;
+    const file = [
+      item('prompt', 'user', 'run the tests', 0),
+      item('toolu_t', 'tool', '', 1_000),
+      item('q-cli', 'user', 'and update the changelog', sent + 180_000, { via: 'queued' }),
+      item('msg_C#0', 'assistant', 'Tests pass; changelog updated.', sent + 200_000),
+    ];
+    const live = [item('prompt', 'user', 'run the tests', 0), item('baton-uuid', 'user', 'and update the changelog', sent, { via: 'queued' })];
+    assert.deepEqual(mergeLive(file, live).map((i) => i.id), ['prompt', 'toolu_t', 'q-cli', 'msg_C#0']);
+  });
+
+  it('matches each recorded message to one sent message; one not taken in yet keeps its place in time', () => {
+    const file = [
+      item('p', 'user', 'go', 0),
+      item('toolu_a', 'tool', '', 10_000),
+      item('q1', 'user', 'continue', 400_000, { via: 'queued' }),
+      item('msg_D#0', 'assistant', 'Continuing.', 410_000),
+    ];
+    const live = [
+      item('l1', 'user', 'continue', 20_000, { via: 'queued' }),
+      // Sent a second time while Claude still worked: not in the file yet.
+      item('l2', 'user', 'continue ', 30_000, { via: 'queued' }),
+    ];
+    // The first copy is the one Claude took in; the second was sent before the file's later items, so it is not the newest.
+    assert.deepEqual(mergeLive(file, live).map((i) => i.id), ['p', 'toolu_a', 'l2', 'q1', 'msg_D#0']);
+    // A message newer than everything in the file is still appended.
+    assert.deepEqual(mergeLive(file, [item('l3', 'user', 'thanks', 500_000)]).map((i) => i.id), ['p', 'toolu_a', 'q1', 'msg_D#0', 'l3']);
+  });
 });

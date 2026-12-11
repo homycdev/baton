@@ -1,13 +1,10 @@
 package com.homycdev.baton.ui.screens.session
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -50,15 +47,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -82,43 +75,6 @@ import com.homycdev.baton.data.protocol.ModelOption
 internal fun ultracodeBrush(): Brush {
     val scheme = MaterialTheme.colorScheme
     return Brush.linearGradient(listOf(scheme.primary, scheme.tertiary))
-}
-
-/**
- * Horizontally scrolling row of setting chips; scrolls rather than squeezes at large font sizes.
- * Its edges fade while there is more to scroll to, so a cut-off chip reads as "more this way".
- */
-@Composable
-internal fun ChipRow(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    val scroll = rememberScrollState()
-    val fadeStart by animateFloatAsState(if (scroll.canScrollBackward) 1f else 0f, label = "chipFadeStart")
-    val fadeEnd by animateFloatAsState(if (scroll.canScrollForward) 1f else 0f, label = "chipFadeEnd")
-    Row(
-        modifier = modifier
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-            .drawWithContent {
-                drawContent()
-                val edge = 28.dp.toPx().coerceAtMost(size.width / 3f)
-                if (fadeStart > 0f) {
-                    drawRect(
-                        brush = Brush.horizontalGradient(listOf(Color.Black.copy(alpha = 1f - fadeStart), Color.Black), startX = 0f, endX = edge),
-                        size = Size(edge, size.height),
-                        blendMode = BlendMode.DstIn,
-                    )
-                }
-                if (fadeEnd > 0f) {
-                    drawRect(
-                        brush = Brush.horizontalGradient(listOf(Color.Black, Color.Black.copy(alpha = 1f - fadeEnd)), startX = size.width - edge, endX = size.width),
-                        topLeft = Offset(size.width - edge, 0f),
-                        size = Size(edge, size.height),
-                        blendMode = BlendMode.DstIn,
-                    )
-                }
-            }
-            .horizontalScroll(scroll),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-    ) { content() }
 }
 
 @Composable
@@ -370,6 +326,8 @@ internal fun EffortSheet(
     defaultEffort: String?,
     onDismiss: () -> Unit,
     onPick: (String) -> Unit,
+    /** For a new session of an agent without a default level: a first row that sends no effort (the agent decides). */
+    onPickAgentDefault: (() -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     val sheetState = rememberBottomSheetState(
@@ -413,6 +371,44 @@ internal fun EffortSheet(
                 Text("Deeper", style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
             }
             Spacer(Modifier.height(8.dp))
+            if (onPickAgentDefault != null) {
+                val selected = currentIndex < 0
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(role = Role.RadioButton, onClick = onPickAgentDefault)
+                        .semantics { this.selected = selected }
+                        .heightIn(min = 64.dp)
+                        .padding(horizontal = 24.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier
+                            .size(40.dp)
+                            .background(if (selected) scheme.primaryContainer else scheme.surfaceContainerHighest, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        EffortGlyph(-1, efforts.size, Modifier.size(18.dp), color = if (selected) scheme.onPrimaryContainer else scheme.onSurfaceVariant)
+                    }
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Default",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else null,
+                        )
+                        Text(
+                            text = "${agent.displayName} decides how hard to think",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
+                    if (selected) {
+                        Spacer(Modifier.width(12.dp))
+                        Icon(Icons.Rounded.Check, contentDescription = "Current effort", tint = scheme.primary)
+                    }
+                }
+            }
             efforts.forEachIndexed { index, effort ->
                 val selected = index == currentIndex
                 Row(

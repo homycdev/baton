@@ -19,21 +19,21 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.AltRoute
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Commit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FrontHand
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.HourglassTop
-import androidx.compose.material.icons.rounded.Commit
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -50,6 +50,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.homycdev.baton.data.protocol.ApprovalKind
 import com.homycdev.baton.data.protocol.Control
 import com.homycdev.baton.data.protocol.Origin
 import com.homycdev.baton.data.protocol.SessionStatus
@@ -70,7 +71,8 @@ private enum class StripKind { Offline, Stopping, Approval, Running, Waiting, Er
 internal fun SessionStatusStrip(
     entry: SessionEntry,
     toolsInTurn: Int,
-    pendingApprovals: Int,
+    /** The kinds of the session's pending requests (docked below), oldest first. */
+    pendingKinds: List<ApprovalKind>,
     stopping: Boolean,
     modifier: Modifier = Modifier,
     onOpenFanOut: ((groupId: String) -> Unit)? = null,
@@ -80,6 +82,7 @@ internal fun SessionStatusStrip(
     val baton = LocalBatonColors.current
     val scheme = MaterialTheme.colorScheme
     val running = session.status == SessionStatus.Running
+    val pendingApprovals = pendingKinds.size
     val kind = when {
         !entry.online -> StripKind.Offline
         stopping && running -> StripKind.Stopping
@@ -106,7 +109,7 @@ internal fun SessionStatusStrip(
     val meta = when (kind) {
         StripKind.Offline -> "Showing last known state"
         StripKind.Stopping -> "Asking the agent to stop"
-        StripKind.Approval -> if (pendingApprovals == 1) "Approval waiting below" else "$pendingApprovals approvals waiting below"
+        StripKind.Approval -> SessionText.pendingBelow(pendingKinds)
         StripKind.Running -> listOfNotNull(
             turnStart?.let { formatDuration((now - it).coerceAtLeast(0)) },
             toolsInTurn.takeIf { it > 0 }?.let { if (it == 1) "1 tool" else "$it tools" },

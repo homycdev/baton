@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.LinkOff
@@ -46,6 +47,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -118,6 +120,8 @@ internal fun ComputerCard(
     onPair: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Changes (pull to refresh) when the dropdown should take the live order of the chats again. */
+    orderGeneration: Int = 0,
 ) {
     val machine = summary.machine
     val scheme = MaterialTheme.colorScheme
@@ -165,6 +169,7 @@ internal fun ComputerCard(
                         summary = summary,
                         expanded = expanded,
                         now = now,
+                        orderGeneration = orderGeneration,
                         onToggle = onToggle,
                         onOpen = onOpen,
                         onOpenSession = onOpenSession,
@@ -228,7 +233,7 @@ private fun ComputerHeader(
 private fun ActivityLine(summary: ComputerSummary, lastActive: String?, modifier: Modifier = Modifier) {
     val colors = LocalBatonColors.current
     val scheme = MaterialTheme.colorScheme
-    val live = summary.machine.online && (summary.working > 0 || summary.needsYou > 0)
+    val live = summary.machine.online && (summary.working > 0 || summary.needsYou > 0 || summary.fresh > 0)
     if (live) {
         FlowRow(
             modifier,
@@ -247,6 +252,13 @@ private fun ActivityLine(summary: ComputerSummary, lastActive: String?, modifier
                     text = if (summary.needsYou == 1) "1 needs you" else "${summary.needsYou} need you",
                     tint = colors.waiting,
                     glyph = { Icon(Icons.Rounded.PriorityHigh, null, Modifier.size(14.dp), tint = colors.waiting) },
+                )
+            }
+            if (summary.fresh > 0) {
+                CountPill(
+                    text = "${summary.fresh} new",
+                    tint = colors.idle,
+                    glyph = { Icon(Icons.Rounded.Check, null, Modifier.size(14.dp), tint = colors.idle) },
                 )
             }
         }
@@ -339,6 +351,7 @@ private fun RecentChats(
     summary: ComputerSummary,
     expanded: Boolean,
     now: Long,
+    orderGeneration: Int,
     onToggle: () -> Unit,
     onOpen: () -> Unit,
     onOpenSession: (SessionEntry) -> Unit,
@@ -347,7 +360,11 @@ private fun RecentChats(
     val scheme = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
     val inner = innerSurface()
-    val rows = summary.recent
+    // Rows on screen keep their places while their chats stream, work and finish, so a tap never lands on a chat that
+    // just moved under the finger. The live order comes back when the dropdown opens again, the card comes back on
+    // screen, or on pull to refresh.
+    val order = remember(orderGeneration, expanded) { RowOrder() }
+    val rows = order.arrange(summary.recent)
     val count = rows.size + 2 // bar + rows + "All chats"
     val progress by animateFloatAsState(
         targetValue = if (expanded) 1f else 0f,
@@ -418,14 +435,17 @@ private fun RecentChats(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 rows.forEachIndexed { i, e ->
-                    ChatRow(
-                        entry = e,
-                        now = now,
-                        shape = groupedItemShape(i + 1, count),
-                        containerColor = inner,
-                        onOpen = { onOpenSession(e) },
-                        onAction = { onSessionAction(e, it) },
-                    )
+                    // Keyed: a press stays with its chat even if the rows change meanwhile.
+                    key(e.key) {
+                        ChatRow(
+                            entry = e,
+                            now = now,
+                            shape = groupedItemShape(i + 1, count),
+                            containerColor = inner,
+                            onOpen = { onOpenSession(e) },
+                            onAction = { onSessionAction(e, it) },
+                        )
+                    }
                 }
                 AllChatsRow(
                     label = allChatsLabel(summary),
@@ -435,6 +455,14 @@ private fun RecentChats(
             }
         }
     }
+}
+
+/** The dropdown's row order while it is shown ([stableRecentChats]); one per showing of the dropdown. */
+private class RowOrder {
+    private var keys: List<String> = emptyList()
+
+    fun arrange(fresh: List<SessionEntry>): List<SessionEntry> =
+        stableRecentChats(keys, fresh).also { rows -> keys = rows.map { it.key } }
 }
 
 /** Rows inside a card: a step above the card in dark theme, crisp white in light theme. */

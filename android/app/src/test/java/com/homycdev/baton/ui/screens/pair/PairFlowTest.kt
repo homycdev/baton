@@ -66,6 +66,33 @@ class PairFlowTest {
     }
 
     @Test
+    fun aLinkNamingAPairedComputerSaysSoBeforePairing() {
+        // Same certificate: pairing again updates the computer in place.
+        val same = FakeRepo(Result.success(paired), known = paired.copy(name = "My Studio"))
+        val flowSame = PairFlow(same, FakeSettings(AppSettings()), CoroutineScope(Dispatchers.Unconfined))
+        flowSame.review(link, external = true)
+        assertEquals(KnownComputer("My Studio", sameCertificate = true), (flowSame.phase.value as PairPhase.ReviewLink).known)
+
+        // Another certificate under the same id (a link from someone else can name any computer): flagged, and the
+        // repository refuses it before the code is sent.
+        val other = FakeRepo(
+            Result.failure(BatonException(BatonException.ALREADY_PAIRED, "Studio is already paired")),
+            known = paired.copy(fingerprint = "CD".repeat(32)),
+        )
+        val flowOther = PairFlow(other, FakeSettings(AppSettings()), CoroutineScope(Dispatchers.Unconfined))
+        flowOther.review(link, external = true)
+        assertEquals(KnownComputer("Studio", sameCertificate = false), (flowOther.phase.value as PairPhase.ReviewLink).known)
+        flowOther.confirmLink()
+        assertEquals(PairProblemKind.AlreadyPaired, (flowOther.phase.value as PairPhase.Failed).problem.kind)
+
+        // A computer this phone doesn't know.
+        val fresh = FakeRepo(Result.success(paired))
+        val flowFresh = PairFlow(fresh, FakeSettings(AppSettings()), CoroutineScope(Dispatchers.Unconfined))
+        flowFresh.review(link, external = true)
+        assertEquals(null, (flowFresh.phase.value as PairPhase.ReviewLink).known)
+    }
+
+    @Test
     fun cancellingAReviewSendsNothing() {
         val repo = FakeRepo(Result.success(paired))
         val flow = PairFlow(repo, FakeSettings(AppSettings(demoMode = true)), CoroutineScope(Dispatchers.Unconfined))
@@ -90,12 +117,17 @@ class PairFlowTest {
 
     // ------------------------------------------------------------------------------- fakes
 
-    private class FakeRepo(private val result: Result<PairedMachine>) : BatonRepository by unsupported() {
+    private class FakeRepo(
+        private val result: Result<PairedMachine>,
+        private val known: PairedMachine? = null,
+    ) : BatonRepository by unsupported() {
         var pairCalls = 0
         override suspend fun pair(link: PairingLink): Result<PairedMachine> {
             pairCalls++
             return result
         }
+
+        override fun pairedComputer(machineId: String): PairedMachine? = known?.takeIf { it.id == machineId }
     }
 
     private class FakeSettings(initial: AppSettings) : AppSettingsStore {

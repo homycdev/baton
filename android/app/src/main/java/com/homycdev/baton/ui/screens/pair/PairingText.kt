@@ -1,6 +1,7 @@
 package com.homycdev.baton.ui.screens.pair
 
 import com.homycdev.baton.data.repo.BatonException
+import com.homycdev.baton.data.repo.alreadyPairedMessage
 import com.homycdev.baton.ui.screens.machines.BridgeSetup
 import com.homycdev.baton.ui.screens.machines.routeLabel
 import java.net.ConnectException
@@ -87,7 +88,9 @@ internal fun fingerprintBlocks(fingerprint: String): List<String> =
 internal fun fingerprintSpoken(fingerprint: String): String =
     fingerprintBlocks(fingerprint).joinToString(", ") { block -> block.toList().joinToString(" ") }
 
-internal enum class PairProblemKind { Expired, WrongCode, RateLimited, Unreachable, UnknownHost, Timeout, Identity, InvalidLink, PhoneOffline, Unknown }
+internal enum class PairProblemKind {
+    Expired, WrongCode, RateLimited, Unreachable, UnknownHost, Timeout, Identity, AlreadyPaired, InvalidLink, PhoneOffline, Unknown,
+}
 
 /** A pairing failure explained for people: what happened, what to do, and a command if it helps. */
 internal data class PairProblem(
@@ -201,6 +204,11 @@ private fun describePairingErrorOnline(error: Throwable, host: String?): PairPro
         code == "rate_limited" -> rateLimited.copy(body = message ?: rateLimited.body)
         code == "invalid_code" || code == "unauthorized" -> wrongCode
         code == "fingerprint_mismatch" -> identity
+        code == BatonException.ALREADY_PAIRED -> PairProblem(
+            kind = PairProblemKind.AlreadyPaired,
+            title = "Already paired with another certificate",
+            body = message ?: "This computer is already paired with a different certificate. Forget it in Baton first, then pair again.",
+        )
         code == "tls" -> secureFailed
         code == "unreachable" -> when {
             chain.any { it is UnknownHostException } || has("couldn't find", "unknown host", "unable to resolve") ->
@@ -252,4 +260,15 @@ internal fun linkSourceNote(external: Boolean): String = if (external) {
         "pairing code on your own computer, and its fingerprint matches."
 } else {
     "Check that the fingerprint matches the one your computer shows before you pair."
+}
+
+/**
+ * What the review of a pairing link says when the link names a computer this phone already paired: pairing again
+ * updates it, or, with another certificate, why Baton won't pair (see [alreadyPairedMessage]).
+ */
+internal fun knownComputerNote(known: KnownComputer): String = if (known.sameCertificate) {
+    "This phone already pairs with this computer, as ${known.name}. Pairing again keeps its name and history and " +
+        "updates its addresses."
+} else {
+    alreadyPairedMessage(known.name)
 }

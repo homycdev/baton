@@ -185,9 +185,13 @@ class ComputerModelTest {
             chat("codexIdle", cwd = "/w/gamma", agent = Agent.Codex),
         )
         val approvals = setOf("m1/approval")
+        // "Needs you" is what an agent waits on: a request or a waiting session. A finished turn is new, not "needs you".
         val needsYou = groups(sessions, ChatFilter.NeedsYou, approvals = approvals)
-        assertEquals(setOf("approval", "waiting", "unreadDone"), needsYou.flatMap { g -> g.sessions.map { it.session.id } }.toSet())
+        assertEquals(setOf("approval", "waiting"), needsYou.flatMap { g -> g.sessions.map { it.session.id } }.toSet())
         assertEquals(2, needsYou.first { it.name == "alpha" }.needsYou)
+        val all = groups(sessions, approvals = approvals)
+        assertEquals(1, all.first { it.name == "beta" }.fresh)
+        assertEquals(0, all.first { it.name == "beta" }.needsYou)
 
         val working = groups(sessions, ChatFilter.Working, approvals = approvals)
         assertEquals(listOf("approval", "unreadRunning"), working.flatMap { g -> g.sessions.map { it.session.id } }.sorted())
@@ -196,8 +200,8 @@ class ComputerModelTest {
         assertEquals(setOf("waiting", "codexIdle"), codex.flatMap { g -> g.sessions.map { it.session.id } }.toSet())
 
         val counts = chatCounts(sessions, approvals)
-        assertEquals(ChatCounts(all = 6, needsYou = 3, working = 2, claude = 4, codex = 2), counts)
-        assertEquals(3, counts[ChatFilter.NeedsYou])
+        assertEquals(ChatCounts(all = 6, needsYou = 2, working = 2, claude = 4, codex = 2), counts)
+        assertEquals(2, counts[ChatFilter.NeedsYou])
         assertEquals(6, counts[ChatFilter.All])
     }
 
@@ -229,6 +233,9 @@ class ComputerModelTest {
         assertEquals("3 chats · 1 working · 1 needs you", projectSummary(group))
         val single = groups(listOf(chat("only"))).single()
         assertEquals("1 chat", projectSummary(single))
+        // A turn that finished while you were away is new, not "needs you" (it used to read "1 chat · 1 needs you").
+        val ready = groups(listOf(chat("done", unread = true))).single()
+        assertEquals("1 chat · 1 new", projectSummary(ready))
     }
 
     @Test

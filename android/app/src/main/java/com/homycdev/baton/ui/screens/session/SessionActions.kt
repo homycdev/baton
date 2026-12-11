@@ -8,6 +8,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import com.homycdev.baton.AppContainer
@@ -18,6 +19,7 @@ import com.homycdev.baton.data.repo.ApprovalEntry
 import com.homycdev.baton.data.repo.BatonException
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.security.SecureConfirm
+import com.homycdev.baton.ui.InFlightRequests
 import com.homycdev.baton.ui.components.respondToApproval
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -59,8 +61,11 @@ internal class SessionActions(
 
     var stopping by mutableStateOf(false)
         private set
-    var takingOver by mutableStateOf(false)
-        private set
+
+    /** Take over / Resume is on its way; also after the screen was recreated meanwhile (see [deliverTakeovers]). */
+    val takingOver: Boolean get() = Takeovers.isRunning(takeoverKey)
+
+    private val takeoverKey = "$machineId/$sessionId"
     var busyApprovals by mutableStateOf(emptySet<String>())
         private set
     var ultracodeBusy by mutableStateOf(false)
@@ -267,22 +272,45 @@ internal class SessionActions(
         )
     }
 
-    /** Take over an observed session or resume a history one (may fork into a new session id). */
+    /**
+     * Take over an observed session or resume a history one (may fork into a new session id). Runs in
+     * [sessionRequestScope] and reports through [deliverTakeovers], so a fork made while the screen is recreated
+     * (rotation, a theme or font change) still opens.
+     */
     fun takeover() {
-        if (takingOver) return
-        takingOver = true
+        if (!Takeovers.begin(takeoverKey)) return
         haptics.play(HapticSignature.Press)
-        scope.launch {
-            val result = repository.takeover(machineId, sessionId)
-            takingOver = false
-            result
-                .onSuccess { session ->
+        val key = takeoverKey
+        sessionRequestScope.launch {
+            var outcome: Result<String> = Result.failure(IllegalStateException("Couldn't take over the session."))
+            try {
+                outcome = repository.takeover(machineId, sessionId).map { it.id }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                outcome = Result.failure(e)
+            } finally {
+                Takeovers.finish(key, TakeoverOutcome(outcome))
+            }
+        }
+    }
+
+    /** Shows the outcome of Take over / Resume, also one that arrived while the screen was recreated. Run while shown. */
+    suspend fun deliverTakeovers() {
+        snapshotFlow { Takeovers.outcome(takeoverKey) }.collect {
+            val outcome = Takeovers.claim(takeoverKey) ?: return@collect
+            Takeovers.clear(takeoverKey)
+            outcome.result
+                .onSuccess { id ->
                     haptics.play(HapticSignature.Spark)
-                    if (session.id != sessionId) openSession(machineId, session.id) else message("You're in control now")
+                    if (id != sessionId) openSession(machineId, id) else message("You're in control now")
                 }
                 .onFailure(::fail)
         }
     }
+
+    /** The screen left for good: an outcome that still arrives has nobody to show it to. */
+    fun forgetTakeover() = Takeovers.clear(takeoverKey)
 
     fun copy(text: String, label: String, confirmation: String) {
         scope.launch {
@@ -337,3 +365,9 @@ internal class SessionActions(
         if (kept.size != busyApprovals.size) busyApprovals = kept
     }
 }
+
+/** How Take over / Resume ended: the id of the session in control now (the fork, or the same one), or why not. */
+internal class TakeoverOutcome(val result: Result<String>)
+
+/** Take over / Resume requests in flight, per session ("machineId/sessionId"); see [SessionActions.takeover]. */
+internal val Takeovers = InFlightRequests<TakeoverOutcome>()

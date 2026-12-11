@@ -8,6 +8,7 @@ import com.homycdev.baton.data.repo.ApprovalEntry
 import com.homycdev.baton.data.repo.LinkState
 import com.homycdev.baton.data.repo.MachineState
 import com.homycdev.baton.data.repo.SessionEntry
+import com.homycdev.baton.ui.screens.computer.isNewResult
 import com.homycdev.baton.ui.screens.computer.needsYou
 
 /*
@@ -69,8 +70,10 @@ internal data class ComputerSummary(
     /** Every chat on this computer (including those under "Needs you"). */
     val total: Int,
     val working: Int,
-    /** Chats with a pending approval, waiting, or with an unread finished turn. */
+    /** Chats with a pending request or waiting for an answer: an agent can't go on without the user. */
     val needsYou: Int,
+    /** Chats with a new result: a turn that finished or failed since the user last looked. */
+    val fresh: Int = 0,
     /** Up to [RecentChatsLimit] chats: working and waiting first, then the most recently active. */
     val recent: List<SessionEntry>,
     /** Newest activity on this computer (epoch ms), null without chats. */
@@ -101,11 +104,18 @@ internal data class HomeModel(
     val onlineMachines: Int,
     val connectingMachines: Int,
     val offlineMachines: Int,
-    /** Finished fan-outs waiting for the user to keep a run (cards in "Needs you"). */
+    /** Finished fan-outs waiting for the user to keep a run (cards in "New results"). */
     val fanOutsAwaiting: Int = 0,
 ) {
-    val needsYou: Int get() = approvals.size + waiting.size + unread.size + fanOutsAwaiting
+    /**
+     * What needs the user for an agent to go on: every pending request plus every session waiting for an answer the
+     * phone can't give. The same number as the Sessions badge, the shade and the Quick Settings tile.
+     */
+    val needsYou: Int get() = approvals.size + waiting.size
     val hasNeedsYou: Boolean get() = needsYou > 0
+
+    /** New results to look at, nothing to answer: unread finished or failed turns and finished fan-outs. */
+    val fresh: Int get() = unread.size + fanOutsAwaiting
 
     companion object {
         val Empty = HomeModel(emptyList(), emptyList(), emptyList(), emptyList(), 0, 0, 0, 0, 0)
@@ -135,6 +145,62 @@ internal fun recentChats(sessions: List<SessionEntry>, limit: Int = RecentChatsL
                 .thenBy { it.session.id },
         )
         .take(limit)
+
+/**
+ * The rows a computer card's dropdown shows, in a stable order: rows already on screen ([shown], their keys in order)
+ * keep their places while their chats work, wait or finish, so a row never moves under a finger; chats new to the list
+ * ([fresh] is the live order) join at the end, and chats that left it go. The full order comes back when the card is
+ * shown again (it starts with an empty [shown]).
+ */
+internal fun stableRecentChats(shown: List<String>, fresh: List<SessionEntry>): List<SessionEntry> {
+    if (shown.isEmpty()) return fresh
+    val byKey = fresh.associateBy { it.key }
+    val kept = shown.mapNotNull { byKey[it] }
+    val keptKeys = kept.mapTo(HashSet()) { it.key }
+    return kept + fresh.filter { it.key !in keptKeys }
+}
+
+/** One item of Home's "Needs you": a request (as a full card or a compact row) or a session waiting elsewhere. */
+internal sealed interface NeedsItem {
+    val key: String
+
+    data class Request(val entry: ApprovalEntry, val full: Boolean) : NeedsItem {
+        override val key: String get() = "a:" + entry.key
+    }
+
+    data class Waiting(val entry: SessionEntry) : NeedsItem {
+        override val key: String get() = "s:" + entry.key
+    }
+}
+
+/** How many requests "Needs you" shows as full, answerable cards; the others are compact rows that open the session. */
+internal const val HomeFullRequests = 2
+
+/** How many items Home's "Needs you" and "New results" show before "Show all · N more". */
+internal const val HomeSectionPreview = 3
+
+/** The first [limit] of [items] unless [showAll], and how many are left out. */
+internal fun <T> sectionPreview(items: List<T>, showAll: Boolean, limit: Int = HomeSectionPreview): Pair<List<T>, Int> =
+    if (showAll || items.size <= limit) items to 0 else items.take(limit) to items.size - limit
+
+/** "Show all · 4 more", or "Show fewer" once everything is shown. */
+internal fun showAllLabel(hidden: Int): String = if (hidden > 0) "Show all · $hidden more" else "Show fewer"
+
+/**
+ * What Home's "Needs you" shows: requests (the [fullCards] most urgent as full cards, the rest as rows), then the
+ * sessions waiting elsewhere; at most [limit] items unless [showAll]. The second value is how many are left out, so the
+ * computers and their recent chats stay within reach however much waits.
+ */
+internal fun needsYouItems(
+    model: HomeModel,
+    showAll: Boolean,
+    fullCards: Int = HomeFullRequests,
+    limit: Int = HomeSectionPreview,
+): Pair<List<NeedsItem>, Int> {
+    val all = model.approvals.mapIndexed { i, e -> NeedsItem.Request(e, full = i < fullCards) } +
+        model.waiting.map { NeedsItem.Waiting(it) }
+    return sectionPreview(all, showAll, limit)
+}
 
 /**
  * [fanOutsAwaiting] finished fan-outs wait for a choice. Runs of fan-outs shown on Home ([fanOutSessionKeys]) stay out
@@ -182,6 +248,7 @@ internal fun buildHomeModel(
                 working = all.count { it.online && it.session.status == SessionStatus.Running },
                 // Chats that need the user, by the same rule as the computer screen's "Needs you" chip.
                 needsYou = all.count { it.needsYou(approvalSessions) },
+                fresh = all.count { it.isNewResult(approvalSessions) },
                 recent = recentChats(all),
                 lastActivity = all.maxOfOrNull { it.session.updatedAt },
                 agentsInUse = Agent.entries.filter { agent -> all.any { it.session.agent == agent } },
@@ -202,12 +269,13 @@ internal fun buildHomeModel(
     )
 }
 
-/** "2 working · 1 needs you", "All quiet", "All computers offline", ... */
+/** "2 working · 1 needs you · 3 new", "All quiet", "All computers offline", ... */
 internal fun homeSubtitle(model: HomeModel): String {
     if (model.machineCount == 0) return "No computers yet"
     val parts = buildList {
         if (model.working > 0) add("${model.working} working")
         if (model.needsYou > 0) add(if (model.needsYou == 1) "1 needs you" else "${model.needsYou} need you")
+        if (model.fresh > 0) add("${model.fresh} new")
         if (model.offlineMachines > 0 && model.onlineMachines > 0) add("${model.offlineMachines} offline")
     }
     return when {
@@ -226,6 +294,7 @@ internal fun computerActivity(summary: ComputerSummary, lastActive: String?): St
     val live = buildList {
         if (summary.working > 0) add("${summary.working} working")
         if (summary.needsYou > 0) add(if (summary.needsYou == 1) "1 needs you" else "${summary.needsYou} need you")
+        if (summary.fresh > 0) add("${summary.fresh} new")
     }
     if (live.isNotEmpty() && summary.machine.online) return live.joinToString(" · ")
     return buildList {

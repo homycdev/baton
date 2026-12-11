@@ -20,7 +20,6 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AssistChip
@@ -49,9 +48,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.homycdev.baton.data.protocol.Agent
 import com.homycdev.baton.data.protocol.AgentInfo
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
+import com.homycdev.baton.ui.screens.session.EffortGlyph
+import com.homycdev.baton.ui.screens.session.EffortSheet
+import com.homycdev.baton.ui.screens.session.SessionText
 
 /**
  * An agent's run settings as chips (model, effort, permissions) that each open a menu, plus the Ultracode switch with
@@ -60,6 +63,7 @@ import com.homycdev.baton.haptics.LocalHaptics
  */
 @Composable
 internal fun AgentOptions(
+    agent: Agent,
     info: AgentInfo?,
     options: RunOptions,
     enabled: Boolean,
@@ -97,15 +101,13 @@ internal fun AgentOptions(
                 )
             }
             if (efforts.isNotEmpty()) {
-                val current = currentChoice(efforts, effectiveEffort(options.effort, info) ?: options.effort)
-                OptionMenuChip(
-                    kind = "Effort",
-                    icon = Icons.Rounded.Psychology,
-                    value = current?.id?.let(::effortPhrase) ?: "Default effort",
-                    choices = efforts,
-                    current = current,
+                // The same control as the composer's (DESIGN §10): rising bars, "How hard should Claude think?".
+                EffortOptionChip(
+                    agent = agent,
+                    info = info,
+                    chosen = options.effort,
                     enabled = enabled,
-                    onPick = { onEffort(it.id) },
+                    onPick = onEffort,
                 )
             }
             if (modes.isNotEmpty()) {
@@ -148,6 +150,61 @@ internal fun AgentOptions(
                 container = scheme.surfaceContainerHigh,
             )
         }
+    }
+}
+
+/**
+ * Effort as in the session's composer: a chip with rising bars (more bars, more effort) that opens the same "How hard
+ * should Claude think?" sheet, with the same words for each level. An agent without a default effort also offers
+ * "Let Claude decide" (no effort sent).
+ */
+@Composable
+private fun EffortOptionChip(agent: Agent, info: AgentInfo?, chosen: String?, enabled: Boolean, onPick: (String?) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val haptics = LocalHaptics.current
+    val efforts = info?.efforts.orEmpty()
+    val defaultEffort = info?.defaultEffort?.takeIf { it in efforts }
+    val current = effectiveEffort(chosen, info)
+    var open by remember { mutableStateOf(false) }
+    val label = current?.let(SessionText::effortLabel) ?: "Default"
+    AssistChip(
+        onClick = {
+            haptics.play(HapticSignature.Tick)
+            open = true
+        },
+        enabled = enabled,
+        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        leadingIcon = {
+            EffortGlyph(
+                level = SessionText.effortIndex(efforts, current),
+                count = efforts.size,
+                modifier = Modifier.size(AssistChipDefaults.IconSize),
+                color = scheme.primary,
+            )
+        },
+        trailingIcon = { Icon(Icons.Rounded.ArrowDropDown, contentDescription = null, modifier = Modifier.size(AssistChipDefaults.IconSize)) },
+        modifier = Modifier.semantics { contentDescription = "Effort: $label" },
+    )
+    if (open) {
+        EffortSheet(
+            agent = agent,
+            efforts = efforts,
+            current = current,
+            defaultEffort = defaultEffort,
+            onDismiss = { open = false },
+            onPick = { effort ->
+                open = false
+                onPick(effort)
+            },
+            onPickAgentDefault = if (defaultEffort == null) {
+                {
+                    open = false
+                    onPick(null)
+                }
+            } else {
+                null
+            },
+        )
     }
 }
 

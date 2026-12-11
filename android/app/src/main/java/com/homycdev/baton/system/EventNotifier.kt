@@ -74,6 +74,9 @@ internal class EventNotifier(
 
     private val tracked = LinkedHashMap<String, Tracked>()
 
+    /** Requests being answered from their notification right now ("Allowing…"): never reposted or re-alerted meanwhile. */
+    private val answering = HashSet<String>()
+
     /**
      * Requests that just left the pending list, kept briefly: the list often updates before the
      * `approval.resolved` event that says how the request ended, and the Inbox wants its details.
@@ -95,6 +98,9 @@ internal class EventNotifier(
 
     /** Computer names last seen, to follow renames in the decision log. */
     private var machineNames: Map<String, String> = emptyMap()
+
+    /** Computers that revoked this phone in this run (what Baton kept from them was deleted). */
+    private val revoked = HashSet<String>()
 
     private val settings: AppSettings get() = container.settings.settings.value
     private val visible: Boolean get() = ForegroundState.appVisible.value
@@ -152,8 +158,17 @@ internal class EventNotifier(
     /** Last known details of a request (for the "Allowing…" state after a cold start). */
     fun known(key: String): ApprovalEntry? = tracked[key]?.entry
 
+    /**
+     * An answer from the request's notification is on its way (its notification says "Allowing…"): keep it as it is
+     * until [onAnswered] or [restore].
+     */
+    fun beginAnswer(key: String) {
+        answering += key
+    }
+
     /** Reposts a still-pending request silently (after a failed answer). */
     fun restore(key: String): Boolean {
+        answering -= key
         val t = tracked[key] ?: return false
         if (!t.listed || !settings.notifyApprovals) return false
         post(t, alert = false)
@@ -181,6 +196,11 @@ internal class EventNotifier(
             is RepoEvent.NoticeReceived -> onNotice(event)
             is RepoEvent.LinkChanged -> onLinkChanged(event)
             is RepoEvent.MachineForgotten -> onMachineForgotten(event.machineId)
+            // Revoked on the computer: its answered requests go with its chats and notices.
+            is RepoEvent.MachineDataDeleted -> {
+                DecisionLog.forgetMachine(event.machineId)
+                revoked += event.machineId
+            }
             is RepoEvent.StreamingTick, is RepoEvent.SessionStatusChanged -> Unit
         }
     }
@@ -210,7 +230,7 @@ internal class EventNotifier(
     }
 
     private fun onApprovalRequested(entry: ApprovalEntry) {
-        val t = tracked.getOrPut(entry.key) { Tracked(entry, System.currentTimeMillis()) }
+        val t = tracked.getOrPut(entry.key) { track(entry, System.currentTimeMillis(), BatonNotifications.shadeApprovals(context)) }
         t.entry = entry
         if (t.posted) return // the pending-list reconcile already showed it
         if (ForegroundState.isWatching(entry.machineId, entry.approval.sessionId)) {
@@ -229,8 +249,12 @@ internal class EventNotifier(
     private fun reconcile() {
         tracked.filter { (key, t) -> t.listed && key !in pendingKeys && leftForGood(t) }.keys.toList().forEach(::forget)
         val now = System.currentTimeMillis()
+        var shade: Map<String, ShadeApproval>? = null
         for (e in pending) {
-            val t = tracked.getOrPut(e.key) { Tracked(e, now).also { it.seenInApp = visible } }
+            val t = tracked.getOrPut(e.key) {
+                val inShade = shade ?: BatonNotifications.shadeApprovals(context).also { shade = it }
+                track(e, now, inShade).also { if (!it.posted) it.seenInApp = visible }
+            }
             t.entry = e
             t.listed = true
         }
@@ -243,7 +267,7 @@ internal class EventNotifier(
                 }
             }
         } else if (!visible) {
-            tracked.values.filter { it.entry.key in pendingKeys && !it.posted && !it.dismissed }.forEach { t ->
+            tracked.values.filter { it.entry.key in pendingKeys && !it.posted && !it.dismissed && it.entry.key !in answering }.forEach { t ->
                 // Arrived while disconnected or unseen → alert; seen in the app → just keep it in the shade.
                 post(t, alert = !(t.seenInApp || t.alerted))
             }
@@ -262,8 +286,22 @@ internal class EventNotifier(
         return machine.online
     }
 
+    /**
+     * A request this process sees for the first time. Its notification may be in the shade already: posted before
+     * Baton was restarted, or the "Allowing…" of an answer from the notification that started this process. Then it
+     * was shown and alerted: adopt it (and its re-alert schedule) instead of posting it again with sound and Knock.
+     */
+    private fun track(entry: ApprovalEntry, now: Long, shade: Map<String, ShadeApproval>): Tracked {
+        val first = firstSight(shade[entry.key], now)
+        return Tracked(entry, first.firstSeenAt).apply {
+            posted = first.posted
+            alerted = first.alerted
+            reAlerted = first.reAlerted
+        }
+    }
+
     private fun post(t: Tracked, alert: Boolean) {
-        val notification = BatonNotifications.approval(context, t.entry, alert)
+        val notification = BatonNotifications.approval(context, t.entry, alert, firstSeenAt = t.firstSeenAt, reAlerted = t.reAlerted)
         if (BatonNotifications.post(context, BatonNotifications.approvalTag(t.entry.key), BatonNotifications.ID_APPROVAL, notification)) {
             t.posted = true
             t.dismissed = false
@@ -272,6 +310,7 @@ internal class EventNotifier(
     }
 
     private fun forget(key: String) {
+        answering -= key
         tracked.remove(key)?.let { t ->
             recentlyGone[key] = t.entry to System.currentTimeMillis()
             while (recentlyGone.size > GONE_LIMIT) recentlyGone.remove(recentlyGone.keys.first())
@@ -316,7 +355,7 @@ internal class EventNotifier(
         var changed = false
         for (t in tracked.values) {
             // Only requests that can be answered right now (their computer is connected).
-            if (t.reAlerted || t.entry.key !in pendingKeys || now - t.firstSeenAt < REALERT_AFTER_MS) continue
+            if (t.reAlerted || t.entry.key !in pendingKeys || t.entry.key in answering || now - t.firstSeenAt < REALERT_AFTER_MS) continue
             t.reAlerted = true
             post(t, alert = true)
             changed = true
@@ -460,6 +499,7 @@ internal class EventNotifier(
         val id = event.machineId
         when {
             event.to == LinkState.Online -> {
+                revoked -= id
                 linkJobs.remove(id)?.cancel()
                 BatonNotifications.cancel(context, BatonNotifications.linkTag(id), BatonNotifications.ID_LINK)
             }
@@ -472,7 +512,11 @@ internal class EventNotifier(
                         context,
                         machineId = id,
                         title = "${event.machineName} no longer accepts this phone",
-                        text = "Pair again to reconnect.",
+                        text = if (id in revoked) {
+                            "Baton deleted the chats, notices and history it kept from it. Pair again to reconnect."
+                        } else {
+                            "Pair again to reconnect."
+                        },
                     ),
                 )
             }
@@ -543,3 +587,29 @@ internal class EventNotifier(
         const val GONE_LIMIT = 50
     }
 }
+
+/**
+ * A request notification found in the shade ([BatonNotifications.shadeApprovals]): when Baton first showed the request
+ * and whether its one re-alert happened. Older notifications don't carry these: then the time it was posted stands in.
+ */
+internal data class ShadeApproval(val firstSeenAt: Long, val reAlerted: Boolean) {
+    companion object {
+        fun of(postTime: Long, firstSeenAt: Long, reAlerted: Boolean): ShadeApproval =
+            ShadeApproval(if (firstSeenAt > 0) firstSeenAt else postTime, reAlerted)
+    }
+}
+
+/** How a request starts out when this process sees it first (DESIGN §9: alert once, one re-alert after 10 minutes). */
+internal data class FirstSight(val firstSeenAt: Long, val posted: Boolean, val alerted: Boolean, val reAlerted: Boolean)
+
+/**
+ * A request first seen by this process: new ([inShade] null), or already in the shade, shown and alerted by an earlier
+ * process (or "Allowing…" while it is answered from its notification), so it is neither posted nor alerted again and
+ * its re-alert stays on its original schedule.
+ */
+internal fun firstSight(inShade: ShadeApproval?, now: Long): FirstSight =
+    if (inShade == null) {
+        FirstSight(now, posted = false, alerted = false, reAlerted = false)
+    } else {
+        FirstSight(inShade.firstSeenAt.coerceIn(1, now), posted = true, alerted = true, reAlerted = inShade.reAlerted)
+    }

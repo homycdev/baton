@@ -31,12 +31,15 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val settings by container.settings.settings.collectAsStateWithLifecycle()
+            val ready by container.settings.ready.collectAsStateWithLifecycle()
             BatonTheme(settings) {
                 CompositionLocalProvider(
                     LocalAppContainer provides container,
                     LocalHaptics provides container.haptics,
                 ) {
-                    BatonAppRoot(pendingRoutes = pendingRoutes.receiveAsFlow())
+                    // The first screen depends on the stored settings (onboarding or Home), picked once: compose the
+                    // app only after they were read. The splash screen covers the wait (it only holds back drawing).
+                    if (ready) BatonAppRoot(pendingRoutes = pendingRoutes.receiveAsFlow())
                 }
             }
         }

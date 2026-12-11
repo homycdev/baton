@@ -108,7 +108,8 @@ internal fun MachineCard(
                         MenuRow("Rename", Icons.Rounded.Edit) { menuOpen = false; onRename() }
                         MenuRow("Computer settings", Icons.Rounded.Settings) { menuOpen = false; onOpenSettings() }
                         MenuRow("Reconnect", Icons.Rounded.Refresh) { menuOpen = false; onReconnect() }
-                        if (state.link == LinkState.Unauthorized || identityProblem) {
+                        // A changed identity is never fixed by pairing over it: Computer settings has Forget.
+                        if (state.link == LinkState.Unauthorized) {
                             MenuRow("Pair again", Icons.Rounded.QrCodeScanner) { menuOpen = false; onPair() }
                         }
                     }
@@ -130,12 +131,16 @@ internal fun MachineCard(
                 state.link == LinkState.Unauthorized -> CardProblem(
                     icon = Icons.Rounded.LinkOff,
                     text = "$name removed this phone. Pair again to reconnect.",
-                    onPair = onPair,
+                    action = "Pair again",
+                    actionIcon = Icons.Rounded.QrCodeScanner,
+                    onAction = onPair,
                 )
                 identityProblem -> CardProblem(
                     icon = Icons.Rounded.GppMaybe,
-                    text = "This computer's identity changed. Pair again only if you reinstalled its bridge.",
-                    onPair = onPair,
+                    text = identityChangedAdvice("This computer's identity changed."),
+                    action = "Computer settings",
+                    actionIcon = Icons.Rounded.Settings,
+                    onAction = onOpenSettings,
                 )
             }
 
@@ -201,7 +206,7 @@ private fun AgentChip(agent: Agent, info: AgentInfo) {
 }
 
 @Composable
-private fun CardProblem(icon: ImageVector, text: String, onPair: () -> Unit) {
+private fun CardProblem(icon: ImageVector, text: String, action: String, actionIcon: ImageVector, onAction: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -219,13 +224,13 @@ private fun CardProblem(icon: ImageVector, text: String, onPair: () -> Unit) {
             }
             Spacer(Modifier.height(10.dp))
             Button(
-                onClick = onPair,
+                onClick = onAction,
                 shapes = ButtonDefaults.shapes(),
                 colors = ButtonDefaults.buttonColors(containerColor = cs.error, contentColor = cs.onError),
             ) {
-                Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(actionIcon, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Pair again")
+                Text(action)
             }
         }
     }

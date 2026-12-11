@@ -3,6 +3,7 @@
 package com.homycdev.baton.data.protocol
 
 import android.net.Uri
+import com.homycdev.baton.data.repo.MachineNames
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -714,7 +715,9 @@ data class PairingLink(
             PairingLink(
                 version = uri.getQueryParameter("v")?.toIntOrNull() ?: 1,
                 machineId = id,
-                name = uri.getQueryParameter("name").orEmpty().ifEmpty { hosts.first() },
+                // Shown on the review screen and in messages, so made safe to show (no controls, no bidi tricks, ≤ 64).
+                name = MachineNames.forDisplay(uri.getQueryParameter("name").orEmpty())
+                    .ifEmpty { MachineNames.forDisplay(hosts.first()) },
                 code = code,
                 fingerprint = fp,
                 port = uri.getQueryParameter("port")?.toIntOrNull() ?: DEFAULT_PORT,

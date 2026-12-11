@@ -119,6 +119,7 @@ import com.homycdev.baton.ui.screens.home.rememberScreenClock
 import com.homycdev.baton.ui.screens.home.rememberSessionQuickActions
 import com.homycdev.baton.ui.screens.home.sessionKey
 import com.homycdev.baton.ui.screens.home.triageOf
+import com.homycdev.baton.ui.screens.machines.identityChangedAdvice
 import com.homycdev.baton.ui.screens.machines.isIdentityError
 import com.homycdev.baton.ui.theme.groupedItemShape
 import kotlinx.coroutines.delay
@@ -365,6 +366,7 @@ fun ComputerScreen(
                                 machine = machine,
                                 onRetry = reconnect,
                                 onPair = onPair,
+                                onOpenSettings = onOpenSettings,
                                 modifier = Modifier
                                     .animateItem(itemFadeIn, itemPlacement, itemFadeOut)
                                     .padding(bottom = 10.dp),
@@ -465,7 +467,7 @@ fun ComputerScreen(
                                 shape = groupedItemShape(i + 1, segments),
                                 onOpen = { onOpenSession(e.machineId, e.session.id) },
                                 onAction = { onSessionAction(e, it) },
-                                emphasis = if (e.needsYou(approvalKeys)) triageOf(e, machineApprovals) else null,
+                                emphasis = if (e.wantsAttention(approvalKeys)) triageOf(e, machineApprovals) else null,
                                 context = CardContext.Project,
                                 modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
                             )
@@ -509,7 +511,6 @@ private fun ComputerOverflow(
     onOpenSettings: () -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
-    val identityProblem = machine.link == LinkState.Error && isIdentityError(machine.error)
     Box {
         IconButton(onClick = { open = true }) {
             Icon(Icons.Rounded.MoreVert, contentDescription = "More for ${machine.displayName}")
@@ -517,7 +518,8 @@ private fun ComputerOverflow(
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             MenuItem("Reconnect", Icons.Rounded.Refresh) { open = false; onReconnect() }
             if (machine.online) MenuItem("New session here", Icons.Rounded.Add) { open = false; onNewSession() }
-            if (machine.link == LinkState.Unauthorized || identityProblem) {
+            // A changed identity is never fixed by pairing over it: Computer settings has Forget (then pair again).
+            if (machine.link == LinkState.Unauthorized) {
                 MenuItem("Pair again", Icons.Rounded.QrCodeScanner) { open = false; onPair() }
             }
             MenuItem("Computer settings", Icons.Rounded.Settings) { open = false; onOpenSettings() }
@@ -527,14 +529,20 @@ private fun ComputerOverflow(
 
 /** Why the chats below may be stale, and what to do about it. */
 @Composable
-private fun StatusBanner(machine: MachineState, onRetry: () -> Unit, onPair: () -> Unit, modifier: Modifier = Modifier) {
+private fun StatusBanner(
+    machine: MachineState,
+    onRetry: () -> Unit,
+    onPair: () -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val scheme = MaterialTheme.colorScheme
     val name = machine.displayName
     val identity = machine.link == LinkState.Error && isIdentityError(machine.error)
     val problem = machine.link == LinkState.Unauthorized || identity
     val (icon, text) = when {
         machine.link == LinkState.Unauthorized -> Icons.Rounded.LinkOff to "$name removed this phone. Pair again to reconnect."
-        identity -> Icons.Rounded.GppMaybe to "$name's identity changed. Pair again only if you reinstalled its bridge."
+        identity -> Icons.Rounded.GppMaybe to identityChangedAdvice("$name's identity changed.")
         machine.link == LinkState.Connecting -> null to "Connecting to $name…"
         machine.link == LinkState.Error ->
             Icons.Rounded.ErrorOutline to (machine.error?.takeIf { it.isNotBlank() } ?: "Can't connect to $name.")
@@ -559,8 +567,13 @@ private fun StatusBanner(machine: MachineState, onRetry: () -> Unit, onPair: () 
         Spacer(Modifier.width(12.dp))
         Text(text, style = MaterialTheme.typography.bodyMedium, color = content, modifier = Modifier.weight(1f))
         if (machine.link != LinkState.Connecting) {
-            TextButton(onClick = if (problem) onPair else onRetry, shapes = ButtonDefaults.shapes()) {
-                Text(if (problem) "Pair again" else "Retry", color = if (problem) scheme.onErrorContainer else scheme.primary)
+            val (label, action) = when {
+                identity -> "Settings" to onOpenSettings
+                problem -> "Pair again" to onPair
+                else -> "Retry" to onRetry
+            }
+            TextButton(onClick = action, shapes = ButtonDefaults.shapes()) {
+                Text(label, color = if (problem) scheme.onErrorContainer else scheme.primary)
             }
         }
     }

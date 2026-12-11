@@ -62,6 +62,29 @@ class InboxModelTest {
     }
 
     @Test
+    fun aSessionRuleIsNotRecordedAsAnAlwaysRule() {
+        // The card's button read "This session": the history must not claim a permanent rule.
+        val forSession = record(ApprovalKind.Edit, Decision.ALLOW_ALWAYS, summary = "src/invoiceReminders.ts", alwaysLabel = "Allow edits for this session")
+        assertEquals(DecisionOutcome.AllowedForSession, outcomeOf(forSession))
+        assertEquals("You allowed an edit to invoiceReminders.ts for this session", decisionHeadline(forSession))
+        val claude = record(ApprovalKind.Command, Decision.ALLOW_ALWAYS, alwaysLabel = "Always allow `npm test` for this session")
+        assertEquals("You allowed a command for this session", decisionHeadline(claude))
+        // A rule for good, and older records without the bridge's words, stay "always".
+        assertEquals("You always allowed a command", decisionHeadline(record(ApprovalKind.Command, Decision.ALLOW_ALWAYS, alwaysLabel = "Always allow npm test")))
+        assertEquals(DecisionOutcome.AllowedAlways, outcomeOf(record(ApprovalKind.Command, Decision.ALLOW_ALWAYS)))
+    }
+
+    @Test
+    fun aRequestSettledWhileThePhoneWasAwayIsNotCalledWithdrawn() {
+        val settled = record(ApprovalKind.Command, "unknown", by = "unknown")
+        assertEquals(DecisionOutcome.Settled, outcomeOf(settled))
+        assertEquals("A command was settled without Baton", decisionHeadline(settled))
+        assertEquals("Answered elsewhere, expired or withdrawn", decisionSource(settled))
+        // The agent withdrawing it (the bridge says so) still reads as before.
+        assertEquals(DecisionOutcome.Withdrawn, outcomeOf(record(ApprovalKind.Command, "cancelled", by = "cancelled")))
+    }
+
+    @Test
     fun decisionSourceSaysWhereTheAnswerCameFrom() {
         assertEquals("From a notification", decisionSource(record(ApprovalKind.Command, Decision.ALLOW, viaNotification = true)))
         assertEquals("In Baton", decisionSource(record(ApprovalKind.Command, Decision.ALLOW)))
@@ -177,10 +200,11 @@ class InboxModelTest {
         viaNotification: Boolean = false,
         at: Long = now,
         sessionId: String = "s9",
+        alwaysLabel: String? = null,
     ) = DecisionRecord(
         machineId = "m1", machineName = "Studio", approvalId = "a1", sessionId = sessionId, agent = agent, kind = kind,
         title = title, summary = summary, risk = Risk.Medium, session = null, decision = decision, resolvedBy = by,
-        viaNotification = viaNotification, at = at,
+        viaNotification = viaNotification, at = at, alwaysLabel = alwaysLabel,
     )
 
     private fun approval(id: String, createdAt: Long) = ApprovalEntry(

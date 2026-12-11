@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.os.Build
+import android.os.Bundle
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.StyleSpan
@@ -207,14 +208,48 @@ internal object BatonNotifications {
         emptyList()
     }
 
+    /**
+     * The request notifications in the shade, by approval key: also ones a previous Baton process posted (it was
+     * restarted) and the "Allowing…" state of an answer from a notification, so a request isn't alerted again.
+     */
+    fun shadeApprovals(context: Context): Map<String, ShadeApproval> = try {
+        NotificationManagerCompat.from(context).activeNotifications
+            .filter { it.id == ID_APPROVAL && it.packageName == context.packageName }
+            .mapNotNull { sbn ->
+                val key = keyFromApprovalTag(sbn.tag) ?: return@mapNotNull null
+                val extras = sbn.notification.extras
+                key to ShadeApproval.of(
+                    postTime = sbn.postTime,
+                    firstSeenAt = extras.getLong(EXTRA_FIRST_SEEN, 0L),
+                    reAlerted = extras.getBoolean(EXTRA_REALERTED, false),
+                )
+            }
+            .toMap()
+    } catch (e: RuntimeException) {
+        emptyMap()
+    }
+
+    /** When Baton first showed a request (phone clock) and whether its one re-alert happened: kept in the notification. */
+    private const val EXTRA_FIRST_SEEN = "com.homycdev.baton.firstSeenAt"
+    private const val EXTRA_REALERTED = "com.homycdev.baton.reAlerted"
+
     // ------------------------------------------------------------------------------- approvals
 
     /**
      * An approval request. [alert] = heads-up + Knock (channel); otherwise it lands silently.
      * [sending] replaces the actions with an indeterminate "Allowing…" state; [note] is the text the
-     * user typed with it ("Deny with note"), shown as their reply.
+     * user typed with it ("Deny with note"), shown as their reply. [firstSeenAt] and [reAlerted] travel with the
+     * notification, so a restarted Baton keeps the request's alert schedule ([shadeApprovals]).
      */
-    fun approval(context: Context, entry: ApprovalEntry, alert: Boolean, sending: String? = null, note: String? = null): Notification {
+    fun approval(
+        context: Context,
+        entry: ApprovalEntry,
+        alert: Boolean,
+        sending: String? = null,
+        note: String? = null,
+        firstSeenAt: Long? = null,
+        reAlerted: Boolean = false,
+    ): Notification {
         val a = entry.approval
         val now = System.currentTimeMillis()
         val open = IntentRoutes.sessionPendingIntent(context, entry.machineId, a.sessionId)
@@ -239,6 +274,12 @@ internal object BatonNotifications {
             .setAutoCancel(false)
         if (!alert || sending != null) b.setSilent(true)
         a.expiresAt?.let { expires -> (expires - now).takeIf { it > 0 }?.let(b::setTimeoutAfter) }
+        if (firstSeenAt != null) {
+            b.addExtras(Bundle().apply {
+                putLong(EXTRA_FIRST_SEEN, firstSeenAt)
+                putBoolean(EXTRA_REALERTED, reAlerted)
+            })
+        }
         if (sending != null) {
             b.setProgress(0, 0, true)
             b.setStyle(NotificationCompat.BigTextStyle().bigText(sending))

@@ -9,6 +9,13 @@ import org.junit.Test
 
 class NavigationTest {
 
+    @Test
+    fun theAppStartsAtOnboardingOnlyUntilItWasFinished() {
+        assertEquals(Route.Onboarding, com.homycdev.baton.ui.firstRoute(com.homycdev.baton.data.settings.AppSettings()))
+        assertEquals(Route.Home, com.homycdev.baton.ui.firstRoute(com.homycdev.baton.data.settings.AppSettings(onboardingDone = true)))
+        assertEquals(Route.Home, com.homycdev.baton.ui.firstRoute(com.homycdev.baton.data.settings.AppSettings(demoMode = true)))
+    }
+
     private val scope = object : SaverScope {
         override fun canBeSaved(value: Any): Boolean = true
     }

@@ -294,9 +294,10 @@ private fun ToolTitle(tool: ToolCall) {
             val command = tool.command()
             Text(
                 text = buildAnnotatedString {
-                    // No break after the prompt, and greedy breaking: "$ ./" never sits alone on a line (audit p1).
+                    // No break after the prompt or a leading "./", breaks at spaces: "$ ./" never sits alone on a
+                    // line (audit p1; see SessionText.shellTitleBreaks).
                     withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append("$\u00A0") }
-                    append(command)
+                    append(SessionText.shellTitleBreaks(command))
                 },
                 style = BatonCode.small.copy(lineBreak = LineBreak.Simple),
                 color = scheme.onSurface,

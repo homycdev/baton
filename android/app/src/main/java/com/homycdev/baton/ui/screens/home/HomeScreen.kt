@@ -8,6 +8,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -29,6 +30,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -50,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -61,9 +65,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -74,6 +80,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.homycdev.baton.LocalAppContainer
 import com.homycdev.baton.data.repo.LinkState
 import com.homycdev.baton.data.repo.RepoEvent
+import com.homycdev.baton.data.repo.SessionEntry
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
 import com.homycdev.baton.ui.components.ApprovalCard
@@ -152,6 +159,11 @@ fun HomeScreen(
     val subtitle = homeSubtitle(model)
     // Which computer cards the user opened or closed (machine id → open); others follow their default.
     var expandChoices by rememberSaveable(stateSaver = BooleanMapSaver) { mutableStateOf(emptyMap<String, Boolean>()) }
+    // "Show all" in Needs you / New results (otherwise each shows its first few).
+    var showAllNeeds by rememberSaveable { mutableStateOf(false) }
+    var showAllResults by rememberSaveable { mutableStateOf(false) }
+    // Bumped by pull to refresh: the recent-chats dropdowns take their live order again.
+    var orderGeneration by rememberSaveable { mutableIntStateOf(0) }
 
     val snackbar = remember { SnackbarHostState() }
     val responder = rememberApprovalResponder(snackbar)
@@ -238,6 +250,7 @@ fun HomeScreen(
     val refresh: () -> Unit = {
         if (!refreshing) {
             refreshing = true
+            orderGeneration++
             repo.reconnectAll()
             uiScope.launch {
                 delay(600)
@@ -346,6 +359,8 @@ fun HomeScreen(
                         }
 
                         // ---------------------------------------------------------------- Needs you
+                        // Requests and sessions waiting elsewhere: the most urgent as full cards, the rest as rows,
+                        // capped, so the computers and their recent chats stay within reach.
                         if (model.hasNeedsYou) {
                             item(key = "h:needs", contentType = "header") {
                                 SectionHeader(
@@ -354,43 +369,132 @@ fun HomeScreen(
                                     modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
                                 )
                             }
-                            items(model.approvals, key = { "a:" + it.key }, contentType = { "approval" }) { entry ->
-                                ApprovalCard(
-                                    entry = entry,
-                                    onDecision = { decision, message, answers -> responder.respond(entry, decision, message, answers) },
-                                    modifier = Modifier
-                                        .animateItem(itemFadeIn, itemPlacement, itemFadeOut)
-                                        .padding(bottom = 8.dp),
-                                    swipeable = true,
-                                    onOpen = { onOpenSession(entry.machineId, entry.approval.sessionId) },
-                                    inFlight = responder.isInFlight(entry.key),
-                                )
+                            val (needs, needsHidden) = needsYouItems(model, showAll = showAllNeeds)
+                            val grouped = needs.filterNot { it is NeedsItem.Request && it.full }
+                            val needsToggle = needsHidden > 0 || (showAllNeeds && model.needsYou > HomeSectionPreview)
+                            val groupSize = grouped.size + if (needsToggle) 1 else 0
+                            for (needsItem in needs) {
+                                when (needsItem) {
+                                    is NeedsItem.Request -> if (needsItem.full) {
+                                        val entry = needsItem.entry
+                                        item(key = needsItem.key, contentType = "approval") {
+                                            ApprovalCard(
+                                                entry = entry,
+                                                onDecision = { decision, message, answers -> responder.respond(entry, decision, message, answers) },
+                                                modifier = Modifier
+                                                    .animateItem(itemFadeIn, itemPlacement, itemFadeOut)
+                                                    .padding(bottom = 8.dp),
+                                                swipeable = true,
+                                                onOpen = { onOpenSession(entry.machineId, entry.approval.sessionId) },
+                                                inFlight = responder.isInFlight(entry.key),
+                                            )
+                                        }
+                                    } else {
+                                        val entry = needsItem.entry
+                                        val index = grouped.indexOf(needsItem)
+                                        item(key = needsItem.key, contentType = "requestRow") {
+                                            RequestRow(
+                                                entry = entry,
+                                                now = now,
+                                                shape = groupedItemShape(index, groupSize),
+                                                onClick = { onOpenSession(entry.machineId, entry.approval.sessionId) },
+                                                modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
+                                            )
+                                        }
+                                    }
+                                    is NeedsItem.Waiting -> {
+                                        val e = needsItem.entry
+                                        val index = grouped.indexOf(needsItem)
+                                        item(key = needsItem.key, contentType = "session") {
+                                            SessionCard(
+                                                entry = e,
+                                                now = now,
+                                                shape = groupedItemShape(index, groupSize),
+                                                onOpen = { onOpenSession(e.machineId, e.session.id) },
+                                                onAction = { onSessionAction(e, it) },
+                                                emphasis = triageOf(e, emptyList()),
+                                                context = CardContext.Triage,
+                                                modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                            items(fanOuts.awaiting, key = { "f:" + it.groupId }, contentType = { "fanout" }) { board ->
-                                FanOutCard(
-                                    board = board,
-                                    awaiting = true,
-                                    now = now,
-                                    shape = FanOutCardShape,
-                                    onOpen = { openFanOut(board) },
-                                    onDismiss = { dismissFanOut(board) },
-                                    modifier = Modifier
-                                        .animateItem(itemFadeIn, itemPlacement, itemFadeOut)
-                                        .padding(bottom = 8.dp),
-                                )
+                            if (needsToggle) {
+                                item(key = "more:needs", contentType = "more") {
+                                    ShowAllRow(
+                                        hidden = needsHidden,
+                                        shape = groupedItemShape(groupSize - 1, groupSize),
+                                        onClick = {
+                                            haptics.play(HapticSignature.Tick)
+                                            showAllNeeds = !showAllNeeds
+                                        },
+                                        modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
+                                    )
+                                }
                             }
-                            val attention = model.waiting + model.unread
-                            itemsIndexed(attention, key = { _, e -> "s:" + e.key }, contentType = { _, _ -> "session" }) { i, e ->
-                                SessionCard(
-                                    entry = e,
-                                    now = now,
-                                    shape = groupedItemShape(i, attention.size),
-                                    onOpen = { onOpenSession(e.machineId, e.session.id) },
-                                    onAction = { onSessionAction(e, it) },
-                                    emphasis = triageOf(e, emptyList()),
-                                    context = CardContext.Triage,
+                        }
+
+                        // ---------------------------------------------------------------- New results
+                        // Turns that finished or failed since you last looked, and fan-outs to keep a run of:
+                        // something to read, nothing to answer.
+                        val results: List<Any> = fanOuts.awaiting + model.unread
+                        if (results.isNotEmpty()) {
+                            item(key = "h:new", contentType = "header") {
+                                SectionHeader(
+                                    title = "New results",
+                                    count = results.size,
                                     modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
                                 )
+                            }
+                            val (shownResults, resultsHidden) = sectionPreview(results, showAll = showAllResults)
+                            val resultsToggle = resultsHidden > 0 || (showAllResults && results.size > HomeSectionPreview)
+                            val sessionsShown = shownResults.filterIsInstance<SessionEntry>()
+                            val resultsGroup = sessionsShown.size + if (resultsToggle) 1 else 0
+                            for (result in shownResults) {
+                                when (result) {
+                                    is FanOutBoard -> item(key = "f:" + result.groupId, contentType = "fanout") {
+                                        FanOutCard(
+                                            board = result,
+                                            awaiting = true,
+                                            now = now,
+                                            shape = FanOutCardShape,
+                                            onOpen = { openFanOut(result) },
+                                            onDismiss = { dismissFanOut(result) },
+                                            modifier = Modifier
+                                                .animateItem(itemFadeIn, itemPlacement, itemFadeOut)
+                                                .padding(bottom = 8.dp),
+                                        )
+                                    }
+                                    is SessionEntry -> {
+                                        val index = sessionsShown.indexOf(result)
+                                        item(key = "n:" + result.key, contentType = "session") {
+                                            SessionCard(
+                                                entry = result,
+                                                now = now,
+                                                shape = groupedItemShape(index, resultsGroup),
+                                                onOpen = { onOpenSession(result.machineId, result.session.id) },
+                                                onAction = { onSessionAction(result, it) },
+                                                emphasis = triageOf(result, emptyList()),
+                                                context = CardContext.Triage,
+                                                modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (resultsToggle) {
+                                item(key = "more:new", contentType = "more") {
+                                    ShowAllRow(
+                                        hidden = resultsHidden,
+                                        shape = groupedItemShape(resultsGroup - 1, resultsGroup),
+                                        onClick = {
+                                            haptics.play(HapticSignature.Tick)
+                                            showAllResults = !showAllResults
+                                        },
+                                        modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
+                                    )
+                                }
                             }
                         }
 
@@ -430,6 +534,7 @@ fun HomeScreen(
                                 summary = summary,
                                 expanded = expanded,
                                 now = now,
+                                orderGeneration = orderGeneration,
                                 onToggle = {
                                     haptics.play(HapticSignature.Tick)
                                     expandChoices = expandChoices + (id to !expanded)
@@ -454,6 +559,29 @@ fun HomeScreen(
                 }
             }
         }
+    }
+}
+
+/** "Show all · N more" under a capped Home section, "Show fewer" once it shows everything. */
+@Composable
+private fun ShowAllRow(hidden: Int, shape: Shape, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(scheme.surfaceContainerHigh)
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(showAllLabel(hidden), style = MaterialTheme.typography.labelLarge, color = scheme.primary, modifier = Modifier.weight(1f))
+        Icon(
+            if (hidden > 0) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
+            contentDescription = null,
+            tint = scheme.primary,
+        )
     }
 }
 

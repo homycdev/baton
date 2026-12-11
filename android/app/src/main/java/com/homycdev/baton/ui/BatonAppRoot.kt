@@ -8,8 +8,8 @@ import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.SeekableTransitionState
-import androidx.compose.animation.core.animateDp
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateDp
 import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -62,8 +62,10 @@ import com.homycdev.baton.LocalAppContainer
 import com.homycdev.baton.data.protocol.NoticeKind
 import com.homycdev.baton.data.repo.LinkState
 import com.homycdev.baton.data.repo.RepoEvent
+import com.homycdev.baton.data.settings.AppSettings
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
+import com.homycdev.baton.system.StatusSummary
 import com.homycdev.baton.ui.nav.NavDirection
 import com.homycdev.baton.ui.nav.Navigator
 import com.homycdev.baton.ui.nav.Route
@@ -87,6 +89,8 @@ import com.homycdev.baton.ui.screens.session.SessionScreen
 import com.homycdev.baton.ui.screens.settings.SettingsScreen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 private data class Tab(val route: Route, val label: String, val icon: ImageVector)
@@ -99,6 +103,10 @@ private val Tabs = listOf(
     Tab(Route.Inbox, "Inbox", Icons.Rounded.Inbox),
     Tab(Route.Machines, "Computers", Icons.Rounded.Devices),
 )
+
+/** Where the app starts: onboarding until it was finished (or the demo explored), Home after that. */
+internal fun firstRoute(settings: AppSettings): Route =
+    if (settings.onboardingDone || settings.demoMode) Route.Home else Route.Onboarding
 
 /**
  * App root: back stack, bottom navigation, the new-session sheet, deep links and the foreground
@@ -114,14 +122,18 @@ fun BatonAppRoot(pendingRoutes: Flow<Route>, modifier: Modifier = Modifier) {
     val haptics = LocalHaptics.current
     val context = LocalContext.current
     val settings by container.settings.settings.collectAsStateWithLifecycle()
-    val approvals by repo.approvals.collectAsStateWithLifecycle()
+    // The Sessions badge counts what "need you" means everywhere (Home, the shade, the tile): every pending request
+    // plus every session waiting for an answer the phone can't give.
+    val needsYou by remember(repo) {
+        combine(repo.machines, repo.sessions, repo.approvals) { m, s, a -> StatusSummary.snapshot(m, s, a).needsYou }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = 0)
     val inbox by repo.inbox.collectAsStateWithLifecycle()
     val motion = MaterialTheme.motionScheme
     val reducedMotion = rememberReducedMotion()
 
-    val navigator = rememberSaveable(saver = Navigator.Saver) {
-        Navigator(listOf(if (settings.onboardingDone || settings.demoMode) Route.Home else Route.Onboarding))
-    }
+    // Composed once the settings are read (MainActivity waits for AppSettingsStore.ready), so this is the real choice.
+    val navigator = rememberSaveable(saver = Navigator.Saver) { Navigator(listOf(firstRoute(settings))) }
     val stateHolder = rememberSaveableStateHolder()
     var showNewSession by rememberSaveable { mutableStateOf(false) }
     var preselectMachine by rememberSaveable { mutableStateOf<String?>(null) }
@@ -260,7 +272,7 @@ fun BatonAppRoot(pendingRoutes: Flow<Route>, modifier: Modifier = Modifier) {
                     ShortNavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
                         Tabs.forEach { tab ->
                             val badge = when (tab.route) {
-                                Route.Home -> approvals.size
+                                Route.Home -> needsYou
                                 Route.Inbox -> unreadInbox
                                 else -> 0
                             }

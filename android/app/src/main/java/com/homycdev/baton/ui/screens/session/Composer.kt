@@ -27,6 +27,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -62,9 +63,9 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.SuggestionChipDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.toPath
@@ -248,39 +249,101 @@ internal fun SessionComposer(
             Column(Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)) {
                 val placeholder = SessionText.placeholder(agent, nudge, running)
                 val textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface)
-                BasicTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    textStyle = textStyle,
-                    cursorBrush = SolidColor(scheme.primary),
-                    // Enter makes a new line; only the button sends (audit m7).
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Default),
-                    minLines = 1,
-                    maxLines = 6,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp)
-                        .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp)
-                        .onFocusChanged { onFocusChange(it.isFocused) }
-                        .semantics { if (draft.text.isEmpty()) contentDescription = placeholder },
-                    decorationBox = { inner ->
-                        Box(contentAlignment = Alignment.CenterStart) {
-                            if (draft.text.isEmpty()) {
-                                Text(
-                                    text = placeholder,
-                                    style = textStyle,
-                                    color = scheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                // The field with its buttons (mic, Stop, Send) on one line; the settings get a full line of their own
+                // below, so no setting hides behind Send or ends the row cut in half (ux-02).
+                Row(verticalAlignment = Alignment.Bottom) {
+                    BasicTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        textStyle = textStyle,
+                        cursorBrush = SolidColor(scheme.primary),
+                        // Enter makes a new line; only the button sends (audit m7).
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Default),
+                        minLines = 1,
+                        maxLines = 6,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .padding(start = 12.dp, end = 4.dp, top = 12.dp, bottom = 12.dp)
+                            .onFocusChanged { onFocusChange(it.isFocused) }
+                            .semantics { if (draft.text.isEmpty()) contentDescription = placeholder },
+                        decorationBox = { inner ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (draft.text.isEmpty()) {
+                                    Text(
+                                        text = placeholder,
+                                        style = textStyle,
+                                        color = scheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                inner()
                             }
-                            inner()
+                        },
+                    )
+                    if (speechAvailable && !(running && hasText)) {
+                        IconButton(onClick = {
+                            haptics.play(HapticSignature.Tick)
+                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                .putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk to ${agent.displayName}")
+                            try {
+                                speechLauncher.launch(intent)
+                            } catch (e: ActivityNotFoundException) {
+                                actions.message("Voice input isn't available on this phone.")
+                            }
+                        }) {
+                            Icon(Icons.Rounded.Mic, contentDescription = "Dictate", tint = scheme.onSurfaceVariant)
                         }
-                    },
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    // Settings scroll sideways rather than squeeze at large font sizes.
-                    ChipRow(Modifier.weight(1f)) {
+                    }
+                    // Stop stays one tap away while a draft is typed (audit M1).
+                    AnimatedVisibility(
+                        visible = canInterrupt && hasText,
+                        enter = fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()) + expandHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
+                        exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()) + shrinkHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
+                    ) {
+                        FilledTonalIconButton(
+                            onClick = actions::interrupt,
+                            enabled = !actions.stopping,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = scheme.inverseSurface.copy(alpha = 0.12f),
+                                contentColor = scheme.onSurface,
+                            ),
+                        ) {
+                            Icon(Icons.Rounded.Stop, contentDescription = "Stop ${agent.displayName}")
+                        }
+                    }
+                    // What Send does now: "Queue" (Claude takes it when the turn ends) or "Steer" (Codex).
+                    AnimatedVisibility(
+                        visible = running && hasText && !nudge && !bigFont,
+                        enter = fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()) + expandHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
+                        exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()) + shrinkHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
+                    ) {
+                        Text(
+                            text = SessionText.busyVerb(agent),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = scheme.primary,
+                            modifier = Modifier.padding(start = 4.dp, end = 6.dp, bottom = 14.dp),
+                        )
+                    }
+                    SendStopButton(
+                        stop = emptyStop,
+                        enabled = if (emptyStop) !actions.stopping else hasText,
+                        sendLabel = SessionText.sendLabel(agent, nudge, running),
+                        stopLabel = "Stop ${agent.displayName}",
+                        onClick = {
+                            if (emptyStop) actions.interrupt() else submit(draft.text)
+                        },
+                    )
+                }
+                val hasSettings = canSetMode || canSetEffort || canUltracode || canSetModel
+                if (hasSettings) {
+                    // Every setting whole: they wrap onto a second line rather than scroll out of sight.
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
                         if (canSetMode) {
                             ModeChip(
                                 label = modeLabel(agent, session.mode, modeChoices),
@@ -328,59 +391,6 @@ internal fun SessionComposer(
                             )
                         }
                     }
-                    if (speechAvailable && !(running && hasText)) {
-                        IconButton(onClick = {
-                            haptics.play(HapticSignature.Tick)
-                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                .putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk to ${agent.displayName}")
-                            try {
-                                speechLauncher.launch(intent)
-                            } catch (e: ActivityNotFoundException) {
-                                actions.message("Voice input isn't available on this phone.")
-                            }
-                        }) {
-                            Icon(Icons.Rounded.Mic, contentDescription = "Dictate", tint = scheme.onSurfaceVariant)
-                        }
-                    }
-                    // Stop stays one tap away while a draft is typed (audit M1).
-                    AnimatedVisibility(
-                        visible = canInterrupt && hasText,
-                        enter = fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()) + expandHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
-                        exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()) + shrinkHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
-                    ) {
-                        FilledTonalIconButton(
-                            onClick = actions::interrupt,
-                            enabled = !actions.stopping,
-                            colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = scheme.inverseSurface.copy(alpha = 0.12f),
-                                contentColor = scheme.onSurface,
-                            ),
-                        ) {
-                            Icon(Icons.Rounded.Stop, contentDescription = "Stop ${agent.displayName}")
-                        }
-                    }
-                    AnimatedVisibility(
-                        visible = running && hasText && !nudge && !bigFont,
-                        enter = fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()) + expandHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
-                        exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()) + shrinkHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
-                    ) {
-                        Text(
-                            text = SessionText.busyVerb(agent),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = scheme.primary,
-                            modifier = Modifier.padding(start = 4.dp, end = 6.dp),
-                        )
-                    }
-                    SendStopButton(
-                        stop = emptyStop,
-                        enabled = if (emptyStop) !actions.stopping else hasText,
-                        sendLabel = SessionText.sendLabel(agent, nudge, running),
-                        stopLabel = "Stop ${agent.displayName}",
-                        onClick = {
-                            if (emptyStop) actions.interrupt() else submit(draft.text)
-                        },
-                    )
                 }
             }
         }

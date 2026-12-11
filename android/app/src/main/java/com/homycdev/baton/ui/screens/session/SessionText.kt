@@ -1,6 +1,7 @@
 package com.homycdev.baton.ui.screens.session
 
 import com.homycdev.baton.data.protocol.Agent
+import com.homycdev.baton.data.protocol.ApprovalKind
 import com.homycdev.baton.data.protocol.Origin
 import com.homycdev.baton.data.protocol.SessionGroup
 import com.homycdev.baton.data.protocol.SessionStatus
@@ -55,6 +56,49 @@ internal object SessionText {
         if (id.isNullOrBlank()) return -1
         val wanted = id.trim().lowercase()
         return efforts.indexOfFirst { it.trim().lowercase() == wanted }
+    }
+
+    // ------------------------------------------------------------------------------ tool titles
+
+    /**
+     * A shell command laid out for a two-line title, so "$ ./" never sits alone on the first line (audit p1). Unicode
+     * line breaking allows a break right after the "/" of "./gradlew" and forbids one before ":" even after a space
+     * (UAX #14, LB13), so "./gradlew :app:test" could only break after "./". A word joiner (U+2060) keeps a short
+     * path prefix ("./", "../", "~/", "/") with its word, and a zero-width space (U+200B) after each space lets the
+     * line break there instead. Display only: TalkBack and copying use the command itself.
+     */
+    fun shellTitleBreaks(command: String): String {
+        val out = StringBuilder(command.length + 8)
+        var wordStart = 0
+        for ((i, c) in command.withIndex()) {
+            out.append(c)
+            when {
+                c == ' ' -> {
+                    out.append('\u200B')
+                    wordStart = i + 1
+                }
+                c == '/' && i - wordStart <= 2 && command.substring(wordStart, i).all { it == '.' || it == '~' } &&
+                    i + 1 < command.length && command[i + 1] != ' ' -> out.append('\u2060')
+            }
+        }
+        return out.toString()
+    }
+
+    // ------------------------------------------------------------------------------ status strip
+
+    /**
+     * What the status strip says about the requests docked below, worded by their kind: "Question waiting below",
+     * "Plan waiting below", "2 approvals waiting below", or "3 requests waiting below" for a mix.
+     */
+    fun pendingBelow(kinds: List<ApprovalKind>): String {
+        val n = kinds.size
+        val noun = when {
+            kinds.isNotEmpty() && kinds.all { it == ApprovalKind.Question } -> "question"
+            kinds.isNotEmpty() && kinds.all { it == ApprovalKind.Plan } -> "plan"
+            kinds.none { it == ApprovalKind.Question || it == ApprovalKind.Plan } -> "approval"
+            else -> "request"
+        }
+        return if (n == 1) "${noun.replaceFirstChar { it.uppercase() }} waiting below" else "$n ${noun}s waiting below"
     }
 
     // ------------------------------------------------------------------------------ "always" rules
@@ -209,6 +253,7 @@ internal object SessionText {
             else -> null
         }
         val outcome = when {
+            resolvedBy == "unknown" || decision == "unknown" -> "no longer waiting (answered elsewhere, expired or withdrawn)"
             resolvedBy == "timeout" -> "timed out"
             resolvedBy == "cancelled" || decision == "cancelled" -> "withdrawn by the agent"
             where != null -> "$what $where"

@@ -141,7 +141,16 @@ sealed interface RepoEvent {
         val approvalId: String,
         val decision: String,
         val resolvedBy: String,
-    ) : RepoEvent
+    ) : RepoEvent {
+        companion object {
+            /**
+             * Client-side [decision] and [resolvedBy]: the request is no longer pending, but this phone can't know how it
+             * ended. It was settled while the phone was disconnected (the next hello no longer lists it), or the
+             * computer answered `not_found` ("already answered or expired"). Never shown as the agent withdrawing it.
+             */
+            const val UNKNOWN = "unknown"
+        }
+    }
     data class NoticeReceived(val machineId: String, val machineName: String, val notice: Notice) : RepoEvent
     data class LinkChanged(val machineId: String, val machineName: String, val from: LinkState, val to: LinkState) : RepoEvent
     /** Throttled (≤ 1 per 90 ms per session) while assistant text streams into a watched session. */
@@ -149,6 +158,12 @@ sealed interface RepoEvent {
     data class SessionStatusChanged(val entry: SessionEntry, val previous: Session?) : RepoEvent
     /** The computer was forgotten on this phone: drop what is kept about it. */
     data class MachineForgotten(val machineId: String) : RepoEvent
+
+    /**
+     * The computer revoked this phone: its chats, notices and answered requests kept on this phone were deleted (the
+     * pairing stays, to pair again or forget). Drop what else is kept about it.
+     */
+    data class MachineDataDeleted(val machineId: String) : RepoEvent
 }
 
 class BatonException(val code: String, message: String) : Exception(message) {
@@ -159,6 +174,13 @@ class BatonException(val code: String, message: String) : Exception(message) {
          * show the message as information.
          */
         const val SAVED_ON_PHONE = "saved_on_phone"
+
+        /**
+         * Client-side code: a pairing would give a computer that is already paired a different certificate. Baton never
+         * swaps a paired computer's certificate (a pairing code or link from someone else could name any computer's
+         * id); the user forgets the computer first, then pairs again.
+         */
+        const val ALREADY_PAIRED = "already_paired"
     }
 }
 
@@ -244,13 +266,26 @@ interface BatonRepository {
      */
     suspend fun setHooksInstalled(machineId: String, installed: Boolean): Result<MachineInfo>
 
-    /** Pair from a scanned QR / deep link. */
+    /**
+     * Pair from a scanned QR / deep link. Fails with [BatonException.ALREADY_PAIRED] before anything is sent when the
+     * link names a computer that is paired with a different certificate, and when the computer that answers isn't the
+     * one the link names.
+     */
     suspend fun pair(link: PairingLink): Result<PairedMachine>
+
+    /**
+     * The computer paired with this phone under [machineId], if any: always the real pairings, also during the demo.
+     * A pairing link names its computer, so the review screen can say that it would pair that one again.
+     */
+    fun pairedComputer(machineId: String): PairedMachine? = null
 
     /** Manual pairing step 1: connect and return the certificate fingerprint for the user to confirm. */
     suspend fun probeFingerprint(host: String, port: Int): Result<String>
 
-    /** Manual pairing step 2 (after the user confirmed [fingerprint]). */
+    /**
+     * Manual pairing step 2 (after the user confirmed [fingerprint]). Fails with [BatonException.ALREADY_PAIRED] when the
+     * computer that answers is already paired with a different certificate.
+     */
     suspend fun pairManual(host: String, port: Int, code: String, fingerprint: String): Result<PairedMachine>
 
     /**

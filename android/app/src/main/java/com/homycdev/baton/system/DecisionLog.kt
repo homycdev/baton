@@ -39,10 +39,18 @@ internal data class DecisionRecord(
     val risk: Risk = Risk.Medium,
     /** The session when the request was made (for "Computer › project"), reduced to what names it; null when unknown. */
     val session: Session? = null,
-    /** allow | allowAlways | deny | cancelled (PROTOCOL §4 `approval.resolved`). */
+    /**
+     * allow | allowAlways | deny | cancelled (PROTOCOL §4 `approval.resolved`), or unknown (client-side: settled while
+     * the phone was away, see [com.homycdev.baton.data.repo.RepoEvent.ApprovalResolved.UNKNOWN]).
+     */
     val decision: String = Decision.DENY,
-    /** phone | local | timeout | cancelled. */
+    /** phone | local | timeout | cancelled | unknown. */
     val resolvedBy: String = "phone",
+    /**
+     * For allowAlways: the bridge's words for the rule ("Allow edits for this session"), which say whether it lasts for
+     * the session or for good. Null in older records (read as "always").
+     */
+    val alwaysLabel: String? = null,
     /** Answered with a notification action (otherwise in the app, when [resolvedBy] is phone). */
     val viaNotification: Boolean = false,
     val at: Long = 0,
@@ -232,6 +240,7 @@ internal fun decisionRecord(
         session = entry.session?.let(::namingPart),
         decision = decision.ifBlank { Decision.DENY },
         resolvedBy = resolvedBy.ifBlank { "phone" },
+        alwaysLabel = a.alwaysLabel?.takeIf { decision == Decision.ALLOW_ALWAYS && it.isNotBlank() },
         viaNotification = viaNotification && resolvedBy == "phone",
         at = at,
     )

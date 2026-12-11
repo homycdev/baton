@@ -214,12 +214,14 @@ describe('workflow run folders', () => {
     assert.equal(o.agents[2]?.label, 'Write the summary');
     assert.deepEqual(await tracker.refresh(dir, [ref]), [], 'nothing new, nothing changed');
 
-    // The notification ends the run: the agent without a result did not finish.
+    // The notification ends the run: the agent whose result the journal does not have yet ended with it, and the
+    // run completed (as finishOrchestration has it).
     const ended = tracker.decorate(dir, withCard(item, withNotification(card(item), 'completed', atMs(40))), { live: true });
     o = card(ended);
     assert.equal(o.status, 'completed');
     assert.equal(o.endedAt, atMs(40));
-    assert.equal(o.agents[2]?.status, 'failed');
+    assert.equal(o.agents[2]?.status, 'done');
+    assert.equal(o.agentsDone, 3);
     assert.deepEqual(o.phases.map((p) => p.status), ['done', 'done']);
     for (const a of o.agents) {
       for (const v of [a.startedAt, a.endedAt, a.tokens]) if (v !== undefined) assert.ok(Number.isSafeInteger(v), 'whole numbers only');
@@ -227,6 +229,34 @@ describe('workflow run folders', () => {
     assert.ok(!JSON.stringify(ended).includes(SECRET), "no agent's prompt or result leaves its files");
     // Decorating an already decorated card changes nothing.
     assert.deepEqual(tracker.decorate(dir, ended, { live: true }), ended);
+  });
+
+  it('a completed run ends the agents its journal has not finished as done; a failed or stopped run as failed', async () => {
+    const { dir } = sessionDirFor();
+    const runId = 'wf_lagging0-001';
+    const run = path.join(dir, 'subagents', 'workflows', runId);
+    fs.mkdirSync(run, { recursive: true });
+    fs.writeFileSync(
+      path.join(run, 'journal.jsonl'),
+      [
+        journalLine({ type: 'launched' }),
+        journalLine({ type: 'started', agentId: 'a5555555555555551', label: 'Draft', phase: 'Draft' }),
+        journalLine({ type: 'result', agentId: 'a5555555555555551', result: {} }),
+        // Its result line is written after the notification arrives.
+        journalLine({ type: 'started', agentId: 'a5555555555555552', label: 'Synthesize', phase: 'Synthesize' }),
+      ].join('\n') + '\n',
+    );
+    const { item, ref } = workflowCard('toolu_lag', workflowScript('report', ['Draft', 'Synthesize']));
+    ref.runId = runId;
+    const tracker = new OrchestrationTracker();
+    await tracker.refresh(dir, [ref]);
+    const ended = (status: string) => card(tracker.decorate(dir, withCard(item, withNotification(card(item), status, atMs(50))), { live: true }));
+    const done = ended('completed');
+    assert.equal(done.status, 'completed');
+    assert.deepEqual(done.agents.map((a) => a.status), ['done', 'done']);
+    assert.equal(done.agentsDone, 2);
+    assert.deepEqual(ended('failed').agents.map((a) => a.status), ['done', 'failed']);
+    assert.deepEqual(ended('killed').agents.map((a) => a.status), ['done', 'failed']);
   });
 
   it('ends an unfinished run of a session that no longer runs, once its files went quiet', async () => {

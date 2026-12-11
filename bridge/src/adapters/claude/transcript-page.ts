@@ -52,33 +52,69 @@ export function olderPage(items: TranscriptItem[], cursor: string, limit: number
   return start > 0 && page[0] ? { items: page, cursor: encodeCursor(page[0].id) } : { items: page };
 }
 
+/** User text compared for echoes: whitespace runs as one space, no outer whitespace. */
+function userKey(text: string | undefined): string {
+  return (text ?? '').replace(/\s+/g, ' ').trim();
+}
+
 /**
  * File items with live items laid over them: a live item replaces the file item with the same id
  * (it is fresher: streaming text, a result not yet flushed), and live items the file does not have
- * yet are appended in their order.
+ * yet are added in their order: at the end, except a user message older than file items, which goes
+ * before the first of those.
+ *
+ * The CLI may record a message the phone sent under its own id: as the prompt that starts a turn,
+ * or, sent while Claude was busy (`via: 'queued'`), as a queued line written when Claude takes it
+ * in, which can be many minutes later. So a file message with the same text, not older than the
+ * send (give or take a little), is that message; each file message stands for one live message.
  */
 export function mergeLive(fileItems: TranscriptItem[], live: TranscriptItem[]): TranscriptItem[] {
   if (!live.length) return fileItems;
   const liveById = new Map(live.map((i) => [i.id, i]));
   const out = fileItems.map((i) => liveById.get(i.id) ?? i);
   const present = new Set(fileItems.map((i) => i.id));
-  const fileUsers = fileItems.filter((i) => i.kind === 'user');
+  const fileUsers = fileItems.filter((i) => i.kind === 'user' && !liveById.has(i.id)).map((f) => ({ f, key: userKey(f.text) }));
+  const claimed = new Set<TranscriptItem>();
   // Text blocks by API message: the file numbers blocks by line order, the stream by API index.
   const fileBlocks = new Map<string, TranscriptItem[]>();
   for (const f of fileItems) {
     const msg = messageOf(f.id);
     if (msg) fileBlocks.set(msg, [...(fileBlocks.get(msg) ?? []), f]);
   }
+  const before = new Map<number, TranscriptItem[]>();
+  const after: TranscriptItem[] = [];
   for (const i of live) {
     if (present.has(i.id)) continue;
-    // A prompt the CLI recorded under its own id: same text, close in time.
-    if (i.kind === 'user' && fileUsers.some((f) => f.text === i.text && Math.abs(f.ts - i.ts) < USER_ECHO_WINDOW_MS)) continue;
+    if (i.kind === 'user') {
+      const key = userKey(i.text);
+      const echo = fileUsers.find(({ f, key: k }) => !claimed.has(f) && k === key && f.ts > i.ts - USER_ECHO_WINDOW_MS);
+      if (echo) {
+        claimed.add(echo.f);
+        continue;
+      }
+      // Not in the file (yet): in its place in time, never after what came later.
+      const at = fileItems.findIndex((f) => f.ts > i.ts);
+      if (at >= 0) {
+        before.set(at, [...(before.get(at) ?? []), i]);
+        continue;
+      }
+      after.push(i);
+      continue;
+    }
     // The same block of the same API message recorded at another position.
     const msg = messageOf(i.id);
     if (msg && i.text && !i.streaming && fileBlocks.get(msg)?.some((f) => f.kind === i.kind && f.text === i.text)) continue;
-    out.push(i);
+    after.push(i);
   }
-  return out;
+  if (before.size === 0) return after.length ? [...out, ...after] : out;
+  const merged: TranscriptItem[] = [];
+  out.forEach((item, idx) => {
+    const early = before.get(idx);
+    if (early) merged.push(...early);
+    merged.push(item);
+  });
+  merged.push(...after);
+  return merged;
 }
 
 /** `msg_…` of an assistant block id `msg_…#<index>`. */

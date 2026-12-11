@@ -719,12 +719,16 @@ private fun SuccessStep(
 private fun ReviewStep(review: PairPhase.ReviewLink, demoMode: Boolean, onPair: () -> Unit, onCancel: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val link = review.link
+    val known = review.known
+    // The link names a computer already paired with another certificate: Baton refuses to swap it, so don't offer to.
+    val conflict = known != null && !known.sameCertificate
     val addresses = remember(link.hosts) { linkAddresses(link.hosts) }
     StepLayout(
         actions = {
             PrimaryAction(
-                text = "Pair with ${link.name}",
+                text = if (known != null && !conflict) "Pair ${link.name} again" else "Pair with ${link.name}",
                 onClick = onPair,
+                enabled = !conflict,
                 icon = { Icon(Icons.Rounded.Link, contentDescription = null) },
             )
             TextButton(onClick = onCancel, shapes = ButtonDefaults.shapes(), modifier = Modifier.heightIn(min = 48.dp)) {
@@ -750,6 +754,21 @@ private fun ReviewStep(review: PairPhase.ReviewLink, demoMode: Boolean, onPair: 
         )
         Spacer(Modifier.height(8.dp))
         Text(linkSourceNote(review.external), style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant)
+        if (known != null) {
+            Spacer(Modifier.height(16.dp))
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = if (conflict) cs.errorContainer else cs.secondaryContainer,
+                contentColor = if (conflict) cs.onErrorContainer else cs.onSecondaryContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
+                    Icon(if (conflict) Icons.Rounded.GppMaybe else Icons.Rounded.Info, contentDescription = null)
+                    Spacer(Modifier.width(12.dp))
+                    Text(knownComputerNote(known), style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
         Spacer(Modifier.height(20.dp))
         Surface(shape = MaterialTheme.shapes.large, color = cs.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {

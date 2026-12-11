@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.FrontHand
+import androidx.compose.material.icons.rounded.HorizontalRule
 import androidx.compose.material.icons.rounded.HourglassEmpty
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.MarkEmailRead
@@ -90,18 +91,14 @@ import com.homycdev.baton.LocalAppContainer
 import com.homycdev.baton.data.protocol.ApprovalKind
 import com.homycdev.baton.data.protocol.NoticeKind
 import com.homycdev.baton.data.protocol.NoticeLevel
-import com.homycdev.baton.data.protocol.Risk
-import com.homycdev.baton.data.protocol.SessionStatus
 import com.homycdev.baton.data.repo.ApprovalEntry
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
 import com.homycdev.baton.system.DecisionLog
-import com.homycdev.baton.system.NotificationText
-import com.homycdev.baton.ui.components.AgentAvatar
 import com.homycdev.baton.ui.components.relativeTime
 import com.homycdev.baton.ui.components.relativeTimeLong
-import com.homycdev.baton.ui.screens.computer.projectNameOf
 import com.homycdev.baton.ui.screens.home.CountBubble
+import com.homycdev.baton.ui.screens.home.RequestRow
 import com.homycdev.baton.ui.screens.home.SectionHeader
 import com.homycdev.baton.ui.screens.home.rememberScreenClock
 import com.homycdev.baton.ui.screens.home.whereText
@@ -342,85 +339,11 @@ private fun WaitingCard(
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 val count = shown.size + if (onReviewAll != null || more > 0) 1 else 0
                 shown.forEachIndexed { i, entry ->
-                    WaitingRow(entry, now, groupedItemShape(i, count), onClick = { onOpen(entry) })
+                    RequestRow(entry, now, groupedItemShape(i, count), onClick = { onOpen(entry) })
                 }
                 if (onReviewAll != null || more > 0) {
                     ReviewAllRow(more = more, shape = groupedItemShape(count - 1, count), onClick = onReviewAll)
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun WaitingRow(entry: ApprovalEntry, now: Long, shape: Shape, onClick: () -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    val a = entry.approval
-    val title = NotificationText.approvalTitle(a)
-    val project = entry.session?.let(::projectNameOf)
-    val line = NotificationText.approvalText(a)
-    val code = a.kind == ApprovalKind.Command
-    val showRisk = a.kind != ApprovalKind.Question && a.kind != ApprovalKind.Plan
-    val spoken = buildString {
-        append(title).append(". ")
-        append(listOfNotNull(entry.machineName.ifBlank { null }, project).joinToString(", ")).append(". ")
-        append(line.take(160))
-        if (showRisk) append(". ").append(NotificationText.riskLabel(a.risk))
-        append(". ").append(relativeTimeLong(a.createdAt, now))
-    }
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(scheme.surfaceContainerHigh)
-            .clickable(onClickLabel = "Open to answer", role = Role.Button, onClick = onClick)
-            .clearAndSetSemantics {
-                contentDescription = spoken
-                role = Role.Button
-                onClick(label = "Open to answer") {
-                    onClick()
-                    true
-                }
-            }
-            .heightIn(min = 64.dp)
-            .padding(start = 12.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
-        verticalAlignment = Alignment.Top,
-    ) {
-        AgentAvatar(a.agent, status = SessionStatus.Waiting, size = 36.dp)
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(verticalAlignment = Alignment.Top) {
-                Text(
-                    title,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(relativeTime(a.createdAt, now), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    whereText(entry.machineName, project),
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (showRisk) {
-                    Spacer(Modifier.width(8.dp))
-                    RiskTag(a.risk)
-                }
-            }
-            if (line.isNotBlank()) {
-                Text(
-                    if (code) "$ $line" else line,
-                    style = if (code) BatonCode.small else MaterialTheme.typography.bodyMedium,
-                    color = scheme.onSurfaceVariant,
-                    maxLines = if (code) 2 else 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
         }
     }
@@ -453,27 +376,6 @@ private fun ReviewAllRow(more: Int, shape: Shape, onClick: (() -> Unit)?) {
         if (onClick != null) {
             Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = scheme.primary)
         }
-    }
-}
-
-/** Risk in words and shape, never colour alone. */
-@Composable
-private fun RiskTag(risk: Risk, modifier: Modifier = Modifier) {
-    val color = LocalBatonColors.current.risk(risk)
-    val glyph = when (risk) {
-        Risk.Low -> MaterialShapes.Circle
-        Risk.Medium -> MaterialShapes.Diamond
-        Risk.High -> MaterialShapes.Burst
-    }.toShape()
-    Row(
-        modifier
-            .background(color.copy(alpha = 0.14f), CircleShape)
-            .padding(horizontal = 8.dp, vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(Modifier.size(9.dp).background(color, glyph))
-        Spacer(Modifier.width(5.dp))
-        Text(NotificationText.riskLabel(risk), style = MaterialTheme.typography.labelSmall, color = color, maxLines = 1)
     }
 }
 
@@ -672,13 +574,15 @@ private fun decisionGlyph(outcome: DecisionOutcome): Pair<ImageVector, Color> {
     val baton = LocalBatonColors.current
     val neutral = MaterialTheme.colorScheme.onSurfaceVariant
     return when (outcome) {
-        DecisionOutcome.Allowed, DecisionOutcome.Approved, DecisionOutcome.Answered -> Icons.Rounded.Check to baton.idle
+        DecisionOutcome.Allowed, DecisionOutcome.AllowedForSession, DecisionOutcome.Approved, DecisionOutcome.Answered ->
+            Icons.Rounded.Check to baton.idle
         DecisionOutcome.AllowedAlways, DecisionOutcome.ApprovedAutoEdit -> Icons.Rounded.DoneAll to baton.idle
         DecisionOutcome.Denied -> Icons.Rounded.Close to baton.error
         DecisionOutcome.KeptPlanning, DecisionOutcome.Dismissed -> Icons.AutoMirrored.Rounded.Undo to neutral
         DecisionOutcome.AnsweredElsewhere -> Icons.Rounded.Computer to MaterialTheme.colorScheme.primary
         DecisionOutcome.TimedOut -> Icons.Rounded.HourglassEmpty to neutral
         DecisionOutcome.Withdrawn -> Icons.AutoMirrored.Rounded.Undo to neutral
+        DecisionOutcome.Settled -> Icons.Rounded.HorizontalRule to neutral
     }
 }
 

@@ -21,11 +21,48 @@ class MachineNamesTest {
     }
 
     @Test
+    fun unicodeSpacesCollapseLikeTheBridgesJavaScript() {
+        // The bridge's `\s+` also matches NBSP, every space separator, LS/PS and the BOM.
+        assertEquals("Mac Studio", MachineNames.clean("Mac\u00a0Studio"))
+        assertEquals("Mac Studio", MachineNames.clean("Mac\u3000\u2003 Studio"))
+        assertEquals("Mac Studio", MachineNames.clean("\ufeffMac\u2028Studio\u202f"))
+        assertEquals("Mac Studio", MachineNames.clean("Mac \u000b\u000c Studio"))
+        // Not white space for the bridge either: kept as typed.
+        assertEquals("Mac\u200bStudio", MachineNames.clean("Mac\u200bStudio"))
+    }
+
+    @Test
     fun cuttingNeverSplitsAnEmojiOrLeavesASpace() {
         val name = "a".repeat(63) + "🚀" // 63 letters + a rocket (two UTF-16 units)
         assertEquals("a".repeat(63), MachineNames.clean(name))
         val spaced = "a".repeat(63) + " b"
         assertEquals("a".repeat(63), MachineNames.clean(spaced))
+    }
+
+    @Test
+    fun namesFromPairingLinksAreMadeSafeToShow() {
+        // A right-to-left override would make "Studio\u202Eexe.cod" read as another name.
+        assertEquals("Studioexe.cod", MachineNames.forDisplay("Studio\u202Eexe.cod"))
+        assertEquals("Mac Studio", MachineNames.forDisplay("\u2066Mac\u2069\u200f Studio\u200e"))
+        assertEquals("Mac Studio", MachineNames.forDisplay("Mac\nStudio\u0085"))
+        assertEquals("Mac Studio", MachineNames.forDisplay("Mac\u2028\u0007Studio"))
+        assertEquals(MachineNames.MAX_LENGTH, MachineNames.forDisplay("S".repeat(500)).length)
+        assertEquals("🎛️ Studio", MachineNames.forDisplay("🎛️ Studio"))
+    }
+
+    @Test
+    fun aPairedComputerKeepsTheCertificateItTrusts() {
+        val paired = PairedMachine(
+            id = "m_1", name = "Studio", hosts = listOf("studio.local"), port = 22866, fingerprint = "ab".repeat(32),
+            token = "t", deviceId = "d", pairedAt = 1,
+        )
+        assertTrue(paired.trustsCertificate("AB".repeat(32)))
+        assertTrue(paired.trustsCertificate("ab:".repeat(31) + "ab"))
+        assertFalse(paired.trustsCertificate("cd".repeat(32)))
+        val message = alreadyPairedMessage("Studio")
+        assertTrue(message, message.startsWith("Studio is already paired with this phone, with a different certificate"))
+        assertTrue(message, message.contains("forget Studio in its Computer settings first, then pair again"))
+        assertTrue(wrongComputerMessage("Studio").contains("isn't Studio"))
     }
 
     @Test

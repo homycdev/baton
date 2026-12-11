@@ -370,14 +370,18 @@ private fun ComputerSettingsContent(
                 title = "$name removed this phone",
                 body = "Pair again to reconnect, or forget this computer.",
                 primary = "Pair again" to onPair,
+                primaryIcon = Icons.Rounded.QrCodeScanner,
                 secondary = "Forget" to { forgetting = true },
             )
+            // Baton never swaps the certificate of a paired computer (a pairing code could name any computer): the
+            // way to trust a new identity is to forget this one, then pair again.
             identityProblem -> ProblemBanner(
                 icon = Icons.Rounded.GppMaybe,
                 title = "This computer's identity changed",
-                body = "Don't continue unless you reinstalled the Baton bridge or reset its certificate. " +
-                    "Pair again to trust the new identity.",
-                primary = "Pair again" to onPair,
+                body = "Don't trust it unless you reinstalled Baton bridge there or reset its certificate. If you did, " +
+                    "forget this computer, then pair it again.",
+                primary = "Forget" to { forgetting = true },
+                primaryIcon = Icons.Rounded.Delete,
                 secondary = null,
             )
         }
@@ -561,7 +565,7 @@ private fun ComputerSettingsContent(
                     )
                 }
             }
-            if (state.link == LinkState.Unauthorized || identityProblem) {
+            if (state.link == LinkState.Unauthorized) {
                 item { shape ->
                     ClickRow(
                         shape = shape,
@@ -714,6 +718,7 @@ private fun ProblemBanner(
     title: String,
     body: String,
     primary: Pair<String, () -> Unit>,
+    primaryIcon: ImageVector,
     secondary: Pair<String, () -> Unit>?,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -739,7 +744,7 @@ private fun ProblemBanner(
                     shapes = ButtonDefaults.shapes(),
                     colors = ButtonDefaults.buttonColors(containerColor = cs.error, contentColor = cs.onError),
                 ) {
-                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(primaryIcon, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(primary.first)
                 }

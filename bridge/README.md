@@ -150,8 +150,11 @@ own checkout:
   have to install them again, and large repositories take disk space for every run.
 - The repository's git hooks do not run while the worktree is created.
 - The app's **Discard** removes a run's worktree (`git worktree remove --force`) and, if you choose,
-  its branch. It only ever touches folders it created in `~/.baton/worktrees` and `baton/` branches.
-  Work in a worktree that was not committed is lost when you discard it.
+  its branch. It only ever touches folders it created in `~/.baton/worktrees` and `baton/` branches,
+  and in your repository only that worktree's own bookkeeping (it never runs `git worktree prune`, so
+  your own worktrees on a disk that is not mounted stay registered). Work in a worktree that was not
+  committed is lost when you discard it. Discard is refused while another session still works in the
+  worktree, for example a `claude` you opened in that folder, or the original of a run you took over.
 - To keep a run, ask its agent (or merge yourself) to bring the `baton/…` branch into your branch.
 
 You can also clean up by hand: `git worktree list` in the repository shows Baton's worktrees, and

@@ -65,6 +65,37 @@ describe('user text classification', () => {
     assert.equal(crossSessionMessage('<cross-session-message>no name</cross-session-message>')?.from, 'another session');
   });
 
+  it("reads the sender of an envelope whatever attributes come first, as Claude Code writes them", () => {
+    const raw = '<cross-session-message from="uds:/tmp/peer.sock" from-session="s1" from-name="reviewer" from-mode="prompting">\nfound a bug\n</cross-session-message>';
+    assert.deepEqual(crossSessionMessage(raw), { from: 'reviewer', body: 'found a bug' });
+    assert.deepEqual(crossSessionMessage(`Note:\n${raw}\nend`, false), { from: 'reviewer', body: 'found a bug' });
+    assert.equal(crossSessionMessage('<cross-session-messages>x</cross-session-message>'), undefined, 'another tag');
+    assert.equal(crossSessionMessage(`${raw} trailing`), undefined, 'not the whole text');
+  });
+
+  it('takes time linear in the text: tags without an end cannot stall the bridge', () => {
+    // About 270-450 KB each: a pasted file or `!cat` output; the backtracking regexes took seconds per line here.
+    const n = 20_000;
+    const t0 = performance.now();
+    for (const raw of [
+      '<command-name '.repeat(n),
+      `${'<command-name '.repeat(n)}</command-name>`,
+      `<x>${'<bash-stdout '.repeat(n)}`,
+      '<task-notification '.repeat(n),
+      `<cross-session-message from-name="x">${'<cross-session-message '.repeat(n)}`,
+    ]) {
+      assert.equal(classifyUserText(raw)?.kind, 'user');
+    }
+    assert.equal(crossSessionMessage('<cross-session-message '.repeat(n), false), undefined);
+    assert.equal(crossSessionMessage(`${'<cross-session-message '.repeat(n)}</cross-session-message>`, false), undefined);
+    assert.equal(taskNotification('<task-notification '.repeat(n)), undefined);
+    // A queued cross-session note whose origin does not carry the text: its envelope is searched for.
+    const m = mapAll([queuedLine(ctx, 'q-big', '<cross-session-message '.repeat(n), 1, { origin: { kind: 'peer', from: 'session' } })]);
+    assert.equal(m.size, 0);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 1000, `took ${Math.round(ms)} ms`);
+  });
+
   it('reads task notifications', () => {
     const n = taskNotification(taskNotificationText('w123', 'toolu_wf', 'completed', 'All three agents finished'));
     assert.deepEqual(n, { taskId: 'w123', toolUseId: 'toolu_wf', status: 'completed', summary: 'All three agents finished' });

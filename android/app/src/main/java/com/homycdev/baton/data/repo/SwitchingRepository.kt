@@ -175,6 +175,8 @@ internal class SwitchingRepository(
     // Pairing always talks to real computers, even while the demo is on screen.
     override suspend fun pair(link: PairingLink): Result<PairedMachine> = real.pair(link)
 
+    override fun pairedComputer(machineId: String): PairedMachine? = real.pairedComputer(machineId)
+
     override suspend fun probeFingerprint(host: String, port: Int): Result<String> =
         real.probeFingerprint(host, port)
 

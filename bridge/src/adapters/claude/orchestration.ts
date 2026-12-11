@@ -649,7 +649,10 @@ function mergeWorkflow(o: Orchestration, e: Entry | undefined, live: boolean, no
   const all: OrchestrationAgent[] = [...run.agents.values()].map((a) => {
     const p = a.progress;
     let st: AgentRunStatus = a.status;
-    if (terminal && (st === 'running' || st === 'queued')) st = st === 'queued' ? 'skipped' : 'failed';
+    // Agents still open in the journal end with the run, as in finishOrchestration: done when it completed (its
+    // result lines can lag the notification), failed when it did not; queued ones never ran.
+    if (terminal && st === 'queued') st = 'skipped';
+    else if (terminal && st === 'running') st = status === 'completed' ? 'done' : 'failed';
     const out: OrchestrationAgent = { id: a.id, label: a.label, status: st };
     if (a.phase) out.phase = a.phase;
     if (p?.startedAt !== undefined) out.startedAt = p.startedAt;

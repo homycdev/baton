@@ -461,6 +461,7 @@ private fun RunOptionsCard(
                 )
             } else {
                 AgentOptions(
+                    agent = agent,
                     info = info,
                     options = options,
                     enabled = enabled,

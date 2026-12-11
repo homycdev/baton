@@ -186,6 +186,62 @@ class TranscriptRowsTest {
         assertEquals(listOf("e1", "e2"), closed.single().editIds)
     }
 
+    private fun nudge(id: String, ts: Long, turnId: String? = null) =
+        TranscriptItem(id = id, kind = ItemKind.User, ts = ts, text = "Use the word computer", via = MessageVia.Nudge, from = "Baton", turnId = turnId)
+
+    @Test
+    fun aNudgeToAnAgentThatFinishedStartsItsOwnTurn() {
+        // The edit turn took 2 minutes; 30 minutes later a nudge gets a one-line reply.
+        val items = listOf(
+            item("u1", ItemKind.User, t0),
+            edit("e1", "pricing-faq.mdx", t0 + 30_000),
+            item("a1", ItemKind.Assistant, t0 + 120_000),
+            nudge("n1", t0 + 1_920_000),
+            item("a2", ItemKind.Assistant, t0 + 1_925_000),
+        )
+        val rows = TranscriptRows.build(items, lastTurnOpen = false)
+        val end = rows.filterIsInstance<TranscriptRow.TurnEnd>().single()
+        // The summary stays under its own turn, with its own duration; the nudge's reply changed nothing.
+        assertEquals("turn:a1", end.key)
+        assertEquals(120_000L, end.durationMs)
+        assertEquals(listOf("e1"), end.editIds)
+        assertEquals("turn:a1", rows[rows.indexOfFirst { it.key == "a1" } + 1].key)
+    }
+
+    @Test
+    fun aNudgeDeliveredBetweenToolCallsStaysInTheRunningTurn() {
+        val items = listOf(
+            item("u1", ItemKind.User, t0),
+            edit("e1", "src/a.kt", t0 + 1_000),
+            nudge("n1", t0 + 2_000),
+            edit("e2", "src/b.kt", t0 + 3_000),
+            item("a1", ItemKind.Assistant, t0 + 4_000),
+        )
+        val end = TranscriptRows.build(items, lastTurnOpen = false).filterIsInstance<TranscriptRow.TurnEnd>().single()
+        assertEquals(listOf("e1", "e2"), end.editIds)
+        assertEquals("turn:a1", end.key)
+        // While the agent is still writing its message, a nudge joins the turn too.
+        val streaming = listOf(
+            item("u1", ItemKind.User, t0),
+            edit("e1", "src/a.kt", t0 + 1_000),
+            item("a1", ItemKind.Assistant, t0 + 2_000, streaming = true),
+            nudge("n1", t0 + 3_000),
+        )
+        assertTrue(TranscriptRows.build(streaming, lastTurnOpen = false).filterIsInstance<TranscriptRow.TurnEnd>().single().editIds == listOf("e1"))
+    }
+
+    @Test
+    fun turnIdsDecideWhenTheBridgeSendsThem() {
+        val sameTurn = listOf(
+            item("u1", ItemKind.User, t0).copy(turnId = "t1"),
+            edit("e1", "src/a.kt", t0 + 1_000).copy(turnId = "t1"),
+            item("a1", ItemKind.Assistant, t0 + 2_000).copy(turnId = "t1"),
+            nudge("n1", t0 + 3_000, turnId = "t1"),
+            edit("e2", "src/b.kt", t0 + 4_000).copy(turnId = "t1"),
+        )
+        assertEquals(listOf("e1", "e2"), TranscriptRows.build(sameTurn, lastTurnOpen = false).filterIsInstance<TranscriptRow.TurnEnd>().single().editIds)
+    }
+
     @Test
     fun deniedOrFailedEditsChangeNothing() {
         val items = listOf(

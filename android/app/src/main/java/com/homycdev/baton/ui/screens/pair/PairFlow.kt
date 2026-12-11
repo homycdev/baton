@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.homycdev.baton.data.protocol.PairingLink
 import com.homycdev.baton.data.repo.BatonRepository
 import com.homycdev.baton.data.repo.PairedMachine
+import com.homycdev.baton.data.repo.trustsCertificate
 import com.homycdev.baton.data.settings.AppSettingsStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -22,9 +23,10 @@ internal sealed interface PairPhase {
 
     /**
      * A pairing link that didn't come from Baton's own scanner (another app, a web page, a pasted link): the user
-     * checks the computer, its address and its fingerprint before anything is sent.
+     * checks the computer, its address and its fingerprint before anything is sent. [known]: the link names a computer
+     * this phone already paired.
      */
-    data class ReviewLink(val link: PairingLink, val external: Boolean) : PairPhase
+    data class ReviewLink(val link: PairingLink, val external: Boolean, val known: KnownComputer? = null) : PairPhase
 
     /** Manual step 1: connecting to read the certificate fingerprint. */
     data class Probing(val host: String, val port: Int) : PairPhase
@@ -38,6 +40,13 @@ internal sealed interface PairPhase {
 
     data class Failed(val problem: PairProblem, val manual: Boolean) : PairPhase
 }
+
+/**
+ * The computer a pairing link names is already paired with this phone, as [name]. With [sameCertificate] pairing again
+ * updates it in place (new addresses, a new sign-in); otherwise Baton refuses: it never swaps the certificate of a
+ * paired computer (see [com.homycdev.baton.data.repo.BatonException.ALREADY_PAIRED]).
+ */
+internal data class KnownComputer(val name: String, val sameCertificate: Boolean)
 
 /**
  * One pairing attempt, kept outside the composition so rotating the phone neither cancels an
@@ -77,7 +86,8 @@ internal class PairFlow(
     fun review(link: PairingLink, external: Boolean) {
         job?.cancel()
         lastAttempt = null
-        _phase.value = PairPhase.ReviewLink(link, external)
+        val known = repo.pairedComputer(link.machineId)?.let { KnownComputer(it.name, it.trustsCertificate(link.fingerprint)) }
+        _phase.value = PairPhase.ReviewLink(link, external, known)
     }
 
     /** The user checked the reviewed link: pair with it. */

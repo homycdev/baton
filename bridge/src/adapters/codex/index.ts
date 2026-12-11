@@ -1225,13 +1225,18 @@ export class CodexAdapter implements AgentAdapter {
     this.publish(t);
   }
 
+  /** A folder's project name in notices: the one phones list its sessions under (a fan-out checkout: its repository's). */
+  private projectLabel(cwd: string): string {
+    return this.hub?.projectNameOf(cwd) ?? projectName(cwd);
+  }
+
   private turnNotice(t: ThreadState, turnId: string | undefined, lastMessage: string | undefined): void {
     if (turnId && t.notifiedTurn === turnId) return;
     t.notifiedTurn = turnId;
     this.hub?.notice({
       kind: 'turn_complete',
       level: 'success',
-      title: `Codex finished · ${projectName(t.info.cwd)}`,
+      title: `Codex finished · ${this.projectLabel(t.info.cwd)}`,
       ...(lastMessage ? { body: oneLine(lastMessage, 300) } : {}),
       sessionId: t.sid,
     });
@@ -1821,7 +1826,7 @@ export class CodexAdapter implements AgentAdapter {
       roster.finish(turn.status === 'failed' ? 'failed' : turn.status === 'interrupted' ? 'interrupted' : 'completed', Date.now());
       this.emitRoster(t, roster);
     }
-    const project = projectName(t.info.cwd);
+    const project = this.projectLabel(t.info.cwd);
     if (turn.status === 'failed') {
       const message = isRecord(turn.error) ? (text(turn.error.message) ?? 'The turn failed') : 'The turn failed';
       this.emitItem(t, { id: transcriptId(turnId, 'error'), kind: 'error', ts: Date.now(), text: message, ...(turnId ? { turnId } : {}) });

@@ -80,6 +80,25 @@ class DecisionLogTest {
     }
 
     @Test
+    fun anAlwaysAnswerKeepsTheBridgesWordsForItsRule() {
+        val label = "Allow edits for this session"
+        val withLabel = entry("a1").let { it.copy(approval = it.approval.copy(alwaysLabel = label)) }
+        assertEquals(label, decisionRecord(withLabel, Decision.ALLOW_ALWAYS, "phone", false, 1).alwaysLabel)
+        // Only an "always" answer needs it.
+        assertEquals(null, decisionRecord(withLabel, Decision.ALLOW, "phone", false, 1).alwaysLabel)
+    }
+
+    @Test
+    fun theRuleScopeSurvivesARestart() = runBlocking {
+        val store = restart()
+        val withLabel = entry("a1").let { it.copy(approval = it.approval.copy(alwaysLabel = "Allow for this session")) }
+        DecisionLog.record(withLabel, Decision.ALLOW_ALWAYS, "phone", at = now - 1_000)
+        store.flush()
+        restart()
+        assertEquals("Allow for this session", DecisionLog.records.value.single().alwaysLabel)
+    }
+
+    @Test
     fun onlyThePhoneAnswersFromNotifications() {
         assertFalse(decisionRecord(entry("a1"), Decision.ALLOW, "local", viaNotification = true, at = 1).viaNotification)
         assertFalse(decisionRecord(entry("a1"), Decision.DENY, "timeout", viaNotification = true, at = 1).viaNotification)

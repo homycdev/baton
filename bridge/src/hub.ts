@@ -16,7 +16,7 @@ import {
   type TranscriptItem,
 } from './protocol.js';
 import { log } from './log.js';
-import { SessionMetaStore, type SessionMeta } from './session-meta.js';
+import { SessionMetaStore, isInside, type SessionMeta } from './session-meta.js';
 import { wireInt, wireItem, wireSession } from './wire.js';
 
 /** A connected phone, as seen by the hub. Implemented by the WebSocket server. */
@@ -48,6 +48,16 @@ interface PendingApproval {
 }
 
 const MAX_NOTICES = 50;
+
+/** Running, or open on the computer: not a past session. */
+export function isLiveSession(s: Session): boolean {
+  return s.control !== 'history' && s.status !== 'ended';
+}
+
+/** `cwd` is the checkout `dir` or a folder inside it (a cheap prefix test first: this runs for every session update). */
+function worksIn(cwd: string | undefined, dir: string): boolean {
+  return !!cwd && cwd.startsWith(dir) && isInside(cwd, dir);
+}
 
 export function sessionId(agent: Agent, nativeId: string): string {
   return `${agent}:${nativeId}`;
@@ -108,8 +118,10 @@ export class Hub {
   /** Insert or replace a session as the adapter sees it. Events are coalesced per tick. */
   upsertSession(session: Session): void {
     session.lastActivity = truncateHead(session.lastActivity, LIMITS.lastActivityMax);
+    const prev = this.base.get(session.id);
     this.base.set(session.id, wireSession(session));
     this.markDirty(session.id);
+    this.checkoutsChanged(session.id, session.cwd, prev?.cwd);
   }
 
   /** Patch selected fields of an existing session. No-op if unknown. */
@@ -120,7 +132,9 @@ export class Hub {
   }
 
   removeSession(id: string): void {
-    if (!this.base.delete(id)) return;
+    const prev = this.base.get(id);
+    if (!prev || !this.base.delete(id)) return;
+    this.checkoutsChanged(id, prev.cwd);
     this.publishedJson.delete(id);
     this.dirty.delete(id);
     for (const [aid, p] of this.approvals) {
@@ -187,6 +201,46 @@ export class Hub {
     if (!this.meta.move(from, to)) return;
     if (this.base.has(from)) this.markDirty(from);
     if (this.base.has(to)) this.markDirty(to);
+  }
+
+  /**
+   * A takeover forked `from` into `to` while `from` is still open on the computer: both are part of the run and
+   * work in its checkout (phones show one session per run, the one they control), until it is discarded.
+   */
+  copySessionMeta(from: string, to: string): void {
+    if (!this.meta.copy(from, to)) return;
+    if (this.base.has(to)) this.markDirty(to);
+    if (this.base.has(from)) this.markDirty(from);
+  }
+
+  /**
+   * An adapter's session goes on under a new id in the same process (Claude Code's /clear starts a new
+   * conversation): what the core keeps for the session, its fan-out record, goes along.
+   */
+  rekeySession(from: string, to: string): void {
+    this.moveSessionMeta(from, to);
+  }
+
+  /**
+   * The name phones know the project in `cwd` by: a Baton checkout (`<repo>-<group8>-<index>`, PROTOCOL §6) goes
+   * by its repository's name, like its sessions; undefined for any other folder (its own name applies).
+   */
+  projectNameOf(cwd: string | undefined): string | undefined {
+    const repo = cwd ? this.meta.checkoutRepo(cwd) : undefined;
+    return repo ? path.basename(repo) || undefined : undefined;
+  }
+
+  /**
+   * The checkout at `wtPath` was removed: every session recorded in it (a run and the copy a takeover made of
+   * it) keeps its group and is still named after the repository, without the worktree.
+   */
+  worktreeDiscarded(wtPath: string): void {
+    const target = path.resolve(wtPath);
+    for (const [id, wt] of [...this.meta.worktreeHolders()]) {
+      if (path.resolve(wt.path) !== target) continue;
+      const meta = this.meta.get(id);
+      this.setSessionMeta(id, { group: meta?.group, formerWorktree: { path: wt.path, repoPath: wt.repoPath } });
+    }
   }
 
   // ---------------------------------------------------------------- transcript (adapter side)
@@ -431,16 +485,30 @@ export class Hub {
     const wt = meta?.worktree;
     if (wt) {
       out.worktree = wt;
-      // A run still open elsewhere cannot be stopped from here, so its checkout cannot go either.
-      const live = s.control !== 'history' && s.status !== 'ended';
-      out.capabilities = { ...s.capabilities, discardWorktree: !live || s.capabilities.stop || s.capabilities.interrupt };
-      // The checkout folder is named `<repo>-<group8>-<index>`: show the repository's name instead.
-      if (path.resolve(s.cwd || '/') === path.resolve(wt.path)) out.projectName = path.basename(wt.repoPath) || s.projectName;
+      // A run still open elsewhere cannot be stopped from here, so its checkout cannot go either; nor can a
+      // checkout another session still works in (the original of a copy, a terminal opened in the folder).
+      const stoppable = !isLiveSession(s) || s.capabilities.stop || s.capabilities.interrupt;
+      out.capabilities = { ...s.capabilities, discardWorktree: stoppable && !this.othersWorkIn(wt.path, s.id) };
     } else if (s.capabilities.discardWorktree !== undefined) {
       const { discardWorktree: _unused, ...caps } = s.capabilities;
       out.capabilities = caps;
     }
+    // The checkout folder is named `<repo>-<group8>-<index>`: show the repository's name instead (also once discarded).
+    const checkout = wt ?? meta?.formerWorktree;
+    if (checkout && path.resolve(s.cwd || '/') === path.resolve(checkout.path)) out.projectName = path.basename(checkout.repoPath) || s.projectName;
     return wireSession(out);
+  }
+
+  private othersWorkIn(dir: string, except: string): boolean {
+    for (const s of this.base.values()) if (s.id !== except && isLiveSession(s) && worksIn(s.cwd, dir)) return true;
+    return false;
+  }
+
+  /** A session in a recorded checkout came, went or changed: the runs recorded there may now be discardable or not. */
+  private checkoutsChanged(id: string, ...cwds: (string | undefined)[]): void {
+    for (const [holder, wt] of this.meta.worktreeHolders()) {
+      if (holder !== id && cwds.some((c) => worksIn(c, wt.path))) this.markDirty(holder);
+    }
   }
 
   private markDirty(id: string): void {

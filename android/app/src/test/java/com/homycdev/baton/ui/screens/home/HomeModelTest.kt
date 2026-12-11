@@ -130,7 +130,11 @@ class HomeModelTest {
         assertEquals(listOf("failed", "doneNew", "doneOld"), model.unread.map { it.session.id })
         val m1 = model.computers.first { it.machine.id == "m1" }
         assertEquals("runningUnread", m1.recent.first().session.id)
-        assertEquals(3, m1.needsYou)
+        // Finished and failed turns are new results, not "need you".
+        assertEquals(0, m1.needsYou)
+        assertEquals(3, m1.fresh)
+        assertEquals(0, model.needsYou)
+        assertEquals(3, model.fresh)
         assertEquals(1, m1.working)
         val m2 = model.computers.first { it.machine.id == "m2" }
         assertEquals(listOf("offlineUnread"), m2.recent.map { it.session.id })
@@ -353,7 +357,8 @@ class HomeModelTest {
         )
         val plain = buildHomeModel(listOf(machine("m1")), sessions, emptyList(), now)
         assertEquals(3, plain.unread.size)
-        assertEquals(3, plain.needsYou)
+        assertEquals(0, plain.needsYou)
+        assertEquals(3, plain.fresh)
         val model = buildHomeModel(
             listOf(machine("m1")),
             sessions,
@@ -364,9 +369,90 @@ class HomeModelTest {
         )
         // One card for the fan-out instead of two "done" cards.
         assertEquals(listOf("solo"), model.unread.map { it.session.id })
+        assertEquals(2, model.fresh)
+        assertFalse("nothing to answer", model.hasNeedsYou)
+        assertEquals("2 new", homeSubtitle(model))
+    }
+
+    @Test
+    fun needYouMeansTheSameNumberAsTheBadgeTheShadeAndTheTile() {
+        val machines = listOf(machine("m1"), machine("m2"))
+        val sessions = listOf(
+            session("asks", status = SessionStatus.Waiting),
+            session("terminal", machineId = "m2", status = SessionStatus.Waiting),
+            session("done", unread = true),
+            session("failed", machineId = "m2", status = SessionStatus.Error, unread = true),
+            session("working", status = SessionStatus.Running),
+        )
+        val approvals = listOf(approval("a1", "asks"))
+        val model = buildHomeModel(machines, sessions, approvals, now, fanOutsAwaiting = 1)
+        val shade = com.homycdev.baton.system.StatusSummary.snapshot(machines, sessions, approvals)
         assertEquals(2, model.needsYou)
-        assertTrue(model.hasNeedsYou)
-        assertEquals("2 need you", homeSubtitle(model))
+        assertEquals(shade.needsYou, model.needsYou)
+        assertEquals(3, model.fresh)
+        assertEquals("1 working · 2 need you · 3 new", homeSubtitle(model))
+        // Per computer: the same rule.
+        val byId = model.computers.associateBy { it.id }
+        assertEquals(1, byId.getValue("m1").needsYou)
+        assertEquals(1, byId.getValue("m1").fresh)
+        assertEquals("1 working · 1 needs you · 1 new", computerActivity(byId.getValue("m1"), "now"))
+        assertEquals("1 needs you · 1 new", computerActivity(byId.getValue("m2"), "now"))
+    }
+
+    @Test
+    fun needsYouShowsTheMostUrgentRequestsAsCardsAndCapsTheRest() {
+        val sessions = (1..4).map { session("s$it", status = SessionStatus.Waiting) } +
+            listOf(session("term1", status = SessionStatus.Waiting), session("term2", status = SessionStatus.Waiting))
+        val approvals = (1..4).map { approval("a$it", "s$it", createdAt = now - 10_000L * it) }
+        val model = buildHomeModel(listOf(machine("m1")), sessions, approvals, now)
+        assertEquals(6, model.needsYou)
+
+        val (shown, hidden) = needsYouItems(model, showAll = false)
+        assertEquals(HomeSectionPreview, shown.size)
+        assertEquals(3, hidden)
+        val requests = shown.filterIsInstance<NeedsItem.Request>()
+        assertEquals(listOf(true, true, false), requests.map { it.full })
+        assertEquals("Show all · 3 more", showAllLabel(hidden))
+
+        val (all, none) = needsYouItems(model, showAll = true)
+        assertEquals(6, all.size)
+        assertEquals(0, none)
+        // Only the first two requests are full cards; the sessions waiting elsewhere come last.
+        assertEquals(2, all.count { it is NeedsItem.Request && it.full })
+        assertEquals(listOf("term1", "term2").toSet(), all.filterIsInstance<NeedsItem.Waiting>().map { it.entry.session.id }.toSet())
+        assertEquals("Show fewer", showAllLabel(0))
+        assertEquals(all.size, all.map { it.key }.toSet().size)
+    }
+
+    @Test
+    fun takingOverASessionThatRunsElsewhereAsksFirst() {
+        val caps = SessionCapabilities(takeover = true)
+        val terminal = session("t", control = Control.Observed, caps = caps)
+        val history = session("h", control = Control.History, caps = caps)
+        assertTrue(SessionQuickAction.TakeOver in quickActionsFor(terminal))
+        // Like the session screen: a live terminal session may fork a copy in the same folder, so the card warns.
+        assertTrue(takeoverNeedsConfirmation(terminal))
+        // History resumes at once.
+        assertTrue(SessionQuickAction.TakeOver in quickActionsFor(history))
+        assertFalse(takeoverNeedsConfirmation(history))
+    }
+
+    @Test
+    fun recentChatsKeepTheirPlacesWhileShown() {
+        val a = session("a", updatedAt = now - 1_000)
+        val b = session("b", updatedAt = now - 2_000)
+        val c = session("c", updatedAt = now - 3_000)
+        val first = stableRecentChats(emptyList(), listOf(a, b, c))
+        assertEquals(listOf("a", "b", "c"), first.map { it.session.id })
+        // "c" starts working and jumps to the top of the live order: on screen, the rows stay where they are.
+        val live = listOf(c.copy(session = c.session.copy(status = SessionStatus.Running)), a, b)
+        val shown = stableRecentChats(first.map { it.key }, live)
+        assertEquals(listOf("a", "b", "c"), shown.map { it.session.id })
+        assertEquals(SessionStatus.Running, shown.last().session.status)
+        // A chat new to the list joins at the end; one that left it goes.
+        val d = session("d", status = SessionStatus.Running)
+        val next = stableRecentChats(shown.map { it.key }, listOf(d, c, a))
+        assertEquals(listOf("a", "c", "d"), next.map { it.session.id })
     }
 
     @Test

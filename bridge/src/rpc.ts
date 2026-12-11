@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AgentAdapter, StartOptions } from './adapters/types.js';
 import { discardWorktree, startRun, type Isolation } from './fanout.js';
-import type { Hub, HubConnection } from './hub.js';
+import { isLiveSession, type Hub, type HubConnection } from './hub.js';
 import { log } from './log.js';
 import {
   BatonError,
@@ -346,8 +346,13 @@ export async function handleRequest(
       if (!s.capabilities.takeover) throw new BatonError('unsupported', 'This session cannot be taken over');
       const { adapter, nativeId } = hub.route(id);
       const session = await adapter.takeover(nativeId);
-      // A fork continues the run: its fan-out group and worktree go with it.
-      if (session.id !== id) hub.moveSessionMeta(id, session.id);
+      if (session.id !== id) {
+        // A fork continues the run: its fan-out group and worktree go with it. An original still open on the
+        // computer keeps them too: it works in the same checkout, which neither may then discard under the other.
+        const original = hub.getSession(id);
+        if (original && isLiveSession(original)) hub.copySessionMeta(id, session.id);
+        else hub.moveSessionMeta(id, session.id);
+      }
       return { session: hub.present(session) };
     }
 

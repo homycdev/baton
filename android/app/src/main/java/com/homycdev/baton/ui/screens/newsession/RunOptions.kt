@@ -1,6 +1,7 @@
 package com.homycdev.baton.ui.screens.newsession
 
 import com.homycdev.baton.data.protocol.AgentInfo
+import com.homycdev.baton.ui.screens.session.SessionText
 import kotlinx.serialization.Serializable
 
 /*
@@ -41,16 +42,6 @@ internal fun effectiveEffort(chosen: String?, info: AgentInfo?): String? {
     return chosen?.takeIf { it in efforts } ?: info?.defaultEffort?.takeIf { it in efforts }
 }
 
-/** One short line under an effort level in its menu. */
-internal fun effortDescription(effort: String): String? = when (effort.lowercase()) {
-    "minimal" -> "Answers right away, with almost no thinking"
-    "low" -> "Quick answers, light thinking"
-    "medium" -> "A balance of speed and depth"
-    "high" -> "Thinks things through on harder work"
-    "xhigh" -> "More thinking for tricky problems"
-    "max" -> "The deepest thinking: slowest, and uses the most of your plan"
-    else -> null
-}
 
 /** The one-line explanation next to the Ultracode switch. */
 internal const val UltracodeExplanation =
@@ -98,7 +89,8 @@ internal fun effortChoices(info: AgentInfo?): List<MenuChoice> {
     val efforts = info?.efforts.orEmpty()
     if (efforts.isEmpty()) return emptyList()
     val default = info?.defaultEffort?.takeIf { it in efforts }
-    val list = efforts.map { MenuChoice(it, effortLabel(it), effortDescription(it), it == default) }
+    // The same words as the session's effort sheet (SessionText.effortMeaning): one description per level everywhere.
+    val list = efforts.mapIndexed { i, it -> MenuChoice(it, effortLabel(it), SessionText.effortMeaning(it, i, efforts.size), it == default) }
     return if (default != null) list else listOf(MenuChoice(null, "Default", "The agent decides", true)) + list
 }
 

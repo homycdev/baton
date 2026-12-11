@@ -66,6 +66,13 @@ internal interface ConnectionHost {
 
     /** Publish state changed by the frames processed so far. */
     fun afterBatch()
+
+    /**
+     * The computer revoked this phone (`baton devices revoke` closes its link with 4001 "Device revoked"): drop what
+     * is kept about it on this phone. Called before the link turns Unauthorized. A 401 alone doesn't mean this (a
+     * reset bridge answers the same).
+     */
+    fun onRevoked(machineId: String) {}
 }
 
 /**
@@ -343,6 +350,11 @@ internal class MachineConnection(
                         park(unauthorizedMessage())
                         return
                     }
+                    LinkEnd.Revoked -> {
+                        host.onRevoked(machineId)
+                        park(revokedMessage())
+                        return
+                    }
                     is LinkEnd.Rejected -> {
                         fail(LinkState.Error, end.message)
                         waitBackoff(attempt++)
@@ -502,7 +514,7 @@ internal class MachineConnection(
             return RaceOutcome.Lost(
                 LinkState.Error,
                 "${machine.name} presented a different certificate than when you paired. If you reinstalled or " +
-                    "reset Baton bridge there, pair again; otherwise don't trust this network.",
+                    "reset Baton bridge there, forget it in Baton and pair again; otherwise don't trust this network.",
             )
         }
         val refused = failures.isNotEmpty() &&
@@ -599,10 +611,11 @@ internal class MachineConnection(
                 }
             }
             is Inbound.Closed -> end.complete(
-                if (isUnauthorizedClose(frame.code, frame.reason)) {
-                    LinkEnd.Unauthorized
-                } else {
-                    LinkEnd.Dropped(link.helloDone, "${machine.name} closed the connection" + frame.reason.let { if (it.isBlank()) "." else ": $it" })
+                when (closeKind(frame.code, frame.reason)) {
+                    CloseKind.Revoked -> LinkEnd.Revoked
+                    CloseKind.Unauthorized -> LinkEnd.Unauthorized
+                    CloseKind.Other ->
+                        LinkEnd.Dropped(link.helloDone, "${machine.name} closed the connection" + frame.reason.let { if (it.isBlank()) "." else ": $it" })
                 },
             )
             is Inbound.Failure -> end.complete(
@@ -676,15 +689,12 @@ internal class MachineConnection(
     private fun unauthorizedMessage() =
         "${machine.name} no longer accepts this phone (it was removed or the bridge was reset). Pair again to reconnect."
 
+    private fun revokedMessage() =
+        "${machine.name} removed this phone, so Baton deleted the chats, notices and history it kept from it. Pair " +
+            "again to reconnect, or forget this computer."
+
     private fun lostCredentialsMessage() =
         "The saved pairing for ${machine.name} can't be read on this phone anymore. Pair again to reconnect."
-
-    /** The bridge closes revoked devices with 4001 "Device revoked"; 44xx / policy+auth are treated alike. */
-    private fun isUnauthorizedClose(code: Int, reason: String): Boolean =
-        code == 4001 || code == 4401 || code == 4403 ||
-            reason.contains("revoked", ignoreCase = true) ||
-            reason.contains("unauthorized", ignoreCase = true) ||
-            (code == 1008 && reason.contains("auth", ignoreCase = true))
 
     private fun describe(error: Throwable): String = when {
         error.isPinMismatch() -> "certificate mismatch"
@@ -715,6 +725,9 @@ internal class MachineConnection(
 
     private sealed interface LinkEnd {
         data object Unauthorized : LinkEnd
+
+        /** Closed with 4001 "Device revoked": this phone was removed on the computer. */
+        data object Revoked : LinkEnd
         class Rejected(val message: String) : LinkEnd
         class Dropped(val wasReady: Boolean, val message: String?) : LinkEnd
     }
@@ -853,4 +866,18 @@ internal class MachineConnection(
         private const val LINGER_MS = 30_000L
         private const val MAX_BATCH = 128
     }
+}
+
+/** Why a bridge closed the link: revoked this phone, refused it otherwise, or anything else. */
+internal enum class CloseKind { Revoked, Unauthorized, Other }
+
+/**
+ * `baton devices revoke` closes the device's sockets with 4001 "Device revoked" (PROTOCOL §1.1): only that says this
+ * phone was removed for good. 44xx and policy closes about auth are other refusals.
+ */
+internal fun closeKind(code: Int, reason: String): CloseKind = when {
+    code == 4001 || reason.contains("revoked", ignoreCase = true) -> CloseKind.Revoked
+    code == 4401 || code == 4403 || reason.contains("unauthorized", ignoreCase = true) ||
+        (code == 1008 && reason.contains("auth", ignoreCase = true)) -> CloseKind.Unauthorized
+    else -> CloseKind.Other
 }

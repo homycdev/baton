@@ -1,5 +1,6 @@
 package com.homycdev.baton.ui.screens.session
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -154,6 +155,13 @@ fun SessionScreen(
     val entry = (load as? SessionLoad.Loaded)?.entry
 
     // What's on screen (notifications for it are suppressed) + "seen" bookkeeping.
+    // Take over / Resume outcomes, also one that arrived while this screen was recreated (rotation).
+    val activity = LocalActivity.current
+    LaunchedEffect(actions) { actions.deliverTakeovers() }
+    DisposableEffect(actions) {
+        onDispose { if (activity?.isChangingConfigurations != true) actions.forgetTakeover() }
+    }
+
     DisposableEffect(machineId, sessionId) {
         ForegroundState.setOpenSession(machineId, sessionId)
         onDispose {
@@ -446,7 +454,7 @@ private fun SessionContent(
             SessionStatusStrip(
                 entry = entry,
                 toolsInTurn = toolsInTurn,
-                pendingApprovals = approvals.size,
+                pendingKinds = approvals.map { it.approval.kind },
                 stopping = actions.stopping,
                 onOpenFanOut = onOpenFanOut,
                 onOpenDetails = onOpenDetails,

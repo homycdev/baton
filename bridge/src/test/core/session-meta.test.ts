@@ -242,3 +242,112 @@ describe('session meta store: workspace trust of worktrees', () => {
     assert.equal(store.trustRootFor('/home/u/code/other'), undefined);
   });
 });
+
+describe('session meta store: copies, discarded worktrees and checkouts being set up', () => {
+  const FORMER = { path: WT.path, repoPath: WT.repoPath };
+
+  it('a copy is part of the run in the same checkout; a discarded one keeps where it was, across restarts', () => {
+    const { dir, cleanup } = tempDir();
+    try {
+      const file = path.join(dir, 'm.json');
+      const store = SessionMetaStore.load(file);
+      store.set('claude:run', { group: GROUP, worktree: WT });
+      assert.equal(store.copy('claude:run', 'claude:copy'), true);
+      assert.deepEqual(store.get('claude:copy'), { group: GROUP, worktree: WT });
+      assert.deepEqual(store.get('claude:run'), { group: GROUP, worktree: WT });
+      assert.deepEqual(store.worktreeHolders().map(([id]) => id).sort(), ['claude:copy', 'claude:run']);
+      assert.equal(store.copy('claude:missing', 'claude:x'), false);
+      store.set('claude:run', { group: GROUP, formerWorktree: FORMER });
+      store.set('codex:solo', { formerWorktree: { ...FORMER, path: '/home/u/.baton/worktrees/app-0badc0de-0' } });
+      const again = SessionMetaStore.load(file);
+      assert.deepEqual(again.get('claude:run'), { group: GROUP, formerWorktree: FORMER });
+      assert.deepEqual(again.get('codex:solo'), { formerWorktree: { ...FORMER, path: '/home/u/.baton/worktrees/app-0badc0de-0' } });
+      assert.deepEqual(again.worktreeHolders().map(([id]) => id), ['claude:copy']);
+      assert.equal(again.checkoutRepo(WT.path), WT.repoPath);
+      assert.equal(again.checkoutRepo('/home/u/.baton/worktrees/app-0badc0de-0'), WT.repoPath);
+      assert.equal(again.checkoutRepo(`${WT.path}/web`), undefined, 'the top folder of a checkout only');
+      assert.equal(again.checkoutRepo(WT.repoPath), undefined);
+      assert.throws(() => again.set('claude:bad', { formerWorktree: { path: 'relative', repoPath: '/x' } }), /former worktree/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('a worktree being set up counts for workspace trust and names before its run has a record', () => {
+    const store = new SessionMetaStore();
+    const release = store.reserve(WT);
+    assert.equal(store.trustRootFor(`${WT.path}/web`), '/home/u/app/web');
+    assert.equal(store.trustRootFor(`${WT.path}/..cache`), '/home/u/app/..cache', 'a folder whose name starts with two dots is inside');
+    assert.equal(store.checkoutRepo(WT.path), WT.repoPath);
+    assert.equal(store.size, 0, 'nothing is recorded for it');
+    release();
+    assert.equal(store.trustRootFor(WT.path), undefined);
+    assert.equal(store.checkoutRepo(WT.path), undefined);
+  });
+});
+
+describe('hub: checkouts other sessions work in', () => {
+  const settle = () => new Promise((r) => setImmediate(r));
+  const observedCaps = { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: false };
+
+  it('a run cannot be discarded while another live session works in its checkout, and phones are told when that changes', async () => {
+    const hub = new Hub();
+    const sent: { id: string; discard?: boolean }[] = [];
+    hub.attach({
+      id: 'c',
+      subscriptions: new Set(),
+      sendEvent: (event, data) => {
+        if (event === 'session.updated') {
+          const s = (data as { session: { id: string; capabilities: { discardWorktree?: boolean } } }).session;
+          sent.push({ id: s.id, discard: s.capabilities.discardWorktree });
+        }
+      },
+    });
+    hub.upsertSession(makeSession('claude', 'run', { cwd: WT.path }));
+    hub.setSessionMeta('claude:run', { group: GROUP, worktree: WT });
+    assert.equal(hub.getSession('claude:run')!.capabilities.discardWorktree, true);
+    await settle();
+    sent.length = 0;
+
+    const term = makeSession('codex', 'term', { cwd: `${WT.path}/web`, control: 'observed', origin: 'cli', capabilities: observedCaps });
+    hub.upsertSession(term);
+    assert.equal(hub.getSession('claude:run')!.capabilities.discardWorktree, false);
+    await settle();
+    assert.deepEqual(sent.find((e) => e.id === 'claude:run'), { id: 'claude:run', discard: false });
+    // A folder whose name merely starts the same is another folder.
+    hub.upsertSession(makeSession('codex', 'sibling', { cwd: `${WT.path}-2`, control: 'observed', origin: 'cli', capabilities: observedCaps }));
+    hub.upsertSession({ ...term, control: 'history', status: 'ended' });
+    assert.equal(hub.getSession('claude:run')!.capabilities.discardWorktree, true);
+    sent.length = 0;
+    await settle();
+    assert.deepEqual(sent.find((e) => e.id === 'claude:run'), { id: 'claude:run', discard: true });
+    // A session that goes away entirely frees it too.
+    hub.upsertSession(makeSession('codex', 'other', { cwd: WT.path, control: 'observed', origin: 'cli', capabilities: observedCaps }));
+    assert.equal(hub.getSession('claude:run')!.capabilities.discardWorktree, false);
+    hub.removeSession('codex:other');
+    assert.equal(hub.getSession('claude:run')!.capabilities.discardWorktree, true);
+  });
+
+  it('a session going on under a new id takes its record along; checkouts go by their repository name, also once discarded', () => {
+    const hub = new Hub();
+    hub.setSessionMeta('claude:old', { group: GROUP, worktree: WT });
+    hub.rekeySession('claude:old', 'claude:new');
+    assert.equal(hub.sessionMeta('claude:old'), undefined);
+    assert.deepEqual(hub.sessionMeta('claude:new'), { group: GROUP, worktree: WT });
+    assert.equal(hub.projectNameOf(WT.path), 'app');
+    assert.equal(hub.projectNameOf(`${WT.path}/web`), undefined);
+    assert.equal(hub.projectNameOf('/home/u/app'), undefined);
+    hub.copySessionMeta('claude:new', 'claude:copy');
+    hub.worktreeDiscarded(WT.path);
+    for (const id of ['claude:new', 'claude:copy']) {
+      assert.deepEqual(hub.sessionMeta(id), { group: GROUP, formerWorktree: { path: WT.path, repoPath: WT.repoPath } }, id);
+    }
+    assert.equal(hub.projectNameOf(WT.path), 'app');
+    hub.upsertSession(makeSession('claude', 'new', { cwd: WT.path, projectName: 'app-3f2a9c1e-1' }));
+    const s = hub.getSession('claude:new')!;
+    assert.equal(s.projectName, 'app');
+    assert.equal(s.worktree, undefined);
+    assert.deepEqual(s.group, GROUP);
+    assert.equal('discardWorktree' in s.capabilities, false);
+  });
+});

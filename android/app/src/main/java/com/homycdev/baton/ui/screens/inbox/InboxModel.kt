@@ -5,9 +5,12 @@ import com.homycdev.baton.data.protocol.Decision
 import com.homycdev.baton.data.protocol.Session
 import com.homycdev.baton.data.repo.ApprovalEntry
 import com.homycdev.baton.data.repo.InboxEntry
+import com.homycdev.baton.data.repo.RepoEvent
 import com.homycdev.baton.data.repo.SessionEntry
 import com.homycdev.baton.system.DecisionRecord
 import com.homycdev.baton.ui.screens.computer.projectNameOf
+import com.homycdev.baton.ui.screens.session.RuleScope
+import com.homycdev.baton.ui.screens.session.SessionText
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -24,8 +27,11 @@ import java.util.TimeZone
 
 /** How a request ended, from the phone's point of view. */
 internal enum class DecisionOutcome {
-    Allowed, AllowedAlways, Denied, Answered, Dismissed, Approved, ApprovedAutoEdit, KeptPlanning,
+    Allowed, AllowedAlways, AllowedForSession, Denied, Answered, Dismissed, Approved, ApprovedAutoEdit, KeptPlanning,
     AnsweredElsewhere, TimedOut, Withdrawn,
+
+    /** No longer pending, and the phone can't know how it ended (settled while it was away, or `not_found`). */
+    Settled,
 }
 
 internal sealed interface InboxRow {
@@ -86,8 +92,12 @@ internal fun splitNoticeTitle(title: String, knownProject: String?, hasSession: 
     }
 }
 
-/** What a resolved request means for the user, from the decision and who made it. */
-internal fun decisionOutcome(kind: ApprovalKind, decision: String, resolvedBy: String): DecisionOutcome = when {
+/**
+ * What a resolved request means for the user, from the decision and who made it. [alwaysLabel] (the bridge's words for
+ * an allowAlways rule) tells a rule for this session from one for good.
+ */
+internal fun decisionOutcome(kind: ApprovalKind, decision: String, resolvedBy: String, alwaysLabel: String? = null): DecisionOutcome = when {
+    resolvedBy == RepoEvent.ApprovalResolved.UNKNOWN || decision == RepoEvent.ApprovalResolved.UNKNOWN -> DecisionOutcome.Settled
     resolvedBy == "timeout" -> DecisionOutcome.TimedOut
     resolvedBy == "cancelled" || decision == "cancelled" -> DecisionOutcome.Withdrawn
     resolvedBy == "local" -> DecisionOutcome.AnsweredElsewhere
@@ -97,7 +107,8 @@ internal fun decisionOutcome(kind: ApprovalKind, decision: String, resolvedBy: S
         Decision.ALLOW_ALWAYS -> DecisionOutcome.ApprovedAutoEdit
         else -> DecisionOutcome.Approved
     }
-    decision == Decision.ALLOW_ALWAYS -> DecisionOutcome.AllowedAlways
+    decision == Decision.ALLOW_ALWAYS ->
+        if (SessionText.ruleScope(alwaysLabel) == RuleScope.Session) DecisionOutcome.AllowedForSession else DecisionOutcome.AllowedAlways
     decision == Decision.DENY -> DecisionOutcome.Denied
     else -> DecisionOutcome.Allowed
 }
@@ -126,6 +137,7 @@ internal fun decisionHeadline(record: DecisionRecord, outcome: DecisionOutcome =
     return when (outcome) {
         DecisionOutcome.Allowed -> "You allowed $noun"
         DecisionOutcome.AllowedAlways -> "You always allowed $noun"
+        DecisionOutcome.AllowedForSession -> "You allowed $noun for this session"
         DecisionOutcome.Denied -> "You denied $noun"
         DecisionOutcome.Answered -> "You answered $noun"
         DecisionOutcome.Dismissed -> "You dismissed $noun"
@@ -140,17 +152,20 @@ internal fun decisionHeadline(record: DecisionRecord, outcome: DecisionOutcome =
         }
         DecisionOutcome.TimedOut -> "No answer in time"
         DecisionOutcome.Withdrawn -> "${record.agent.displayName} withdrew $noun"
+        DecisionOutcome.Settled -> "${noun.replaceFirstChar { it.uppercase() }} was settled without Baton"
     }
 }
 
 /** Where the decision came from, for the row's last line; null when there is nothing to add. */
 internal fun decisionSource(record: DecisionRecord, outcome: DecisionOutcome = outcomeOf(record)): String? = when (outcome) {
     DecisionOutcome.AnsweredElsewhere, DecisionOutcome.TimedOut, DecisionOutcome.Withdrawn -> null
+    // The phone wasn't there to see it: say what it may have been, without guessing.
+    DecisionOutcome.Settled -> "Answered elsewhere, expired or withdrawn"
     else -> if (record.viaNotification) "From a notification" else "In Baton"
 }
 
 internal fun outcomeOf(record: DecisionRecord): DecisionOutcome =
-    decisionOutcome(record.kind, record.decision, record.resolvedBy)
+    decisionOutcome(record.kind, record.decision, record.resolvedBy, record.alwaysLabel)
 
 /**
  * All history rows, newest first: notices (with their project from the live session list when it is known) and

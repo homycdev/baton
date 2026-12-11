@@ -233,6 +233,109 @@ describe('fan-out over the protocol', () => {
     assert.ok(branchExists(repo, worktree.branch));
   });
 
+  it('refuses to discard a run while another session works in its checkout, and stops nothing', async () => {
+    const repo = makeRepo();
+    const group = { id: randomUUID(), index: 0, size: 2 };
+    const run = (await c.call<{ session: Session }>('session.start', { agent: 'claude', cwd: repo, prompt: 'x', group, isolate: 'worktree' })).session;
+    const wt = run.worktree!;
+    assert.equal(run.capabilities.discardWorktree, true);
+    const hub = t.claude.hub!;
+    const observedCaps = { send: false, interrupt: false, setMode: false, setModel: false, takeover: true, rename: false, stop: false, nudge: false };
+    // `codex` opened by hand in a subfolder of the run's checkout.
+    const term = makeSession('codex', `term-${randomUUID().slice(0, 8)}`, { cwd: path.join(wt.path, 'packages'), control: 'observed', origin: 'cli', status: 'running', capabilities: observedCaps });
+    hub.upsertSession(term);
+    await c.waitForEvent('session.updated', (e) => sessionOf(e).id === run.id && sessionOf(e).capabilities.discardWorktree === false);
+    const stops = t.claude.stopped.length;
+    const res = await c.request('session.discardWorktree', { sessionId: run.id, deleteBranch: true });
+    assert.equal(!res.ok && res.error.code, 'not_controllable');
+    assert.match(!res.ok ? res.error.message : '', /Another session is still working in this worktree/);
+    assert.equal(t.claude.stopped.length, stops, 'the run was not stopped');
+    assert.ok(fs.existsSync(path.join(wt.path, 'packages', 'api', 'index.js')));
+    assert.ok(branchExists(repo, wt.branch));
+
+    // The same folder reached through a symlink counts too.
+    hub.upsertSession({ ...term, control: 'history', status: 'ended' });
+    const link = path.join(scratch.dir, `link-${randomUUID().slice(0, 8)}`);
+    fs.symlinkSync(wt.path, link);
+    const viaLink = makeSession('codex', `term-${randomUUID().slice(0, 8)}`, { cwd: link, control: 'observed', origin: 'cli', status: 'idle', capabilities: observedCaps });
+    hub.upsertSession(viaLink);
+    const again = await c.request('session.discardWorktree', { sessionId: run.id, deleteBranch: true });
+    assert.equal(!again.ok && again.error.code, 'not_controllable');
+    assert.equal(t.claude.stopped.length, stops);
+    assert.ok(fs.existsSync(wt.path));
+
+    // Once nothing else works there, the run's worktree can go (the run is stopped first).
+    hub.upsertSession({ ...viaLink, control: 'history', status: 'ended' });
+    assert.equal(hub.getSession(run.id)?.capabilities.discardWorktree, true);
+    await c.call('session.discardWorktree', { sessionId: run.id, deleteBranch: true });
+    assert.ok(t.claude.stopped.includes(run.nativeId));
+    assert.equal(fs.existsSync(wt.path), false);
+    assert.equal(branchExists(repo, wt.branch), false);
+    const after = hub.getSession(run.id)!;
+    assert.deepEqual(after.group, group);
+    assert.equal(after.projectName, path.basename(repo), 'still named after the repository, not the checkout folder');
+  });
+
+  it('a takeover that forks a run still open in a terminal keeps its checkout from being discarded under it', async () => {
+    const repo = makeRepo();
+    const group = { id: randomUUID(), index: 1, size: 2 };
+    const run = (await c.call<{ session: Session }>('session.start', { agent: 'claude', cwd: repo, prompt: 'x', group, isolate: 'worktree' })).session;
+    const wt = run.worktree!;
+    const hub = t.claude.hub!;
+    // The run was resumed in a terminal (`claude --resume …` in its checkout), where the user edits files.
+    const observed: Session = {
+      ...hub.getBaseSession(run.id)!,
+      control: 'observed',
+      origin: 'cli',
+      status: 'running',
+      capabilities: { ...run.capabilities, send: false, interrupt: false, stop: false, takeover: true },
+    };
+    hub.upsertSession(observed);
+    fs.writeFileSync(path.join(wt.path, 'terminal-edit.txt'), 'uncommitted\n');
+    const original = t.claude.takeover;
+    const fork = makeSession('claude', `${run.nativeId}-copy`, { cwd: run.cwd, projectName: path.basename(run.cwd) });
+    t.claude.takeover = async () => {
+      hub.upsertSession(fork);
+      return fork;
+    };
+    try {
+      const res = await c.call<{ session: Session }>('session.takeover', { sessionId: run.id });
+      assert.equal(res.session.id, fork.id);
+      assert.deepEqual(res.session.group, group);
+      assert.equal(res.session.worktree?.path, wt.path);
+      assert.equal(res.session.capabilities.discardWorktree, false, 'the original still works in the checkout');
+      assert.equal(res.session.projectName, path.basename(repo));
+    } finally {
+      t.claude.takeover = original;
+    }
+    // The original keeps its record while it is open (the phone shows one session per run index).
+    assert.deepEqual(hub.getSession(run.id)?.group, group);
+    assert.equal(hub.getSession(run.id)?.worktree?.path, wt.path);
+    assert.equal(hub.getSession(run.id)?.capabilities.discardWorktree, false);
+    for (const id of [fork.id, run.id]) {
+      const res = await c.request('session.discardWorktree', { sessionId: id, deleteBranch: true });
+      assert.equal(!res.ok && res.error.code, 'not_controllable', id);
+    }
+    assert.ok(!t.claude.stopped.includes(fork.nativeId), 'the copy was not stopped');
+    assert.ok(fs.existsSync(path.join(wt.path, 'terminal-edit.txt')), "the terminal session's work is still there");
+    assert.ok(branchExists(repo, wt.branch));
+
+    // The terminal session ends: the copy, which Baton can stop, may now take the checkout with it.
+    hub.upsertSession({ ...observed, control: 'history', status: 'ended' });
+    await c.waitForEvent('session.updated', (e) => sessionOf(e).id === fork.id && sessionOf(e).capabilities.discardWorktree === true);
+    await c.call('session.discardWorktree', { sessionId: fork.id, deleteBranch: false });
+    assert.ok(t.claude.stopped.includes(fork.nativeId));
+    assert.equal(fs.existsSync(wt.path), false);
+    for (const id of [fork.id, run.id]) {
+      const s = hub.getSession(id)!;
+      assert.equal(s.worktree, undefined, `${id}: no worktree any more`);
+      assert.deepEqual(s.group, group, `${id}: still part of the fan-out`);
+      assert.equal(s.projectName, path.basename(repo), `${id}: still named after the repository`);
+    }
+    const gone = await c.request('session.discardWorktree', { sessionId: run.id, deleteBranch: true });
+    assert.equal(!gone.ok && gone.error.code, 'unsupported');
+  });
+
   it('a takeover that forks carries the run over to the new session', async () => {
     const repo = makeRepo();
     const group = { id: randomUUID(), index: 0, size: 2 };

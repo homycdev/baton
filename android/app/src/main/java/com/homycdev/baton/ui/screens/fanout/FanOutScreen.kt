@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PriorityHigh
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material.icons.rounded.ViewColumn
@@ -70,10 +71,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -363,6 +366,7 @@ fun FanOutScreen(
                                         view = FanOutView.Compare
                                     },
                                     onOpenWinner = { b.started.firstOrNull { it.key == b.winnerKey }?.let(::open) },
+                                    onOpenWaiting = { b.started.firstOrNull { it.state == RunState.NeedsYou }?.let(::open) },
                                     onReopen = { store.reopen(groupId) },
                                     modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
                                 )
@@ -454,6 +458,8 @@ fun FanOutScreen(
 @Composable
 private fun ViewSwitch(selected: FanOutView, onSelect: (FanOutView) -> Unit, modifier: Modifier = Modifier) {
     val entries = FanOutView.entries
+    // Large text: the labels may take two lines and the icon steps aside, so "Compare answers" is never cut.
+    val bigFont = LocalDensity.current.fontScale >= 1.3f
     ButtonGroup(
         overflowIndicator = { menuState -> ButtonGroupDefaults.OverflowIndicator(menuState) },
         modifier = modifier.fillMaxWidth(),
@@ -474,9 +480,17 @@ private fun ViewSwitch(selected: FanOutView, onSelect: (FanOutView) -> Unit, mod
                             .heightIn(min = 48.dp)
                             .animateWidth(interaction),
                     ) {
-                        Icon(if (selected == entry) Icons.Rounded.Check else entry.icon, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(entry.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (!bigFont) {
+                            Icon(if (selected == entry) Icons.Rounded.Check else entry.icon, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(
+                            entry.label,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
                     }
                 },
                 menuContent = { menuState ->
@@ -522,18 +536,23 @@ private fun StatusBanner(
     board: FanOutBoard,
     onCompare: () -> Unit,
     onOpenWinner: () -> Unit,
+    onOpenWaiting: () -> Unit,
     onReopen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
     val winner = board.started.firstOrNull { it.key == board.winnerKey }
-    val active = board.runs.count { it.state.active }
+    val working = board.runs.count { it.state == RunState.Working }
+    val needsYou = board.runs.count { it.state == RunState.NeedsYou }
     data class Banner(val icon: ImageVector, val text: String, val action: String?, val onAction: (() -> Unit)?, val emphasis: Boolean)
     val banner = when (board.phase) {
+        // Runs waiting on the user never finish by themselves: say so, and open the first one.
         FanOutPhase.Running -> Banner(
-            Icons.AutoMirrored.Rounded.CallSplit,
-            (if (active == 1) "1 run still working" else "$active runs still working") + ". You can keep one any time.",
-            null, null, false,
+            if (needsYou > 0) Icons.Rounded.PriorityHigh else Icons.AutoMirrored.Rounded.CallSplit,
+            runningBannerText(working, needsYou),
+            if (needsYou > 0) "Open" else null,
+            if (needsYou > 0) onOpenWaiting else null,
+            needsYou > 0,
         )
         FanOutPhase.AwaitingChoice -> Banner(
             Icons.Rounded.EmojiEvents,

@@ -25,6 +25,17 @@ import org.junit.Test
 
 class FanOutModelTest {
 
+    @Test
+    fun runsWaitingOnTheUserAreNotCalledStillWorking() {
+        assertEquals("2 runs still working. You can keep one any time.", runningBannerText(working = 2, needsYou = 0))
+        assertEquals(
+            "2 runs need you · 1 still working. Open them to answer; you can keep one any time.",
+            runningBannerText(working = 1, needsYou = 2),
+        )
+        assertEquals("1 run needs you. Open it to answer, or keep one any time.", runningBannerText(working = 0, needsYou = 1))
+    }
+
+
     private val now = 1_800_000_000_000L
     private val managed = SessionCapabilities(send = true, interrupt = true, stop = true, discardWorktree = true)
 

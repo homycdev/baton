@@ -1,6 +1,7 @@
 package com.homycdev.baton.ui.screens.session
 
 import com.homycdev.baton.data.protocol.Agent
+import com.homycdev.baton.data.protocol.ApprovalKind
 import com.homycdev.baton.data.protocol.Origin
 import com.homycdev.baton.data.protocol.SessionGroup
 import com.homycdev.baton.data.protocol.SessionStatus
@@ -12,6 +13,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SessionTextTest {
+
+    @Test
+    fun shellTitlesKeepALeadingPathPrefixWithItsWordAndBreakAtSpaces() {
+        val wj = "\u2060"
+        val zwsp = "\u200B"
+        // "./gradlew :app:x" could only break after "./" (no break before ":" even after a space, UAX #14 LB13).
+        assertEquals("./${wj}gradlew $zwsp:app:testDebugUnitTest", SessionText.shellTitleBreaks("./gradlew :app:testDebugUnitTest"))
+        assertEquals("../${wj}scripts/build.sh", SessionText.shellTitleBreaks("../scripts/build.sh"))
+        assertEquals("cat ${zwsp}~/${wj}notes.md", SessionText.shellTitleBreaks("cat ~/notes.md"))
+        // Slashes inside a path stay breakable; a lone "/" argument is left alone.
+        assertEquals("ls ${zwsp}src/main/java", SessionText.shellTitleBreaks("ls src/main/java"))
+        assertEquals("cd ${zwsp}/", SessionText.shellTitleBreaks("cd /"))
+        // Nothing visible changes.
+        val shown = SessionText.shellTitleBreaks("./gradlew :app:assembleDebug --no-daemon")
+        assertEquals("./gradlew :app:assembleDebug --no-daemon", shown.replace(wj, "").replace(zwsp, ""))
+    }
+
+    @Test
+    fun theStatusStripNamesTheKindOfRequestWaitingBelow() {
+        assertEquals("Question waiting below", SessionText.pendingBelow(listOf(ApprovalKind.Question)))
+        assertEquals("Plan waiting below", SessionText.pendingBelow(listOf(ApprovalKind.Plan)))
+        assertEquals("Approval waiting below", SessionText.pendingBelow(listOf(ApprovalKind.Command)))
+        assertEquals("2 approvals waiting below", SessionText.pendingBelow(listOf(ApprovalKind.Edit, ApprovalKind.Tool)))
+        assertEquals("2 questions waiting below", SessionText.pendingBelow(listOf(ApprovalKind.Question, ApprovalKind.Question)))
+        assertEquals("3 requests waiting below", SessionText.pendingBelow(listOf(ApprovalKind.Command, ApprovalKind.Question, ApprovalKind.Plan)))
+    }
 
     @Test
     fun effortLabels() {

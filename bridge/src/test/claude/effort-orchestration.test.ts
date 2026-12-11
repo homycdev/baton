@@ -224,6 +224,53 @@ describe('effort and ultracode on sessions Baton runs', () => {
     ]);
   });
 
+  it('shows a message sent while Claude worked once when the chat is opened again, where Claude took it in', async () => {
+    env = await makeEnv();
+    const s = await env.adapter.start({ cwd: env.cwd, prompt: 'Run the test suite' });
+    const q = env.sdk.last();
+    await env.adapter.send(s.nativeId, 'and update the changelog');
+    await waitFor(() => q.inputs.length === 2, 2000, 'both messages');
+    const prompt = String(q.inputs[0]!.uuid);
+    const sentAt = Date.now();
+    // Claude Code's transcript: the prompt under its id, a long test run, the message taken in three minutes
+    // later (a queued line with an id of its own), then the reply.
+    const ctx: Ctx = { sessionId: s.nativeId, cwd: env.cwd };
+    const when = (line: string, ms: number) => JSON.stringify({ ...(JSON.parse(line) as object), timestamp: new Date(ms).toISOString() });
+    writeLines(projectFile(env.home, env.cwd, s.nativeId), [
+      when(userLine(ctx, prompt, 'Run the test suite', 0), sentAt - 1000),
+      when(assistantLine(ctx, 'a-1', 'msg_1', { type: 'tool_use', id: 'toolu_t', name: 'Bash', input: { command: 'npm test' } }, 0, 0), sentAt - 900),
+      when(queuedLine(ctx, 'q-cli', 'and update the changelog', 0), sentAt + 180_000),
+      when(toolResultLine(ctx, 'u-2', 'toolu_t', 'Tests: 12 passed', 0), sentAt + 181_000),
+      when(assistantLine(ctx, 'a-2', 'msg_2', { type: 'text', text: 'Tests pass; changelog updated.' }, 0, 0, { stop: 'end_turn' }), sentAt + 200_000),
+    ]);
+    const page = await env.adapter.loadTranscript(s.nativeId, 50);
+    assert.deepEqual(
+      page.items.filter((i) => i.kind === 'user').map((i) => [i.id, i.text, i.via ?? null]),
+      [
+        [prompt, 'Run the test suite', null],
+        ['q-cli', 'and update the changelog', 'queued'],
+      ],
+    );
+    assert.equal(page.items.at(-1)?.text, 'Tests pass; changelog updated.', 'nothing after the reply');
+  });
+
+  it('turning ultracode off just as the process reports in leaves it off', async () => {
+    env = await makeEnv();
+    const s = await env.adapter.start({ cwd: env.cwd, prompt: 'Audit', ultracode: true });
+    const q = env.sdk.last();
+    // A settings change reaches Claude Code at once and is answered a moment later.
+    q.applyFlagSettings = (f) => {
+      q.flagSettings.push(f);
+      return new Promise<void>((r) => setTimeout(r, 50));
+    };
+    const off = env.adapter.setUltracode(s.nativeId, false);
+    q.emit({ type: 'system', subtype: 'init', model: 'claude-opus-4-5', permissionMode: 'default', claude_code_version: '2.1.341', uuid: 'i1', session_id: s.nativeId });
+    await off;
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(q.flagSettings, [{ ultracode: false }], 'not turned back on');
+    assert.equal(session(env, s.id).ultracode, false);
+  });
+
   it('reads the default effort from the environment and the user settings', async () => {
     const prev = process.env.CLAUDE_CODE_EFFORT_LEVEL;
     try {
@@ -427,7 +474,7 @@ describe('observed sessions', () => {
     await env.adapter.refresh();
     o = lastUpdate(env, 'toolu_wf')?.tool?.orchestration;
     assert.equal(o?.status, 'completed');
-    assert.deepEqual(o?.agents.map((a) => a.status), ['done', 'failed']);
+    assert.deepEqual(o?.agents.map((a) => a.status), ['done', 'done'], 'an agent whose result is not read yet ended with the completed run');
     const last = env.conn.of('item.added').filter((e) => e.sessionId === sid).at(-1)?.item;
     assert.deepEqual([last?.id, last?.via, last?.from, last?.text], ['u-4', 'nudge', 'Baton', 'great, open a PR']);
   });

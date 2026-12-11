@@ -20,6 +20,8 @@ Object.assign(process.env, {
   GIT_COMMITTER_EMAIL: 'test@baton.invalid',
 });
 
+const asRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
@@ -222,6 +224,43 @@ describe('git worktrees for fan-out runs', () => {
     assert.match(res.branchError ?? '', /not a branch Baton created/);
     assert.ok(branchExists(repo, 'main'));
     assert.ok(branchExists(repo, worktree.branch));
+  });
+
+  it("leaves the repository's other worktrees alone, also those whose folder is missing (a disk that is not mounted)", async () => {
+    const repo = makeRepo();
+    const disk = path.join(scratch.dir, `disk${n++}`);
+    const mine = path.join(disk, 'feature');
+    fs.mkdirSync(disk);
+    git(repo, 'worktree', 'add', '-q', '-b', 'feature', mine);
+    fs.writeFileSync(path.join(mine, 'staged.txt'), 'staged work\n');
+    git(mine, 'add', 'staged.txt');
+    const mineReal = fs.realpathSync(mine);
+    const unmounted = `${disk}-unmounted`;
+    fs.renameSync(disk, unmounted);
+
+    // Meanwhile Baton discards runs of the repository: removed by git, by hand when git cannot, or gone already.
+    const a = await createWorktree({ cwd: repo, worktreesDir: wtDir, key: '55550001-0' });
+    assert.deepEqual(await removeWorktree(a.worktree, { worktreesDir: wtDir, deleteBranch: true }), { removed: true, branchDeleted: true });
+    const b = await createWorktree({ cwd: repo, worktreesDir: wtDir, key: '55550001-1' });
+    fs.writeFileSync(path.join(b.worktree.path, '.git'), 'gitdir: /nowhere\n'); // git refuses to remove a damaged checkout
+    assert.deepEqual(await removeWorktree(b.worktree, { worktreesDir: wtDir, deleteBranch: true }), { removed: true, branchDeleted: true });
+    const c = await createWorktree({ cwd: repo, worktreesDir: wtDir, key: '55550001-2' });
+    fs.rmSync(c.worktree.path, { recursive: true, force: true });
+    assert.deepEqual(await removeWorktree(c.worktree, { worktreesDir: wtDir, deleteBranch: true }), { removed: false, branchDeleted: true });
+    // And a run whose checkout could not be created (root could write the folder anyway).
+    if (!asRoot) {
+      fs.chmodSync(fs.realpathSync(wtDir), 0o500);
+      try {
+        await assert.rejects(createWorktree({ cwd: repo, worktreesDir: wtDir, key: '55550001-3' }), isBaton('internal'));
+      } finally {
+        fs.chmodSync(fs.realpathSync(wtDir), 0o700);
+      }
+      assert.equal(branchExists(repo, 'baton/55550001-3'), false);
+    }
+
+    fs.renameSync(unmounted, disk);
+    assert.deepEqual(worktreesOf(repo).slice(1), [mineReal], "only the user's own worktree is left, still registered");
+    assert.equal(git(mine, 'status', '--porcelain'), 'A  staged.txt', 'with its index');
   });
 
   it('reports a recorded worktree that is already gone as not present', async () => {

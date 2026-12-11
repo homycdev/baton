@@ -50,6 +50,8 @@ internal data class ProjectGroup(
     val lastActivity: Long,
     val working: Int,
     val needsYou: Int,
+    /** Chats with a new result (a turn that finished or failed since the user last looked). */
+    val fresh: Int = 0,
 ) {
     val isOther: Boolean get() = key == OtherProjectKey
     val count: Int get() = sessions.size
@@ -127,16 +129,26 @@ internal val SessionEntry.isWorking: Boolean
     get() = online && session.status == SessionStatus.Running
 
 /**
- * Needs the user: a pending approval, a waiting session, or a turn that finished (or failed)
- * since the user last looked. The same rule as Home's "Needs you" stack.
+ * Needs the user for its agent to go on: a pending request, or a session waiting for an answer the phone can't give
+ * (a prompt in a terminal). "Need you" means this everywhere: Home, the Sessions badge, computer cards, project
+ * sections, the shade and the Quick Settings tile (docs/DESIGN.md §8, §9).
  */
 internal fun SessionEntry.needsYou(approvalSessionKeys: Set<String>): Boolean {
     if (key in approvalSessionKeys) return true
-    if (!online) return false
-    val status = session.status
-    if (status == SessionStatus.Waiting) return true
-    return unread && status != SessionStatus.Running
+    return online && session.status == SessionStatus.Waiting
 }
+
+/**
+ * A turn that finished (or failed) since the user last looked: something new to read, not to answer ("2 new"). Never
+ * counted as "need you".
+ */
+internal fun SessionEntry.isNewResult(approvalSessionKeys: Set<String>): Boolean =
+    online && unread && key !in approvalSessionKeys &&
+        session.status != SessionStatus.Running && session.status != SessionStatus.Waiting
+
+/** Worth emphasis in a list: it needs the user, or has a new result. */
+internal fun SessionEntry.wantsAttention(approvalSessionKeys: Set<String>): Boolean =
+    needsYou(approvalSessionKeys) || isNewResult(approvalSessionKeys)
 
 internal fun SessionEntry.isOlderHistory(now: Long): Boolean =
     (session.status == SessionStatus.Ended || session.control == Control.History) &&
@@ -216,6 +228,7 @@ internal fun buildProjectGroups(
             lastActivity = newest.updatedAt,
             working = sorted.count { it.isWorking },
             needsYou = sorted.count { it.needsYou(approvalSessionKeys) },
+            fresh = sorted.count { it.isNewResult(approvalSessionKeys) },
         )
     }.sortedWith(
         compareBy<ProjectGroup> { if (it.isOther) 1 else 0 }
@@ -241,11 +254,12 @@ internal fun visibleChats(group: ProjectGroup, showOlder: Boolean, narrowed: Boo
 internal fun offersShowOlder(group: ProjectGroup, narrowed: Boolean): Boolean =
     !narrowed && group.recent.isNotEmpty() && group.older.isNotEmpty()
 
-/** "3 chats · 2 working", "1 chat", "4 chats · 1 needs you". */
+/** "3 chats · 2 working", "1 chat", "4 chats · 1 needs you · 2 new". */
 internal fun projectSummary(group: ProjectGroup): String = buildList {
     add(if (group.count == 1) "1 chat" else "${group.count} chats")
     if (group.working > 0) add("${group.working} working")
     if (group.needsYou > 0) add(if (group.needsYou == 1) "1 needs you" else "${group.needsYou} need you")
+    if (group.fresh > 0) add("${group.fresh} new")
 }.joinToString(" · ")
 
 // ------------------------------------------------------------------------------------ names

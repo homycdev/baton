@@ -1002,13 +1002,14 @@ export class ClaudeAdapter implements AgentAdapter {
     const hub = this.hub;
     if (!hub) return;
     const base = { sessionId: s.id };
+    const project = hub.getSession(s.id)?.projectName ?? s.projectName;
     if (s.status === 'idle' && prev === 'running') {
       const body = rec.file?.meta.meta.lastAssistantText;
-      hub.notice({ ...base, kind: 'turn_complete', level: 'success', title: `Claude finished · ${s.projectName}`, ...(body ? { body } : {}) });
+      hub.notice({ ...base, kind: 'turn_complete', level: 'success', title: `Claude finished · ${project}`, ...(body ? { body } : {}) });
     } else if (s.status === 'waiting') {
-      hub.notice({ ...base, kind: 'needs_input', level: 'warning', title: `Claude needs your input · ${s.projectName}`, ...(s.waitingFor ? { body: s.waitingFor } : {}) });
+      hub.notice({ ...base, kind: 'needs_input', level: 'warning', title: `Claude needs your input · ${project}`, ...(s.waitingFor ? { body: s.waitingFor } : {}) });
     } else if (s.status === 'error') {
-      hub.notice({ ...base, kind: 'error', level: 'error', title: `Claude hit an error · ${s.projectName}` });
+      hub.notice({ ...base, kind: 'error', level: 'error', title: `Claude hit an error · ${project}` });
     }
   }
 
@@ -1052,7 +1053,7 @@ export class ClaudeAdapter implements AgentAdapter {
       ended: (s, reason) => self.managedEnded(s, reason),
       rekeyed: (s, oldId) => self.managedRekeyed(s, oldId),
       models: (models) => self.setModels(models),
-      projectName: (cwd) => projectName(cwd),
+      projectName: (cwd) => self.projectLabel(cwd),
       decorate: (s, item) => {
         const rec = self.records.get(s.nativeId);
         return rec?.managed === s ? self.decorateCard(rec, item) : item;
@@ -1098,6 +1099,8 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 
   private managedRekeyed(s: ManagedSession, oldId: string): void {
+    // The run goes on in the new conversation (same process, same folder): so does its fan-out record.
+    this.hub?.rekeySession(`claude:${oldId}`, `claude:${s.nativeId}`);
     const old = this.records.get(oldId);
     if (old?.managed === s) {
       old.managed = undefined;
@@ -1108,6 +1111,11 @@ export class ClaudeAdapter implements AgentAdapter {
     rec.managed = s;
     rec.baton = true;
     this.publish(rec);
+  }
+
+  /** A folder's project name in notices: the one phones list its sessions under (a fan-out checkout: its repository's). */
+  private projectLabel(cwd: string | undefined): string {
+    return this.hub?.projectNameOf(cwd) ?? projectName(cwd);
   }
 
   private async persistTitle(rec: Rec, cwd: string): Promise<void> {
@@ -1221,7 +1229,7 @@ export class ClaudeAdapter implements AgentAdapter {
         const rec = self.records.get(id);
         if (rec) self.publish(rec);
       },
-      projectName: (cwd) => projectName(cwd),
+      projectName: (cwd) => self.projectLabel(cwd),
     };
   }
 

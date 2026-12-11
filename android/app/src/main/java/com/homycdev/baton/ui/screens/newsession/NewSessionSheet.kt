@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.speech.RecognizerIntent
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -75,6 +76,7 @@ import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.ToggleButtonColors
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -93,6 +95,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -115,12 +118,14 @@ import com.homycdev.baton.data.repo.MachineState
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
 import com.homycdev.baton.security.SecureConfirm
+import com.homycdev.baton.ui.InFlightRequests
 import com.homycdev.baton.ui.components.AgentAvatar
 import com.homycdev.baton.ui.components.plural
 import com.homycdev.baton.ui.components.relativeTime
 import com.homycdev.baton.ui.components.shortPath
 import com.homycdev.baton.ui.screens.fanout.rememberFanOutStore
 import com.homycdev.baton.ui.screens.fanout.savedLaunch
+import com.homycdev.baton.ui.screens.home.requestScope
 import com.homycdev.baton.ui.screens.machines.CommandChip
 import com.homycdev.baton.ui.screens.machines.SegmentedRow
 import com.homycdev.baton.ui.screens.machines.ShapeCluster
@@ -129,9 +134,12 @@ import com.homycdev.baton.ui.screens.machines.osIcon
 import com.homycdev.baton.ui.theme.LocalBatonColors
 import com.homycdev.baton.ui.theme.groupedItemShape
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
+import java.util.UUID
 
 internal sealed interface ProjectsLoad {
     data object Loading : ProjectsLoad
@@ -141,6 +149,20 @@ internal sealed interface ProjectsLoad {
 }
 
 private enum class StartPhase { Idle, Starting, Started }
+
+/** How a start from the sheet ended; kept in [NewSessionStarts] so a recreated sheet still opens it. */
+internal sealed interface StartOutcome {
+    data class Session(val machineId: String, val sessionId: String) : StartOutcome
+    data class FanOut(val groupId: String, val firstMachineId: String, val firstSessionId: String) : StartOutcome
+    data class Failed(val problem: StartProblem) : StartOutcome
+}
+
+/**
+ * Starts in flight, per sheet. A start runs in [requestScope], not the sheet's composition: rotating the phone (or a
+ * theme, font or display-size change) recreates the sheet while computers are already starting the sessions, and the
+ * recreated sheet must show "Starting…", then open them, instead of offering Start again (a second set of runs).
+ */
+internal val NewSessionStarts = InFlightRequests<StartOutcome>()
 
 private const val ProjectsShown = 5
 private const val SearchThreshold = 6
@@ -182,7 +204,12 @@ fun NewSessionSheet(
     val repo = LocalAppContainer.current.repository
     val haptics = LocalHaptics.current
     val context = LocalContext.current
+    val activity = LocalActivity.current
     val scope = rememberCoroutineScope()
+    val startKey = rememberSaveable { UUID.randomUUID().toString() }
+    DisposableEffect(startKey) {
+        onDispose { if (activity?.isChangingConfigurations != true) NewSessionStarts.clear(startKey) }
+    }
     val machines by repo.machines.collectAsStateWithLifecycle()
     val prefsStore = rememberNewSessionPrefsStore()
     val prefs by prefsStore.prefs.collectAsStateWithLifecycle()
@@ -324,7 +351,12 @@ fun NewSessionSheet(
     var query by rememberSaveable { mutableStateOf("") }
     var showAllProjects by rememberSaveable { mutableStateOf(false) }
     var prompt by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
-    var phase by remember { mutableStateOf(StartPhase.Idle) }
+    val outcome = NewSessionStarts.outcome(startKey)
+    val phase = when {
+        NewSessionStarts.isRunning(startKey) -> StartPhase.Starting
+        outcome is StartOutcome.Session || outcome is StartOutcome.FanOut -> StartPhase.Started
+        else -> StartPhase.Idle
+    }
     var problem by remember { mutableStateOf<StartProblem?>(null) }
     val listState = rememberLazyListState()
     LaunchedEffect(machineId, agent, cwd, fanOut) { problem = null }
@@ -404,10 +436,10 @@ fun NewSessionSheet(
     fun startOne() {
         val target = machine ?: return
         val dir = cwd ?: return
-        if (!canStart) return
+        if (!canStart || !NewSessionStarts.begin(startKey)) return
         haptics.play(HapticSignature.Press)
-        phase = StartPhase.Starting
         problem = null
+        val key = startKey
         val chosenAgent = agent
         val chosen = options
         val params = StartParams(
@@ -419,85 +451,117 @@ fun NewSessionSheet(
             effort = chosen.effort,
             ultracode = if (chosen.ultracode) true else null,
         )
-        scope.launch {
-            repo.startSession(target.id, params).fold(
-                onSuccess = { session ->
-                    prefsStore.update { it.withSingleStart(target.id, chosenAgent, dir, chosen) }
-                    phase = StartPhase.Started
-                    try {
-                        sheetState.hide()
-                    } catch (e: CancellationException) {
-                        // Interrupted while sliding away: the session exists, open it anyway.
-                    }
-                    onStarted(target.id, session.id)
-                },
-                onFailure = { error ->
-                    if (error is CancellationException) throw error
-                    phase = StartPhase.Idle
-                    problem = describeStartError(error, chosenAgent, target.displayName)
-                    haptics.play(HapticSignature.Alarm)
-                },
-            )
+        val targetName = target.displayName
+        requestScope.launch {
+            var result: StartOutcome = StartOutcome.Failed(StartProblem("Couldn't start the session."))
+            try {
+                result = repo.startSession(target.id, params).fold(
+                    onSuccess = { session ->
+                        prefsStore.update { it.withSingleStart(target.id, chosenAgent, dir, chosen) }
+                        StartOutcome.Session(target.id, session.id)
+                    },
+                    onFailure = { error ->
+                        if (error is CancellationException) throw error
+                        StartOutcome.Failed(describeStartError(error, chosenAgent, targetName))
+                    },
+                )
+            } finally {
+                NewSessionStarts.finish(key, result)
+            }
         }
     }
 
     fun startFanOut() {
         val d = draft ?: return
-        if (!canStart) return
+        if (!canStart || !NewSessionStarts.begin(startKey)) return
         haptics.play(HapticSignature.Press)
-        phase = StartPhase.Starting
         problem = null
+        val key = startKey
         val text = promptText
         val targets = d.targets { id, a -> machines.firstOrNull { it.id == id }?.info?.agents?.get(a) }
         val names = machines.associate { it.id to it.displayName }
-        scope.launch {
-            repo.startFanOut(text, targets, d.isolate).fold(
-                onSuccess = { result ->
-                    val sharing = targets.groupingBy { it.machineId to it.cwd.trim().trimEnd('/') }.eachCount()
-                    fanOutStore.recordLaunch(
-                        savedLaunch(
-                            prompt = text,
-                            result = result,
-                            machineName = { names[it] ?: "Computer" },
-                            worktree = { i ->
-                                val t = targets.getOrNull(i)
-                                t != null && d.isolate && (sharing[t.machineId to t.cwd.trim().trimEnd('/')] ?: 0) > 1
-                            },
-                            now = System.currentTimeMillis(),
-                        ),
-                    )
-                    prefsStore.update {
-                        it.withFanOutStart(
-                            runs = d.computers.flatMap { c -> Agent.entries.map { a -> SavedRunCount(c.machineId, a, c.count(a)) } },
-                            folders = d.computers.mapNotNull { c -> c.cwd?.let { c.machineId to it } }.toMap(),
-                            isolate = d.isolate,
-                            sameSettings = d.sameSettings,
-                            shared = d.shared,
+        requestScope.launch {
+            var result: StartOutcome = StartOutcome.Failed(StartProblem("Couldn't start the fan-out."))
+            try {
+                result = repo.startFanOut(text, targets, d.isolate).fold(
+                    onSuccess = { started ->
+                        // Recorded whatever happens to the sheet: the fan-out screen needs the prompt and the runs
+                        // that didn't start (to retry them).
+                        val sharing = targets.groupingBy { it.machineId to it.cwd.trim().trimEnd('/') }.eachCount()
+                        fanOutStore.recordLaunch(
+                            savedLaunch(
+                                prompt = text,
+                                result = started,
+                                machineName = { names[it] ?: "Computer" },
+                                worktree = { i ->
+                                    val t = targets.getOrNull(i)
+                                    t != null && d.isolate && (sharing[t.machineId to t.cwd.trim().trimEnd('/')] ?: 0) > 1
+                                },
+                                now = System.currentTimeMillis(),
+                            ),
                         )
-                    }
-                    val first = result.started.firstOrNull()
-                    if (first == null) {
-                        phase = StartPhase.Idle
-                        problem = StartProblem(noneStartedMessage(result.runs.map { r -> RunFailure(r.target.agent, names[r.target.machineId] ?: "Computer", r.error) }))
-                        haptics.play(HapticSignature.Alarm)
-                    } else {
-                        phase = StartPhase.Started
-                        try {
-                            sheetState.hide()
-                        } catch (e: CancellationException) {
-                            // The runs exist: open them anyway.
+                        prefsStore.update {
+                            it.withFanOutStart(
+                                runs = d.computers.flatMap { c -> Agent.entries.map { a -> SavedRunCount(c.machineId, a, c.count(a)) } },
+                                folders = d.computers.mapNotNull { c -> c.cwd?.let { c.machineId to it } }.toMap(),
+                                isolate = d.isolate,
+                                sameSettings = d.sameSettings,
+                                shared = d.shared,
+                            )
                         }
-                        if (onStartedFanOut != null) onStartedFanOut(result.groupId)
-                        else first.session?.let { onStarted(first.target.machineId, it.id) }
+                        val first = started.started.firstOrNull()
+                        val firstSession = first?.session
+                        if (first == null || firstSession == null) {
+                            StartOutcome.Failed(
+                                StartProblem(
+                                    noneStartedMessage(
+                                        started.runs.map { r -> RunFailure(r.target.agent, names[r.target.machineId] ?: "Computer", r.error) },
+                                    ),
+                                ),
+                            )
+                        } else {
+                            StartOutcome.FanOut(started.groupId, first.target.machineId, firstSession.id)
+                        }
+                    },
+                    onFailure = { error ->
+                        if (error is CancellationException) throw error
+                        StartOutcome.Failed(StartProblem(error.message?.takeIf { it.isNotBlank() } ?: "Couldn't start the fan-out."))
+                    },
+                )
+            } finally {
+                NewSessionStarts.finish(key, result)
+            }
+        }
+    }
+
+    // The outcome of this sheet's start, also when it arrives after the sheet was recreated: open what started, or
+    // say why nothing did. Claimed once, so a recreated sheet never opens it twice.
+    val latestOnStarted by rememberUpdatedState(onStarted)
+    val latestOnStartedFanOut by rememberUpdatedState(onStartedFanOut)
+    LaunchedEffect(outcome) {
+        when (val claimed = NewSessionStarts.claim(startKey) ?: return@LaunchedEffect) {
+            is StartOutcome.Failed -> {
+                NewSessionStarts.clear(startKey)
+                problem = claimed.problem
+                haptics.play(HapticSignature.Alarm)
+            }
+            is StartOutcome.Session, is StartOutcome.FanOut -> {
+                try {
+                    sheetState.hide()
+                } catch (e: CancellationException) {
+                    // The sheet is being recreated: the new one opens it. Otherwise only the slide was interrupted.
+                    if (!currentCoroutineContext().isActive) {
+                        NewSessionStarts.unclaim(startKey)
+                        throw e
                     }
-                },
-                onFailure = { error ->
-                    if (error is CancellationException) throw error
-                    phase = StartPhase.Idle
-                    problem = StartProblem(error.message?.takeIf { it.isNotBlank() } ?: "Couldn't start the fan-out.")
-                    haptics.play(HapticSignature.Alarm)
-                },
-            )
+                }
+                when (claimed) {
+                    is StartOutcome.Session -> latestOnStarted(claimed.machineId, claimed.sessionId)
+                    is StartOutcome.FanOut -> latestOnStartedFanOut?.invoke(claimed.groupId)
+                        ?: latestOnStarted(claimed.firstMachineId, claimed.firstSessionId)
+                    is StartOutcome.Failed -> Unit
+                }
+            }
         }
     }
 
@@ -717,6 +781,7 @@ private fun LazyListScope.singleItems(
     if (info != null && info.available) {
         item(key = "agent-options:${agent.wire}") {
             AgentOptions(
+                agent = agent,
                 info = info,
                 options = options,
                 enabled = !starting,
@@ -845,6 +910,8 @@ private fun AgentPicker(
     val cs = MaterialTheme.colorScheme
     val baton = LocalBatonColors.current
     val entries = Agent.entries
+    // Large text: names may take two lines and the check steps aside (the colour and TalkBack say which is chosen).
+    val bigFont = LocalDensity.current.fontScale >= 1.3f
     Column(Modifier.padding(horizontal = 24.dp)) {
         ButtonGroup(
             overflowIndicator = { menuState -> ButtonGroupDefaults.OverflowIndicator(menuState) },
@@ -879,8 +946,14 @@ private fun AgentPicker(
                         ) {
                             AgentAvatar(a, size = 24.dp)
                             Spacer(Modifier.width(10.dp))
-                            Text(agentProductName(a), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (selected == a) {
+                            Text(
+                                agentProductName(a),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (selected == a && !bigFont) {
                                 Spacer(Modifier.width(6.dp))
                                 Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                             }

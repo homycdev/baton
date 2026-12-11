@@ -93,6 +93,13 @@ internal fun machineMeta(os: OsKind?, arch: String?, bridgeVersion: String?, hos
     return parts.ifEmpty { listOfNotNull(hostname?.takeIf { it.isNotBlank() }) }.joinToString(" · ")
 }
 
+/**
+ * [lead] ("Studio's identity changed.") with what to do: Baton never pairs over a changed certificate (a pairing code
+ * could name any computer), so the way back is Forget in Computer settings, then pairing again.
+ */
+internal fun identityChangedAdvice(lead: String): String =
+    "$lead If you reinstalled or reset its bridge, forget it in Computer settings, then pair again."
+
 /** True when a connection error means the computer's certificate no longer matches the pin. */
 internal fun isIdentityError(error: String?): Boolean {
     val e = error?.lowercase() ?: return false

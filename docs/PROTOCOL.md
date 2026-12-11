@@ -94,7 +94,7 @@ The client must send `hello` first; other requests before it fail with `bad_requ
 | `session.rename` | `{sessionId, title}` | `{}` |
 | `session.setEffort` | `{sessionId, effort}` | `{}` — one of the agent's `AgentInfo.efforts` (else `bad_request`); applies from the next turn. `unsupported`: the agent cannot change effort at all; `not_controllable`: this session cannot (`capabilities.setEffort` false or absent) |
 | `session.setUltracode` | `{sessionId, enabled}` | `{}` — multi-agent orchestration for the session's next turns: Claude Code's session-scoped `ultracode` setting; for Codex the `ultra` reasoning effort (`false` returns to the previous effort); `enabled` is a boolean. `unsupported` / `not_controllable` as for `session.setEffort` (`capabilities.ultracode`) |
-| `session.discardWorktree` | `{sessionId, deleteBranch}` | `{}` — fan-out cleanup (§6): stops the session if live, removes its worktree (`git worktree remove --force`) and optionally its branch. Destructive: the phone confirms first |
+| `session.discardWorktree` | `{sessionId, deleteBranch}` | `{}` — fan-out cleanup (§6): stops the session if live, removes its worktree (`git worktree remove --force`) and optionally its branch; `not_controllable` while it or another session is still open in the worktree on the computer. Destructive: the phone confirms first |
 | `machine.rename` | `{name}` | `{machine: MachineInfo}` — renames this computer for every phone: saved in the bridge config, re-advertised over mDNS, broadcast as `machine.updated`. Trimmed (inner runs of white space become one space), 1–64 characters with at least one visible one, no control characters, line breaks or bidirectional overrides (else `bad_request`); `""` restores the hostname. On the computer: `baton rename <name>` / `baton rename --reset` |
 | `approval.respond` | `{approvalId, decision, message?, answers?}` | `{}` — `decision`: `allow` \| `allowAlways` \| `deny`; `answers` for `question` approvals: `{ "<questionId>": "<option label or free text>" }` |
 | `projects.list` | `{}` | `{projects: Project[]}` — Baton's own fan-out checkouts (`~/.baton/worktrees/…`) are left out |
@@ -150,8 +150,8 @@ interface Session {
                   takeover: boolean; rename: boolean; stop: boolean;
                   nudge: boolean;     // send = labelled note into an observed session (UI: "Nudge")
                   setEffort: boolean; ultracode: boolean;     // these three may be absent on the wire: absent = false
-                  discardWorktree: boolean }; // set by the bridge: the session has a fan-out worktree (§6) and is not
-                                              // open elsewhere
+                  discardWorktree: boolean }; // set by the bridge: the session has a fan-out worktree (§6), is not
+                                              // open elsewhere, and no other live session works in that worktree
   resumeCommand?: string;     // e.g. `claude --resume <id>` / `codex resume <id>` to continue on the computer
   waitingFor?: string;        // what a waiting session waits for, e.g. "permission prompt"
   progress?: { done: number; total: number; current?: string };  // latest plan/todos: "3/7"
@@ -352,14 +352,21 @@ the best:
 3. Bridges persist `group` and `worktree` per session across restarts (`~/.baton/session-meta.json`, mode 0600). The
    phone assembles groups (also across computers) from sessions that share `group.id`. Records of sessions that no
    agent has listed for 30 days are dropped, unless their worktree is still on disk. A `session.takeover` that forks
-   a run hands its `group` and `worktree` to the new session.
+   a run hands its `group` and `worktree` to the new session; an original that is still open on the computer keeps
+   them too (both work in the same checkout; the phone shows one session per `index`, the one it controls). A run
+   that goes on under a new id in the same process (Claude Code's `/clear` starts a new conversation) takes its
+   `group` and `worktree` along.
 4. Keeping a winner needs no special method: the phone stops the other runs (`session.stop`, or `session.interrupt`
    for runs it does not own) and can ask the winner to merge its branch with `session.send`. Losing runs' worktrees
    stay until the user discards them with `session.discardWorktree` (after a confirmation on the phone).
 5. `session.discardWorktree` only ever removes the worktree this bridge created and recorded for the session (a folder
-   directly inside `~/.baton/worktrees`, never a symlink) and only deletes `baton/…` branches. A live managed run is
-   stopped first; a run that is open elsewhere (`observed`, `capabilities.discardWorktree` false) is
-   `not_controllable`; a session without a worktree is `unsupported` (`not_found` when the bridge knows neither).
-   Uncommitted work in the worktree is lost; with `deleteBranch: false` the branch and its commits stay. Afterwards
-   the session keeps its `group` and loses `worktree`. If the branch cannot be deleted (say, it is checked out
-   elsewhere) the worktree is still removed and the answer is `conflict` with the reason.
+   directly inside `~/.baton/worktrees`, never a symlink) and only deletes `baton/…` branches; in the repository only
+   that checkout's own bookkeeping changes (never `git worktree prune`, which would also drop the user's own worktrees
+   whose folders are missing at the moment). A live managed run is stopped first; a run that is open elsewhere
+   (`observed`, `capabilities.discardWorktree` false) is `not_controllable`, and so is any run whose worktree another
+   live session still works in (its `cwd` is in the checkout: the original of a forked takeover, a terminal session
+   opened there); these are checked before anything is stopped. A session without a worktree is `unsupported`
+   (`not_found` when the bridge knows neither). Uncommitted work in the worktree is lost; with `deleteBranch: false`
+   the branch and its commits stay. Afterwards the session (and any other session recorded in the same checkout)
+   keeps its `group` and loses `worktree`; it is still named after the repository. If the branch cannot be deleted
+   (say, it is checked out elsewhere) the worktree is still removed and the answer is `conflict` with the reason.

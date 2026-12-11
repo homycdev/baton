@@ -91,8 +91,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -343,6 +341,56 @@ internal class BatonRepositoryImpl(
             .distinct()
     }
 
+    /**
+     * The computer revoked this phone (`baton devices revoke`, closed with 4001): what Baton kept from it on this phone
+     * goes (the saved transcripts and session list, its Inbox notices, its answered requests), so a lost phone that the
+     * owner revoked stops showing its conversations. The pairing itself stays: the computer's card says it removed this
+     * phone, to pair again or forget it.
+     */
+    override fun onRevoked(machineId: String) {
+        val rt = runtimes[machineId] ?: return
+        rt.revoked = true
+        for (approvalId in rt.approvals.keys) {
+            emitResolved(rt, approvalId, RepoEvent.ApprovalResolved.UNKNOWN, RepoEvent.ApprovalResolved.UNKNOWN)
+        }
+        rt.approvals.clear()
+        rt.announced.clear()
+        rt.sessions.clear()
+        rt.sessionsFromCache = false
+        rt.saveJob?.cancel()
+        rt.saveJob = null
+        unread.forgetMachine(machineId)
+        if (_inbox.value.any { it.machineId == machineId }) {
+            _inbox.value = _inbox.value.filterNot { it.machineId == machineId }
+            persistInbox()
+        }
+        for (holder in holdersOf(machineId)) {
+            holder.buffer.replaceAll(emptyList(), null)
+            holder.source.forget()
+            holder.unsaved = false
+            holder.dirty = true
+        }
+        recentTranscripts.keys.removeAll { it.startsWith("$machineId/") }
+        transcriptSavedAt.keys.removeAll { it.startsWith("$machineId/") }
+        pendingEvents += RepoEvent.MachineDataDeleted(machineId)
+        sessionsDirty = true
+        approvalsDirty = true
+        machinesDirty = true
+        linksDirty = true
+        ioScope.launch {
+            cache.delete(machineId)
+            // After any copy still queued for that computer (same single-threaded dispatcher).
+            withContext(transcriptIo) {
+                try {
+                    transcriptCache.deleteMachine(machineId)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Couldn't delete saved transcripts of $machineId", e)
+                }
+            }
+        }
+        publish()
+    }
+
     override fun onPublicState(machineId: String, from: LinkState, to: LinkState, error: String?, silent: Boolean) {
         val rt = runtimes[machineId] ?: return
         val now = System.currentTimeMillis()
@@ -545,8 +593,10 @@ internal class BatonRepositoryImpl(
                 pendingEvents += RepoEvent.ApprovalRequested(approvalEntryOf(rt, approval))
             }
         }
-        // Resolved while we were disconnected: let notifications clear.
-        for (id in previous.keys) if (!rt.approvals.containsKey(id)) emitResolved(rt, id, CANCELLED, CANCELLED)
+        // Settled while we were disconnected (answered on the computer, expired or withdrawn: the hello doesn't say).
+        for (id in previous.keys) {
+            if (!rt.approvals.containsKey(id)) emitResolved(rt, id, RepoEvent.ApprovalResolved.UNKNOWN, RepoEvent.ApprovalResolved.UNKNOWN)
+        }
         rt.announced.retainAll(rt.approvals.keys)
         approvalsDirty = true
     }
@@ -730,14 +780,12 @@ internal class BatonRepositoryImpl(
 
     // ==================================================================================== transcripts
 
-    override fun transcript(machineId: String, sessionId: String): Flow<TranscriptState> = flow {
-        val holder = withContext(serial) { acquire(machineId, sessionId) }
-        try {
-            emitAll(holder.state)
-        } finally {
-            withContext(NonCancellable + serial) { release(holder) }
-        }
-    }
+    override fun transcript(machineId: String, sessionId: String): Flow<TranscriptState> = sharedReference(
+        context = serial,
+        acquire = { acquire(machineId, sessionId) },
+        release = ::release,
+        content = { it.state },
+    )
 
     private fun acquire(machineId: String, sessionId: String): TranscriptHolder {
         val k = key(machineId, sessionId)
@@ -796,7 +844,7 @@ internal class BatonRepositoryImpl(
      * live one. Never over live data: the copy only lands on a transcript that has received nothing from the computer.
      */
     private fun loadSavedCopy(holder: TranscriptHolder) {
-        if (runtimes[holder.machineId] == null) return
+        if (runtimes[holder.machineId]?.revoked != false) return
         holder.diskLoadPending = true
         scope.launch {
             val copy = try {
@@ -809,6 +857,7 @@ internal class BatonRepositoryImpl(
             holder.diskLoadPending = false
             if (transcripts[holder.key] !== holder) return@launch
             val rt = runtimes[holder.machineId] ?: return@launch
+            if (rt.revoked) return@launch // read before the copies were deleted: never shown
             if (copy != null && holder.source.seedFromDisk(holder.buffer, copy)) {
                 holder.error = null
                 holder.loading = holder.subscribing
@@ -828,6 +877,7 @@ internal class BatonRepositoryImpl(
     private fun saveTranscript(holder: TranscriptHolder, force: Boolean) {
         if (!holder.source.live || !holder.unsaved || holder.buffer.isEmpty()) return
         val rt = runtimes[holder.machineId] ?: return
+        if (rt.revoked) return
         if (!rt.sessions.containsKey(holder.sessionId)) return // removed: nothing to read later
         val now = System.currentTimeMillis()
         val last = transcriptSavedAt[holder.key]
@@ -1228,9 +1278,9 @@ internal class BatonRepositoryImpl(
             )
         } catch (e: BatonException) {
             if (e.code == ErrorCodes.NOT_FOUND) {
-                // Already answered elsewhere or expired: drop the stale card.
+                // Already answered elsewhere or expired (the bridge doesn't say which): drop the stale card.
                 withContext(serial) {
-                    resolveApproval(rt, approvalId, CANCELLED, CANCELLED)
+                    resolveApproval(rt, approvalId, RepoEvent.ApprovalResolved.UNKNOWN, RepoEvent.ApprovalResolved.UNKNOWN)
                     publish()
                 }
             }
@@ -1298,8 +1348,14 @@ internal class BatonRepositoryImpl(
     // ==================================================================================== pairing
 
     override suspend fun pair(link: PairingLink): Result<PairedMachine> = batonResult {
+        // Anyone can write a link with a paired computer's id (ids are in every link and mDNS record): refuse to swap
+        // its certificate before the one-time code is spent.
+        withContext(serial) { runtimes[link.machineId]?.paired }?.let { requireTrusted(it, link.fingerprint) }
         val identity = withContext(Dispatchers.IO) { device.pairDevice() }
         val success = pairing.pair(link.hosts, link.port, link.fingerprint, link.code, identity, link.name)
+        if (success.response.machine.id != link.machineId) {
+            throw BatonException("bad_response", wrongComputerMessage(link.name))
+        }
         addPairedMachine(
             response = success.response,
             hosts = link.hosts.map(::normalizeHost).filter { it.isNotEmpty() }.distinct(),
@@ -1339,6 +1395,8 @@ internal class BatonRepositoryImpl(
     ): PairedMachine = withContext(serial) {
         val info = response.machine
         val existing = runtimes[info.id]
+        // Re-pairing the same computer (new addresses, a new token) updates it in place; a different certificate never.
+        existing?.let { requireTrusted(it.paired, fingerprint) }
         val customName = existing?.nameCustom == true
         val name = when {
             existing != null && customName -> existing.paired.name
@@ -1363,6 +1421,7 @@ internal class BatonRepositoryImpl(
         // Re-read after the suspension: the set of machines may have changed meanwhile.
         val rt = runtimes[info.id]?.also {
             it.paired = paired
+            it.revoked = false
             it.connection.update(paired)
         } ?: MachineRuntime(paired, nameCustom = customName).also { runtimes[it.id] = it }
         rt.info = info
@@ -1374,6 +1433,16 @@ internal class BatonRepositoryImpl(
         publish()
         paired
     }
+
+    /** Throws [BatonException.ALREADY_PAIRED] unless [existing] already trusts the certificate [fingerprint]. */
+    private fun requireTrusted(existing: PairedMachine, fingerprint: String) {
+        if (!existing.trustsCertificate(fingerprint)) {
+            throw BatonException(BatonException.ALREADY_PAIRED, alreadyPairedMessage(existing.name))
+        }
+    }
+
+    override fun pairedComputer(machineId: String): PairedMachine? =
+        _machines.value.firstOrNull { it.id == machineId }?.machine
 
     override suspend fun renameMachine(machineId: String, name: String): Result<Unit> = batonResult {
         val clean = MachineNames.clean(name)
@@ -1604,6 +1673,12 @@ internal class BatonRepositoryImpl(
         var hadLiveSnapshot = false
         var helloInProgress = false
         var saveJob: Job? = null
+
+        /**
+         * The computer revoked this phone ([onRevoked]): nothing about it is kept or saved on this phone until it is
+         * paired again.
+         */
+        var revoked = false
 
         /** Renamed on this phone while offline: send with `machine.rename` on the next connection ("" = host name). */
         var pendingName: String? = null

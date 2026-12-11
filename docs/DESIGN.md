@@ -141,7 +141,7 @@ for completions, Alarm for errors), using Android 16 rich channel effects where 
 * **whereText(computer, project)** — "Studio › storefront": computer in onSurfaceVariant, chevron in
   outline, project in primary SemiBold. The project of a fan-out run in a worktree is the repository's
   name; the home folder reads "Home".
-* **SessionCard / ChatRow** — a session as a card (Needs you) or a dense row (computer screens and
+* **SessionCard / ChatRow** — a session as a card (Needs you, New results) or a dense row (computer screens and
   dropdowns): avatar, title, `project · model`, status pill, last activity (monospace for a command),
   control badge ("Terminal", "Desktop app", "Baton") and age. Long-press: quick actions (Interrupt,
   Take over, Copy resume command, Rename), also as TalkBack actions.
@@ -153,8 +153,9 @@ for completions, Alarm for errors), using Android 16 rich channel effects where 
   "Approve + auto-edit" / "Keep planning".
 * **ComputerCard** — Home's card per computer: its own MaterialShape avatar (online / offline /
   problem), name, link line ("Online · 12 ms · LAN", "Offline since 14:02"), live counts as chips
-  ("1 working", "2 need you"), and a **Recent chats** dropdown (spring-expanded) with the newest chats
-  and "Open <computer>".
+  ("1 working", "2 need you", "3 new"), and a **Recent chats** dropdown (spring-expanded) with the newest chats
+  and "Open <computer>". While the dropdown is open its rows keep their places (a chat that starts or finishes
+  work doesn't move under a finger); the live order comes back when it opens again or on pull to refresh.
 * **FanOutCard** — one fan-out on Home: its task, a dot per run (state glyph in a tinted circle,
   read as one sentence by TalkBack) and the counts ("2 working · 1 done").
 * **ToolCard(tool)** — one compact row: kind icon · title (monospace for shell) · status
@@ -170,8 +171,9 @@ for completions, Alarm for errors), using Android 16 rich channel effects where 
 * **DiffView(diff)** — unified diff, line numbers, wrap toggle, colours above.
 * **Markdown(text)** — headings, paragraphs, bold/italic, inline code, fenced code blocks (with
   copy), bullet/numbered lists, block quotes, links; selectable.
-* **Composer** — pill text field on a floating toolbar: the settings row (permission mode, **effort**
-  as rising bars, **Ultracode** as a toggle chip, model), field, mic, Send/Stop. Stop stays reachable
+* **Composer** — pill text field on a floating toolbar: the field with mic and Send/Stop on its line, and
+  under it the settings on a line of their own (permission mode, **effort** as rising bars, **Ultracode** as a
+  toggle chip, model), every chip whole: they wrap onto a second line rather than hide behind Send. Stop stays reachable
   while you type during a turn. What you send shows at once as your bubble ("Sending…") until the
   transcript has it. In an observed session that accepts notes it becomes **Nudge** ("Nudge Claude…",
   "Send nudge") under a banner that says where the session runs, with Take over.
@@ -188,16 +190,23 @@ for completions, Alarm for errors), using Android 16 rich channel effects where 
 ## 8. Screens
 
 Three tabs (`ShortNavigationBar`): **Sessions** (Home), **Inbox**, **Computers**. Settings is a
-top-bar action. Badges: Sessions = pending requests, Inbox = unread notices.
+top-bar action. Badges: Sessions = what needs you (below), Inbox = unread notices.
+
+**"Need you" means one thing everywhere** (Home, the Sessions badge, computer cards, project sections, the
+shade and the Quick Settings tile): an agent can't go on without you — a pending request, or a session waiting
+for an answer the phone can't give ("Waiting in Terminal"). A turn that finished or failed while you weren't
+looking, or a fan-out to keep a run of, is **new** ("3 new"): something to read, nothing to answer.
 
 ### Home ("Sessions" tab)
-Large title "Baton"; subtitle with live counts ("1 working · 3 need you · 1 offline"), or "All
+Large title "Baton"; subtitle with live counts ("1 working · 3 need you · 2 new · 1 offline"), or "All
 quiet". Then:
-1. **Needs you** — swipeable ApprovalCards (oldest first), sessions waiting without a
-   phone-answerable request ("Waiting in Terminal"), unread failed and finished turns, and fan-outs
-   whose runs all finished and wait for you to keep one. Each names "Computer › project".
-2. **Fan-outs** — a compact FanOutCard per running fan-out; tap opens the fan-out.
-3. **Computers** — a ComputerCard per computer (online first) with its **Recent chats** dropdown;
+1. **Needs you** — the most urgent requests as swipeable ApprovalCards (two at most), further requests as
+   compact rows that open their session, then sessions waiting without a phone-answerable request
+   ("Waiting in Terminal"). Three items, then "Show all · N more", so the computers stay within reach.
+2. **New results** — fan-outs whose runs all finished and wait for you to keep one, and unread failed and
+   finished turns (failed first); three, then "Show all · N more". Each names "Computer › project".
+3. **Fan-outs** — a compact FanOutCard per running fan-out; tap opens the fan-out.
+4. **Computers** — a ComputerCard per computer (online first) with its **Recent chats** dropdown;
    the card opens the computer's screen. Long-press a chat for quick actions.
 Extended FAB "New session" (collapses on scroll). Pull to refresh = reconnect all. No computers: the
 shape cluster, "Pair your first computer" and the setup steps.
@@ -219,14 +228,15 @@ versions, and Forget (confirmed; every screen of that computer leaves the back s
 ### Computers tab
 A list of computer cards: avatar, name, link, OS · arch · bridge version, agents with versions,
 "2 working · 1 needs you · 6 chats" and "Open". Overflow: Rename, Computer settings, Reconnect, Pair
-again (when the computer removed this phone or its identity changed — then the card says so in
-errorContainer). Subtitle "2 online · 1 offline", or "This phone is offline". "Pair another computer"
+again (when the computer removed this phone; the card says so in errorContainer). When its identity changed
+(another certificate) the card says so and leads to Computer settings: Baton never pairs over a paired
+computer's certificate, so after a reinstall or reset of the bridge you forget the computer, then pair again. Subtitle "2 online · 1 offline", or "This phone is offline". "Pair another computer"
 at the end; pull to reconnect.
 
 ### Session
 Top bar: back, avatar, title, `Computer › project · model`, **Changes** (with how many files),
 overflow (rename, copy resume command, stop session, details). Status strip ("Working · 2m 14s · 18
-tools", "Needs you · Approval waiting below"). Transcript: your messages right-aligned, assistant
+tools", "Needs you · Approval waiting below", "Question waiting below", "Plan waiting below"). Transcript: your messages right-aligned, assistant
 text as markdown, tool cards, orchestration cards, reasoning as "Thought for 12 s", errors in
 errorContainer, and after a turn that changed files "Done in 4m 12s · 3 files changed · +40 −12 ·
 View changes". Auto-scroll at the bottom; "↓ New activity" otherwise. A pending request docks above
@@ -257,7 +267,10 @@ What happened, and what waits, in one calm list:
 2. **History by day** ("Today", "Yesterday", "Monday", "Fri, Nov 20"): finished and failed turns and
    other notices (the title without the project, which has its own "Computer › project" line), and
    every request answered while Baton runs — "You allowed a command · devbox › infra · From a
-   notification", "Denied on Studio", "No answer in time", "Claude withdrew an edit". Today's rows show
+   notification", "You allowed an edit to auth.ts for this session" (a rule that ends with the session, in the
+   bridge's words), "Denied on Studio", "No answer in time", "Claude withdrew an edit", and "A command was
+   settled without Baton · Answered elsewhere, expired or withdrawn" when the phone wasn't connected to see how it
+   ended. Today's rows show
    how long ago; earlier days the time of day. A row opens the session, or the computer for notices
    about the computer itself.
 Notices are marked read once each unread one has rested on screen (one far down stays new until you
@@ -271,7 +284,11 @@ fingerprint dialog), progress, success, failure (what happened, what to do, "Thi
 command). A `baton://pair` link from another app, a web page, the system camera or the clipboard
 first shows **what it would pair with** — computer, every address with its route (LAN / Tailscale),
 port and the fingerprint in two halves of 4-hex blocks, to compare with the terminal — and pairs only
-after "Pair with Studio". Only Baton's own scanner pairs at once. Demo mode turns off when a pairing
+after "Pair with Studio". Only Baton's own scanner pairs at once. The link's name is shown cleaned (no control or
+bidirectional characters, 64 at most). When the link names a computer this phone already pairs with, the review
+says so: with the same certificate "Pair Studio again" updates it in place (addresses, sign-in; name and history
+stay); with another certificate Baton refuses before sending the code, scanned or not, and says to forget the
+computer first. The computer that answers must be the one the link names. Demo mode turns off when a pairing
 succeeds, never before. Success: "Start a session on <computer>", "Pair another", "Done" (no
 auto-close).
 
@@ -339,7 +356,8 @@ npm package).
 ## 10. Many agents: effort, Ultracode, fan-out, orchestration, nudges
 
 * **Effort** — how hard the agent thinks (`AgentInfo.efforts`, default marked). In the new-session
-  sheet and in the session's settings row: a chip with rising bars (more bars = more effort) that
+  sheet (also per run in a fan-out) and in the session's settings row: the same chip with rising bars (more bars =
+  more effort) that
   opens "How hard should Claude think?", one row per level with what it trades. Applies from the next
   turn (`session.setEffort`).
 * **Ultracode** — Claude orchestrates a team of sub-agents for the session's next turns
@@ -350,7 +368,7 @@ npm package).
   best. In the new-session sheet: a card per computer with how many runs of each agent and its
   folder; run settings shared per agent or set per run; "Separate worktrees" (default when runs share
   a repository) gives each run its own git checkout. Started runs are ordinary sessions grouped by
-  `group.id` (PROTOCOL §6). Home shows the fan-out while it runs and moves it to Needs you when every
+  `group.id` (PROTOCOL §6). Home shows the fan-out while it runs and moves it to New results when every
   run finished. "Keep this one" names the run, stops the others, can ask the kept run to merge its
   branch (an editable message) and can discard the other worktrees (off by default, confirmed). The
   kept run gets a trophy; the others fade back.
@@ -369,5 +387,9 @@ npm package).
 * **A computer offline**: its avatar turns to a pixel circle, "Offline since 14:02", last known chats
   stay readable; a notification only when sessions were in progress there and the phone itself is
   online.
+* **A computer that revoked this phone** (`baton devices revoke`, the link closes with 4001): Baton deletes what
+  it kept from it — saved transcripts and chats, its Inbox notices and answered requests — and says so. The pairing
+  stays, to pair again or forget. A refusal that could be a reset bridge (401) keeps the history.
 * **Answers and decisions** are never silent: the Inbox keeps "You allowed … · From a notification"
-  for every answered request while Baton runs.
+  for every answered request while Baton runs, and says "settled without Baton" (never "withdrew") for a request
+  that ended while the phone wasn't there to see how.
