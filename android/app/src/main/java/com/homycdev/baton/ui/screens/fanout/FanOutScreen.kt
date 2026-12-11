@@ -56,6 +56,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -82,6 +83,7 @@ import com.homycdev.baton.data.protocol.SessionGroup
 import com.homycdev.baton.data.protocol.StartParams
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
+import com.homycdev.baton.system.ForegroundState
 import com.homycdev.baton.ui.components.relativeTime
 import com.homycdev.baton.ui.screens.home.EmptyMessage
 import com.homycdev.baton.ui.screens.home.launchRequest
@@ -118,6 +120,11 @@ fun FanOutScreen(
     val haptics = LocalHaptics.current
     val scheme = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
+    // While this fan-out is on screen, its "runs finished · pick the best" notification is skipped or cleared.
+    DisposableEffect(groupId) {
+        ForegroundState.setOpenFanOut(groupId)
+        onDispose { ForegroundState.clearOpenFanOut(groupId) }
+    }
     val layoutDirection = LocalLayoutDirection.current
     val clipboard = LocalClipboard.current
     val store = rememberFanOutStore()

@@ -38,8 +38,8 @@ class HapticsEngineImpl(context: Context) : HapticEngine {
 
     private val app: Context = context.applicationContext
     private val vibrator: Vibrator? = HapticsProbe.vibrator(app)
-    private val timeline: TimelineBridge? = TimelineBridge.createOrNull()
-    private val multisensory: MultisensoryBridge? = MultisensoryBridge.createOrNull(app)
+    private val timeline: Timeline372? = if (Build.VERSION.SDK_INT >= 37) Timeline372.createOrNull() else null
+    private val multisensory: Multisensory372? = if (Build.VERSION.SDK_INT >= 37) Multisensory372.createOrNull(app) else null
     private val power: PowerManager? = runCatching { app.getSystemService(PowerManager::class.java) }.getOrNull()
 
     internal val device: DeviceHaptics = HapticsProbe.probe(vibrator, timeline, multisensory != null)
@@ -124,7 +124,13 @@ class HapticsEngineImpl(context: Context) : HapticEngine {
 
     fun cancel() {
         val v = vibrator ?: return
-        worker.execute { runCatching { v.cancel() } }
+        worker.execute {
+            try {
+                v.cancel()
+            } catch (_: RuntimeException) {
+                // best effort: nothing to cancel, or the vibrator service is gone
+            }
+        }
     }
 
     override fun curve(signature: HapticSignature): List<Pair<Long, Float>> =
@@ -322,12 +328,13 @@ class HapticsEngineImpl(context: Context) : HapticEngine {
     }
 
     /** MultisensoryManager threading is undocumented: on any failure, Baton's own effect plays instead. */
-    private fun playToken(tokens: MultisensoryBridge, token: Int, fallback: VibrationEffect?, usage: Usage, policy: Boolean) {
+    private fun playToken(tokens: Multisensory372, token: Int, fallback: VibrationEffect?, usage: Usage, policy: Boolean) {
         val v = vibrator ?: return
         worker.execute {
             try {
                 if (policy && !policyAllows(usage)) return@execute
-                if (!tokens.play(token) && fallback != null) vibrateNow(v, fallback, usage)
+                val played = Build.VERSION.SDK_INT >= 37 && tokens.play(token)
+                if (!played && fallback != null) vibrateNow(v, fallback, usage)
             } catch (t: Throwable) {
                 Log.w(TAG, "token $token failed", t)
             }

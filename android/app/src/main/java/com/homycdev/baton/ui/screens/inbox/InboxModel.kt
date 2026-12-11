@@ -18,9 +18,8 @@ import java.util.TimeZone
  * Pure model of the Inbox (docs/DESIGN.md §8): what happened, grouped by day, plus a compact view of what is
  * waiting. No Android or Compose types, so it is covered by plain JVM unit tests.
  *
- * History comes from two lists today: the repository's notices and the requests answered while Baton runs
- * ([DecisionRecord], kept in memory by system/DecisionLog). A persisted history from the repository plugs in as
- * more rows of the same kinds.
+ * History comes from two lists, both kept on this phone across restarts: the repository's notices and the answered
+ * requests ([DecisionRecord], system/DecisionLog).
  */
 
 /** How a request ended, from the phone's point of view. */
@@ -264,8 +263,8 @@ internal fun inboxSubtitle(waiting: Int, fresh: Int, hasHistory: Boolean): Strin
 }
 
 /**
- * The repository can only mark every notice read at once, so the Inbox does that only after each unread notice has
- * been on screen: notices further down stay unread until the user scrolls to them.
+ * Every unread notice has been on screen. (The Inbox marks each notice read as it is seen; notices further down stay
+ * unread until the user scrolls to them.)
  */
 internal fun allUnreadSeen(unreadKeys: Set<String>, seenKeys: Set<String>): Boolean =
     unreadKeys.isNotEmpty() && seenKeys.containsAll(unreadKeys)

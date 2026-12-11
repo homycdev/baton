@@ -30,9 +30,10 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,7 +79,10 @@ internal fun ChangesSheet(
 ) {
     val scheme = MaterialTheme.colorScheme
     val haptics = LocalHaptics.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
     val changeItems = remember(items) { items.filter(ChangesModel::isChange) }
     val files by produceState<List<FileChange>?>(initialValue = null, changeItems, onlyIds) {
         value = withContext(Dispatchers.Default) { ChangesModel.collect(changeItems, onlyIds?.toSet()) }

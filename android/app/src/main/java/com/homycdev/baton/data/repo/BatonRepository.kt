@@ -109,7 +109,10 @@ data class InboxEntry(
     val machineName: String,
     val notice: Notice,
     val read: Boolean,
-)
+) {
+    /** Unique across machines; what [BatonRepository.markInboxRead] takes. */
+    val key: String get() = "$machineId/${notice.id}"
+}
 
 data class TranscriptState(
     val loading: Boolean = true,
@@ -118,6 +121,16 @@ data class TranscriptState(
     val hasMore: Boolean = false,
     val loadingMore: Boolean = false,
     val error: String? = null,
+    /**
+     * Why the last attempt to load earlier items ([BatonRepository.loadOlder]) failed, e.g. "Studio is offline.";
+     * null while none failed. Cleared when the next attempt starts and when the transcript reloads.
+     */
+    val olderError: String? = null,
+    /**
+     * Non-null while [items] are a copy saved on this phone (at this time, phone clock) that the computer hasn't
+     * refreshed yet: it is offline or still answering. Live data replaces the copy as soon as it arrives.
+     */
+    val savedAt: Long? = null,
 )
 
 /** One-shot events for haptics, snackbars and notifications. */
@@ -134,6 +147,8 @@ sealed interface RepoEvent {
     /** Throttled (≤ 1 per 90 ms per session) while assistant text streams into a watched session. */
     data class StreamingTick(val machineId: String, val sessionId: String) : RepoEvent
     data class SessionStatusChanged(val entry: SessionEntry, val previous: Session?) : RepoEvent
+    /** The computer was forgotten on this phone: drop what is kept about it. */
+    data class MachineForgotten(val machineId: String) : RepoEvent
 }
 
 class BatonException(val code: String, message: String) : Exception(message) {
@@ -156,7 +171,10 @@ interface BatonRepository {
     /** Pending approvals on all online machines, oldest first. */
     val approvals: StateFlow<List<ApprovalEntry>>
 
-    /** Notices (newest first), kept in memory for this process lifetime (≤ 200). */
+    /**
+     * Notices (newest first) with their read state, kept on this phone across restarts (the newest 500, none older
+     * than 30 days; a forgotten computer's notices go with it).
+     */
     val inbox: StateFlow<List<InboxEntry>>
 
     val events: SharedFlow<RepoEvent>
@@ -166,9 +184,12 @@ interface BatonRepository {
     /**
      * Live transcript. Collecting subscribes (`session.subscribe`); when the last collector stops
      * (after a 5 s grace period) it unsubscribes. Survives reconnects (re-subscribes and reloads).
+     * Until the computer answers (or while it is offline) it shows the copy saved on this phone when the session was
+     * last open, if any ([TranscriptState.savedAt]).
      */
     fun transcript(machineId: String, sessionId: String): Flow<TranscriptState>
 
+    /** Loads the page before the oldest loaded item; a failure shows as [TranscriptState.olderError]. */
     suspend fun loadOlder(machineId: String, sessionId: String)
 
     suspend fun send(machineId: String, sessionId: String, text: String): Result<Unit>
@@ -245,7 +266,11 @@ interface BatonRepository {
     /** Reconnect every machine now (pull-to-refresh, network regained). */
     fun reconnectAll()
 
+    /** Marks every notice read. */
     fun markInboxRead()
+
+    /** Marks these notices ([InboxEntry.key]) read; the others keep their state. */
+    fun markInboxRead(keys: Collection<String>)
 
     /** The user is looking at this session now (clears [SessionEntry.unread]); call while it is open. */
     fun markSeen(machineId: String, sessionId: String)

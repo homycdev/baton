@@ -9,6 +9,9 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.homycdev.baton.AppContainer
 import com.homycdev.baton.BatonApp
 import com.homycdev.baton.data.repo.BatonRepository
+import com.homycdev.baton.data.store.JsonListFile
+import com.homycdev.baton.data.store.PersistedHistory
+import com.homycdev.baton.ui.screens.fanout.FanOutStore
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +19,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -24,8 +28,11 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.KSerializer
+import java.io.File
 
 /**
  * Wires Baton into Android: notification channels, app visibility, the background connection
@@ -43,6 +50,10 @@ import kotlinx.coroutines.launch
  */
 object SystemIntegration {
     private const val TAG = "SystemIntegration"
+    private const val HISTORY_DIR = "baton_history"
+    private const val DECISIONS_FILE = "decisions.json"
+    private const val FAN_OUTS_FILE = "fanouts_announced.json"
+    private const val DECISIONS_SAVE_MS = 500L
     private const val BACKGROUND_GRACE_MS = 15_000L
     private const val DEMO_BACKGROUND_LIMIT_MS = 10 * 60_000L
     private const val TILE_DEBOUNCE_MS = 400L
@@ -57,6 +68,12 @@ object SystemIntegration {
     internal val scope: CoroutineScope = CoroutineScope(
         SupervisorJob() + Dispatchers.Main.immediate +
             CoroutineExceptionHandler { _, e -> Log.e(TAG, "Unexpected failure in system integration", e) },
+    )
+
+    /** Reads and writes of the history kept on this phone. */
+    private val io: CoroutineScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO +
+            CoroutineExceptionHandler { _, e -> Log.e(TAG, "Unexpected storage failure", e) },
     )
 
     @Volatile
@@ -87,13 +104,36 @@ object SystemIntegration {
         this.container = container
         this.appContext = app
         BatonNotifications.createChannels(app)
+        // The Inbox's answered requests survive restarts (app-private, never backed up).
+        DecisionLog.attach(historyFile(app, DECISIONS_FILE, DecisionRecord.serializer(), DECISIONS_SAVE_MS), io)
         scope.launch { observeProcessVisibility() }
         scope.launch { computeServiceWanted(container) }
         scope.launch { demoBackgroundTimer(container) }
         scope.launch { driveConnection(app, container) }
-        notifier = EventNotifier(app, container, scope, repositories(container)).also { it.start() }
+        notifier = EventNotifier(
+            context = app,
+            container = container,
+            scope = scope,
+            repositories = repositories(container),
+            fanOutDecided = fanOutChoices(app),
+            fanOutHistory = historyFile(app, FAN_OUTS_FILE, NotifiedFanOut.serializer(), 0),
+        ).also { it.start() }
         scope.launch { refreshTileOnChange(app, container) }
     }
+
+    private fun <T> historyFile(
+        app: Application,
+        name: String,
+        serializer: KSerializer<T>,
+        minIntervalMs: Long,
+    ): PersistedHistory<T> =
+        PersistedHistory(JsonListFile({ File(File(app.noBackupFilesDir, HISTORY_DIR), name) }, serializer), io, minIntervalMs)
+
+    /** Fan-outs where the user kept a run or dismissed the fan-out (null until known): nothing left to announce. */
+    private fun fanOutChoices(app: Application): StateFlow<Set<String>?> =
+        FanOutStore.get(app).memory
+            .map { memory -> memory?.choices?.keys }
+            .stateIn(scope, SharingStarted.Eagerly, null)
 
     // ------------------------------------------------------------------------------- shared helpers
 

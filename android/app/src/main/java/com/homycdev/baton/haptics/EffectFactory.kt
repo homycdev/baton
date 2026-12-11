@@ -39,12 +39,12 @@ internal object Compositions {
 }
 
 /** Turns plans into VibrationEffects and into curves for the Haptics Lab. */
-internal class EffectFactory(private val device: DeviceHaptics, private val timeline: TimelineBridge?) {
+internal class EffectFactory(private val device: DeviceHaptics, private val timeline: Timeline372?) {
 
     /** [gain] is the user's intensity (0..1). Returns null when this API level cannot render [plan]. */
     fun build(plan: Plan, gain: Float): VibrationEffect? = when (plan) {
         is TimelinePlan ->
-            if (Build.VERSION.SDK_INT >= 36 && timeline != null) {
+            if (Build.VERSION.SDK_INT >= 37 && timeline != null) {
                 timeline.build(plan.events, gain, device.minPointMs, device.maxPointMs)
             } else {
                 null

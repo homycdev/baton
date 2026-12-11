@@ -727,6 +727,7 @@ internal class DemoRepository(
         _inbox.value = _inbox.value.filterNot { it.machineId == machineId }
         publishSessions()
         publishApprovals()
+        emit(RepoEvent.MachineForgotten(machineId))
     }
 
     override fun reconnectAll() {
@@ -745,6 +746,12 @@ internal class DemoRepository(
 
     override fun markInboxRead() {
         scope.launch { _inbox.value = _inbox.value.map { if (it.read) it else it.copy(read = true) } }
+    }
+
+    override fun markInboxRead(keys: Collection<String>) {
+        val wanted = keys.toHashSet()
+        if (wanted.isEmpty()) return
+        scope.launch { _inbox.value = _inbox.value.map { if (it.read || it.key !in wanted) it else it.copy(read = true) } }
     }
 
     override fun markSeen(machineId: String, sessionId: String) {

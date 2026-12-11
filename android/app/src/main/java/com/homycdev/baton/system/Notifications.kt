@@ -70,6 +70,7 @@ internal object BatonNotifications {
     const val ID_ERROR = 4
     const val ID_LINK = 5
     const val ID_PAUSED = 6
+    const val ID_FANOUT = 7
     const val ID_STATUS = 42
 
     // Accent colours (DESIGN §2.3, light values; the system adjusts contrast for the dark shade).
@@ -84,6 +85,7 @@ internal object BatonNotifications {
     fun noticeTag(machineId: String, sessionOrNoticeId: String) = "notice/$machineId/$sessionOrNoticeId"
     fun errorTag(key: String) = "error/$key"
     fun linkTag(machineId: String) = "link/$machineId"
+    fun fanOutTag(groupId: String) = "fanout/$groupId"
 
     /** Approval key ("machineId/approvalId") from an approval notification tag, else null. */
     fun keyFromApprovalTag(tag: String?): String? = tag?.takeIf { it.startsWith("approval/") }?.removePrefix("approval/")
@@ -137,7 +139,11 @@ internal object BatonNotifications {
             setSound(null, null)
         }
         for (stale in NotificationChannels.STALE) {
-            if (nm.getNotificationChannel(stale) != null) runCatching { nm.deleteNotificationChannel(stale) }
+            try {
+                if (nm.getNotificationChannel(stale) != null) nm.deleteNotificationChannel(stale)
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Couldn't delete the old channel $stale", e)
+            }
         }
         try {
             nm.createNotificationChannels(listOf(approvals, completions, errors, status))
@@ -205,9 +211,10 @@ internal object BatonNotifications {
 
     /**
      * An approval request. [alert] = heads-up + Knock (channel); otherwise it lands silently.
-     * [sending] replaces the actions with an indeterminate "Allowing…" state.
+     * [sending] replaces the actions with an indeterminate "Allowing…" state; [note] is the text the
+     * user typed with it ("Deny with note"), shown as their reply.
      */
-    fun approval(context: Context, entry: ApprovalEntry, alert: Boolean, sending: String? = null): Notification {
+    fun approval(context: Context, entry: ApprovalEntry, alert: Boolean, sending: String? = null, note: String? = null): Notification {
         val a = entry.approval
         val now = System.currentTimeMillis()
         val open = IntentRoutes.sessionPendingIntent(context, entry.machineId, a.sessionId)
@@ -235,6 +242,7 @@ internal object BatonNotifications {
         if (sending != null) {
             b.setProgress(0, 0, true)
             b.setStyle(NotificationCompat.BigTextStyle().bigText(sending))
+            if (note != null) b.setRemoteInputHistory(arrayOf<CharSequence>(note))
         } else {
             b.setStyle(NotificationCompat.BigTextStyle().bigText(approvalBigText(entry)))
             addApprovalActions(context, b, entry, open)
@@ -360,13 +368,38 @@ internal object BatonNotifications {
             }
             ApprovalKind.Plan -> {
                 if (canDeny) b.addAction(respondAction(context, entry, Decision.DENY, "Keep planning", icon = R.drawable.system_ic_close))
+                if (canDeny) denyNoteAction(context, entry)?.let(b::addAction)
                 if (canAllow) b.addAction(allowAction(context, entry, "Approve", open))
             }
             else -> {
                 if (canDeny) b.addAction(respondAction(context, entry, Decision.DENY, "Deny", icon = R.drawable.system_ic_close))
+                if (canDeny) denyNoteAction(context, entry)?.let(b::addAction)
                 if (canAllow) b.addAction(allowAction(context, entry, "Allow", open))
             }
         }
+    }
+
+    /**
+     * "Deny with note" ("Give feedback" on a plan): an inline text reply that denies and tells the agent why, or what
+     * to do instead. Unlike a plain Deny it asks for the phone to be unlocked, like Reply: the note is an instruction
+     * the agent acts on. Android before 12 can't require that, so the action isn't offered there (open the session).
+     */
+    private fun denyNoteAction(context: Context, entry: ApprovalEntry): NotificationCompat.Action? {
+        if (!canRequireUnlock) return null
+        val note = NotificationText.denyNote(entry.approval.kind, entry.approval.agent) ?: return null
+        val input = RemoteInput.Builder(NotificationActionReceiver.KEY_DENY_NOTE)
+            .setLabel(note.hint)
+            .build()
+        return NotificationCompat.Action.Builder(
+            R.drawable.system_ic_reply,
+            note.label,
+            NotificationActionReceiver.denyNotePendingIntent(context, entry),
+        )
+            .addRemoteInput(input)
+            .setAllowGeneratedReplies(false)
+            .setShowsUserInterface(false)
+            .setAuthenticationRequired(true)
+            .build()
     }
 
     /** Android can make a notification action wait for the device to be unlocked from Android 12 on. */
@@ -511,6 +544,45 @@ internal object BatonNotifications {
             .setShowsUserInterface(false)
             .setAuthenticationRequired(true)
             .build()
+    }
+
+    // ------------------------------------------------------------------------------- fan-outs
+
+    /**
+     * Every run of a fan-out finished: "3 runs finished · pick the best", with the task and how the runs ended. On the
+     * completions channel (Chime) unless [silent]; opens the fan-out to compare the runs and keep one.
+     */
+    fun fanOutFinished(context: Context, fanOut: FinishedFanOut, silent: Boolean): Notification {
+        val title = NotificationText.fanOutFinishedTitle(fanOut.runs.size)
+        val task = fanOut.label?.trim()?.takeIf { it.isNotEmpty() } ?: "Your fan-out"
+        val outcome = NotificationText.fanOutOutcome(fanOut.done, fanOut.failed, fanOut.stopped)
+        val computers = fanOut.runs.map { it.machineName }.filter { it.isNotBlank() }.distinct().joinToString(" · ")
+        val b = NotificationCompat.Builder(context, NotificationChannels.COMPLETIONS)
+            .setSmallIcon(R.drawable.ic_stat_baton)
+            .setColor(if (fanOut.done == 0 && fanOut.failed > 0) COLOR_ERROR else COLOR_DONE)
+            .setContentTitle(title)
+            .setContentText(task)
+            .setSubText(computers.ifBlank { null })
+            .setStyle(NotificationCompat.BigTextStyle().bigText(if (outcome.isEmpty()) task else "$task\n$outcome"))
+            .setContentIntent(IntentRoutes.fanOutPendingIntent(context, fanOut.groupId))
+            .setAutoCancel(true)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setGroup(GROUP_NOTICES)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(context, NotificationChannels.COMPLETIONS)
+                    .setSmallIcon(R.drawable.ic_stat_baton)
+                    .setColor(COLOR_DONE)
+                    .setContentTitle("A fan-out finished")
+                    .setSubText(computers.ifBlank { null })
+                    .setGroup(GROUP_NOTICES)
+                    .build(),
+            )
+            .setOnlyAlertOnce(true)
+        if (silent) b.setSilent(true)
+        return b.build()
     }
 
     /** "Couldn't send your answer" — short-lived, on the errors channel. */

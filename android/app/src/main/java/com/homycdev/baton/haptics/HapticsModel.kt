@@ -8,7 +8,7 @@ internal object Sdk {
     /** Build.VERSION_CODES_FULL encoding is major * 100_000 + minor. BAKLAVA_1 = Android 16 QPR2. */
     const val FULL_36_1: Int = 3_600_001
 
-    /** CINNAMON_BUN_2 = Android 17 QPR2 (SDK 37.2). Not in the 36.1 stubs, so spelled out here. */
+    /** CINNAMON_BUN_2 = Android 17 QPR2 (SDK 37.2); same value as Build.VERSION_CODES_FULL.CINNAMON_BUN_2. */
     const val FULL_37_2: Int = 3_700_002
 
     /**

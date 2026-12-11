@@ -15,16 +15,23 @@ import com.homycdev.baton.data.repo.MachineState
 import com.homycdev.baton.data.repo.RepoEvent
 import com.homycdev.baton.data.repo.SessionEntry
 import com.homycdev.baton.data.settings.AppSettings
+import com.homycdev.baton.data.store.PersistedHistory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Turns repository events into notifications (docs/DESIGN.md §9, ux-landscape §2.8 / §4.8).
@@ -35,6 +42,12 @@ import kotlinx.coroutines.launch
  * notification and the tile), and re-alerted once after ~10 minutes. Finished / failed turns go to
  * their channels unless the user is watching the session or the app is in front.
  *
+ * Fan-outs: when every run of a group has finished, one "N runs finished · pick the best" notification
+ * (completions channel, opens the fan-out) stands for the runs' own notices; once per group
+ * ([FanOutFinishWatch], stored in [fanOutHistory]), never while that fan-out is on screen or after a
+ * run was kept ([fanOutDecided]: group ids with a choice; null until known), silent while Baton is
+ * in front.
+ *
  * Every answered request is also written to [DecisionLog] for the Inbox.
  *
  * Confined to the main thread (all entry points run on [scope], which is Main.immediate).
@@ -44,6 +57,8 @@ internal class EventNotifier(
     private val container: AppContainer,
     private val scope: CoroutineScope,
     private val repositories: Flow<BatonRepository>,
+    private val fanOutDecided: StateFlow<Set<String>?> = MutableStateFlow(null),
+    private val fanOutHistory: PersistedHistory<NotifiedFanOut>? = null,
 ) {
     private class Tracked(var entry: ApprovalEntry, val firstSeenAt: Long) {
         /** Seen in the repository's pending list (so leaving it means it was resolved). */
@@ -73,6 +88,13 @@ internal class EventNotifier(
     private var summaryKeys: List<String> = emptyList()
     private var summaryTitle: String? = null
     private val linkJobs = HashMap<String, Job>()
+    private val fanOutWatch = FanOutFinishWatch()
+
+    /** The fan-outs already handled were read from disk (before that, nothing is announced). */
+    private var fanOutsReady = false
+
+    /** Computer names last seen, to follow renames in the decision log. */
+    private var machineNames: Map<String, String> = emptyMap()
 
     private val settings: AppSettings get() = container.settings.settings.value
     private val visible: Boolean get() = ForegroundState.appVisible.value
@@ -92,18 +114,27 @@ internal class EventNotifier(
                 sessions = it
                 // Sessions waiting in a terminal count in the summary too.
                 if (summaryKeys.isNotEmpty()) updateSummary()
+                checkFanOuts()
             }
         }
-        // Each repository (demo or real) has its own history.
+        // The demo has a history of its own, which is never stored; the real computers' history comes back after it.
         scope.launch {
-            repositories.collect {
+            container.settings.settings.map { it.demoMode }.distinctUntilChanged().collect { demo ->
                 recentlyGone.clear()
-                DecisionLog.clear()
+                DecisionLog.setDemo(demo)
             }
         }
-        scope.launch { repositories.flatMapLatest { it.machines }.collect { machines = it } }
+        scope.launch {
+            repositories.flatMapLatest { it.machines }.collect {
+                machines = it
+                followRenames(it)
+            }
+        }
         scope.launch { ForegroundState.appVisible.drop(1).collect { reconcile() } }
         scope.launch { ForegroundState.watching.collect(::onWatching) }
+        scope.launch { ForegroundState.watchingFanOut.collect(::onWatchingFanOut) }
+        scope.launch { fanOutDecided.filterNotNull().collect(::onFanOutsDecided) }
+        scope.launch { restoreFanOuts() }
         scope.launch {
             container.settings.settings.map { it.notifyApprovals }.distinctUntilChanged().drop(1).collect { reconcile() }
         }
@@ -149,8 +180,24 @@ internal class EventNotifier(
             is RepoEvent.ApprovalResolved -> onApprovalResolved(event)
             is RepoEvent.NoticeReceived -> onNotice(event)
             is RepoEvent.LinkChanged -> onLinkChanged(event)
+            is RepoEvent.MachineForgotten -> onMachineForgotten(event.machineId)
             is RepoEvent.StreamingTick, is RepoEvent.SessionStatusChanged -> Unit
         }
+    }
+
+    private fun onMachineForgotten(machineId: String) {
+        DecisionLog.forgetMachine(machineId)
+        linkJobs.remove(machineId)?.cancel()
+        BatonNotifications.cancel(context, BatonNotifications.linkTag(machineId), BatonNotifications.ID_LINK)
+    }
+
+    /** Renamed computers (also while Baton wasn't running): the decision log names them by their current name. */
+    private fun followRenames(list: List<MachineState>) {
+        val names = list.associate { it.id to it.displayName }
+        for ((id, name) in names) {
+            if (machineNames[id] != name) DecisionLog.renameMachine(id, name)
+        }
+        machineNames = names
     }
 
     private fun onApprovalResolved(event: RepoEvent.ApprovalResolved) {
@@ -303,6 +350,7 @@ internal class EventNotifier(
         val session = sessionId?.let { id -> sessions.firstOrNull { it.machineId == event.machineId && it.session.id == id }?.session }
         val replyAgent = session?.takeIf { it.control == Control.Managed && it.capabilities.send }?.agent
         val tag = BatonNotifications.noticeTag(event.machineId, sessionId ?: notice.id)
+        val groupId = session?.group?.id
         val notification = when (notice.kind) {
             NoticeKind.TurnComplete -> {
                 if (!settings.notifyCompletions) return
@@ -330,7 +378,74 @@ internal class EventNotifier(
             }
             NoticeKind.SessionStarted, NoticeKind.SessionEnded, NoticeKind.Info -> return
         }
+        if (groupId != null && (notice.kind == NoticeKind.TurnComplete || notice.kind == NoticeKind.Error)) {
+            // A fan-out run: when it was the last one working, its group's "pick the best" notification stands for it
+            // (one buzz, not two). The session list may report the finish a moment after the notice, so wait briefly.
+            scope.launch {
+                delay(RUN_NOTICE_HOLD_MS)
+                if (fanOutWatch.postedRecently(groupId, System.currentTimeMillis())) return@launch
+                if (visible || ForegroundState.isWatching(event.machineId, sessionId)) return@launch
+                BatonNotifications.post(context, tag, BatonNotifications.ID_NOTICE, notification)
+            }
+            return
+        }
         BatonNotifications.post(context, tag, BatonNotifications.ID_NOTICE, notification)
+    }
+
+    // ------------------------------------------------------------------------------- fan-outs
+
+    private suspend fun restoreFanOuts() {
+        val stored = try {
+            withContext(Dispatchers.IO) { fanOutHistory?.load().orEmpty() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "Couldn't read the fan-outs already announced", e)
+            emptyList()
+        }
+        fanOutWatch.restore(stored)
+        fanOutsReady = true
+        checkFanOuts()
+    }
+
+    private fun checkFanOuts() {
+        if (!fanOutsReady) return
+        val finished = fanOutWatch.update(sessions)
+        if (finished.isEmpty()) return
+        val now = System.currentTimeMillis()
+        finished.forEach { onFanOutFinished(it, now) }
+        fanOutHistory?.save(fanOutWatch.records(now))
+    }
+
+    private fun onFanOutFinished(fanOut: FinishedFanOut, now: Long) {
+        val id = fanOut.groupId
+        val wanted = !ForegroundState.isWatchingFanOut(id) && // the runs are on screen already
+            fanOutDecided.value?.contains(id) != true && // a run was kept (or the fan-out dismissed) already
+            settings.notifyCompletions && BatonNotifications.canPost(context)
+        val posted = wanted && BatonNotifications.post(
+            context,
+            BatonNotifications.fanOutTag(id),
+            BatonNotifications.ID_FANOUT,
+            BatonNotifications.fanOutFinished(context, fanOut, silent = visible),
+        )
+        fanOutWatch.markNotified(id, now, posted)
+        if (posted) {
+            // It stands for the runs' own "finished" / "failed" notifications.
+            fanOut.runs.forEach { run ->
+                BatonNotifications.cancel(context, BatonNotifications.noticeTag(run.machineId, run.session.id), BatonNotifications.ID_NOTICE)
+            }
+        }
+    }
+
+    private fun onWatchingFanOut(groupId: String?) {
+        if (groupId != null) BatonNotifications.cancel(context, BatonNotifications.fanOutTag(groupId), BatonNotifications.ID_FANOUT)
+    }
+
+    /** A run was kept or the fan-out dismissed: its "pick the best" notification has nothing left to ask. */
+    private fun onFanOutsDecided(decided: Set<String>) {
+        fanOutWatch.postedGroups().filter { it in decided }.forEach { id ->
+            BatonNotifications.cancel(context, BatonNotifications.fanOutTag(id), BatonNotifications.ID_FANOUT)
+        }
     }
 
     private fun presentAt(machineId: String): Boolean {
@@ -418,6 +533,8 @@ internal class EventNotifier(
     }
 
     private companion object {
+        const val TAG = "EventNotifier"
+        const val RUN_NOTICE_HOLD_MS = 2_000L
         const val REALERT_AFTER_MS = 10 * 60_000L
         const val REALERT_CHECK_MS = 30_000L
         const val LINK_GRACE_MS = 60_000L

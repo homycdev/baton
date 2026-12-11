@@ -12,9 +12,8 @@ import androidx.compose.ui.text.googlefonts.GoogleFont
 import androidx.compose.ui.text.googlefonts.Font as GoogleFontFont
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
-import com.homycdev.baton.R
 
-/**
+/*
  * Font chains (docs/DESIGN.md §3, docs/research/android-stack.md §10). Entries with the same weight
  * are tried in order, then the platform default:
  *  1. Pixel system fonts by name (instant, the native Pixel look; absent elsewhere → skipped),
@@ -22,11 +21,6 @@ import com.homycdev.baton.R
  *  3. downloadable Roboto Flex (in the directory),
  *  4. system default.
  */
-private val provider = GoogleFont.Provider(
-    providerAuthority = "com.google.android.gms.fonts",
-    providerPackage = "com.google.android.gms",
-    certificates = R.array.com_google_android_gms_fonts_certs,
-)
 
 @OptIn(ExperimentalTextApi::class)
 private fun deviceFont(name: String, weight: FontWeight, variable: Boolean = false): Font =
@@ -40,8 +34,13 @@ private fun deviceFont(name: String, weight: FontWeight, variable: Boolean = fal
         Font(DeviceFontFamilyName(name), weight)
     }
 
+/**
+ * Play services font provider with the certificates bundled in ui-text-google-fonts 1.13+ (the
+ * app's own font_certs.xml copy is gone). Empty variation settings keep the request exactly as
+ * before: one static instance per weight (variable axes through the provider are unverified).
+ */
 private fun downloadable(name: String, weight: FontWeight): Font =
-    GoogleFontFont(googleFont = GoogleFont(name), fontProvider = provider, weight = weight)
+    GoogleFontFont(googleFont = GoogleFont(name), weight = weight, variationSettings = FontVariation.Settings())
 
 private val uiWeights = listOf(FontWeight.Normal, FontWeight.Medium, FontWeight.SemiBold, FontWeight.Bold)
 private val monoWeights = listOf(FontWeight.Normal, FontWeight.Medium, FontWeight.Bold)

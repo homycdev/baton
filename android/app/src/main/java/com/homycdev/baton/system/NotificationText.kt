@@ -1,5 +1,6 @@
 package com.homycdev.baton.system
 
+import com.homycdev.baton.data.protocol.Agent
 import com.homycdev.baton.data.protocol.Approval
 import com.homycdev.baton.data.protocol.ApprovalKind
 import com.homycdev.baton.data.protocol.Decision
@@ -93,6 +94,49 @@ internal object NotificationText {
         else -> "Allowing…"
     }
 
+    // ------------------------------------------------------------------------------- deny with note
+
+    /** Longest note sent from a notification. */
+    const val NOTE_MAX = 2_000
+
+    /**
+     * The text-reply action that denies with a note (the agent is told why, or what to do instead), or null where a
+     * note means nothing: a question's "deny" only dismisses it. For a plan, denying keeps planning, so the note is
+     * feedback on the plan.
+     */
+    fun denyNote(kind: ApprovalKind, agent: Agent): DenyNote? = when (kind) {
+        ApprovalKind.Question -> null
+        ApprovalKind.Plan -> DenyNote(label = "Give feedback", hint = "What should ${agent.displayName} change?")
+        else -> DenyNote(label = "Deny with note", hint = "Tell ${agent.displayName} why, or what to do instead")
+    }
+
+    /** The message an answer from a notification carries: the typed note, trimmed and capped; only with a denial. */
+    fun denyMessage(decision: String, note: CharSequence?): String? {
+        if (decision != Decision.DENY) return null
+        val text = note?.toString()?.trim().orEmpty()
+        return when {
+            text.isEmpty() -> null
+            text.length <= NOTE_MAX -> text
+            else -> text.take(NOTE_MAX).let { if (it.last().isHighSurrogate()) it.dropLast(1) else it }
+        }
+    }
+
+    // ------------------------------------------------------------------------------- fan-outs
+
+    /** "3 runs finished · pick the best". */
+    fun fanOutFinishedTitle(runs: Int): String = "$runs runs finished · pick the best"
+
+    /** "Both done", "All 3 done", "2 done · 1 failed", "1 done · 1 stopped". */
+    fun fanOutOutcome(done: Int, failed: Int, stopped: Int): String {
+        val total = done + failed + stopped
+        if (total > 0 && done == total) return if (total == 2) "Both done" else "All $total done"
+        return listOfNotNull(
+            "$done done".takeIf { done > 0 },
+            "$failed failed".takeIf { failed > 0 },
+            "$stopped stopped".takeIf { stopped > 0 },
+        ).joinToString(" · ")
+    }
+
     fun noticeTitle(n: Notice): String = n.title.ifBlank {
         when (n.kind) {
             NoticeKind.TurnComplete -> "Turn finished"
@@ -181,3 +225,6 @@ internal data class ApprovalDetails(
     val reason: String?,
     val footer: String?,
 )
+
+/** A "deny with note" action: its button [label] and the [hint] in the text field. */
+internal data class DenyNote(val label: String, val hint: String)

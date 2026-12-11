@@ -65,10 +65,13 @@ import com.homycdev.baton.data.protocol.SetUltracodeParams
 import com.homycdev.baton.data.protocol.StartParams
 import com.homycdev.baton.data.protocol.SubscribeParams
 import com.homycdev.baton.data.protocol.SubscribeResult
-import com.homycdev.baton.data.protocol.TranscriptItem
+import com.homycdev.baton.data.store.JsonListFile
 import com.homycdev.baton.data.store.MachineCacheStore
 import com.homycdev.baton.data.store.MachineSnapshot
 import com.homycdev.baton.data.store.PairedMachineStore
+import com.homycdev.baton.data.store.PersistedHistory
+import com.homycdev.baton.data.store.TranscriptCacheStore
+import com.homycdev.baton.data.store.TranscriptCopy
 import com.homycdev.baton.system.ForegroundState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -79,6 +82,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -94,6 +98,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import java.io.File
 
 /**
  * The real [BatonRepository]: one [MachineConnection] per paired computer, aggregated into the
@@ -102,6 +107,11 @@ import kotlinx.serialization.json.encodeToJsonElement
  * Threading: all mutable state is confined to [serial] (a single-threaded view of
  * Dispatchers.Default). Frames are decoded on OkHttp threads and handed over in order; each batch
  * of frames ends with one [publish] (coalesced StateFlow updates, then one-shot events).
+ *
+ * Kept on this phone (app-private no-backup storage, written off the main thread): the Inbox's notices with their read
+ * state ([InboxLimits]), and copies of the transcripts opened last ([TranscriptCacheStore]) so a session stays readable
+ * while its computer is unreachable, also after a restart. A copy only fills a transcript that has no live data yet;
+ * the computer's own transcript always replaces it.
  */
 internal class BatonRepositoryImpl(
     context: Context,
@@ -119,6 +129,25 @@ internal class BatonRepositoryImpl(
 
     private val store = PairedMachineStore(appContext)
     private val cache = MachineCacheStore(appContext)
+
+    /** Disk writes of the Inbox and of transcript copies. */
+    private val ioScope = CoroutineScope(
+        SupervisorJob(parentScope.coroutineContext[Job]) + Dispatchers.IO +
+            CoroutineExceptionHandler { _, e -> Log.e(TAG, "Unexpected storage error", e) },
+    )
+
+    /** First touched on an I/O thread (resolving noBackupFilesDir may hit the disk). */
+    private val inboxHistory by lazy {
+        PersistedHistory(
+            JsonListFile(File(File(appContext.noBackupFilesDir, HISTORY_DIR), INBOX_FILE), StoredNotice.serializer()),
+            ioScope,
+            INBOX_SAVE_INTERVAL_MS,
+        )
+    }
+
+    /** Only used on [transcriptIo], which also keeps saves and deletions in order. */
+    private val transcriptCache by lazy { TranscriptCacheStore(File(appContext.noBackupFilesDir, TRANSCRIPTS_DIR)) }
+    private val transcriptIo: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val clients by lazy { HttpClients() }
     private val pairing by lazy { PairingClient(clients) }
     private val device = DeviceIdentity(appContext)
@@ -129,10 +158,13 @@ internal class BatonRepositoryImpl(
     private val runtimes = LinkedHashMap<String, MachineRuntime>()
     private val unread = UnreadTracker()
     private val transcripts = HashMap<String, TranscriptHolder>()
-    private val recentTranscripts = object : LinkedHashMap<String, CachedTranscript>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTranscript>?): Boolean =
+    private val recentTranscripts = object : LinkedHashMap<String, TranscriptSource.MemoryCopy>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TranscriptSource.MemoryCopy>?): Boolean =
             size > MAX_CACHED_TRANSCRIPTS
     }
+
+    /** When each transcript was last saved to disk (phone clock), so reopening it doesn't rewrite it every time. */
+    private val transcriptSavedAt = HashMap<String, Long>()
     private val resolvedApprovals = object : LinkedHashMap<String, Unit>(64, 0.75f, false) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?): Boolean = size > 512
     }
@@ -148,6 +180,9 @@ internal class BatonRepositoryImpl(
     private var requestedActive = true
     private var suspended = startSuspended
     private var loadedFromDisk = false
+
+    /** The stored Inbox was read and shown: from now on changes are saved. */
+    private var inboxRestored = false
     private var appliedWants = false
     private var nsdStopJob: Job? = null
 
@@ -181,11 +216,15 @@ internal class BatonRepositoryImpl(
 
     private suspend fun loadInitial() {
         network.start()
+        // Read the Inbox meanwhile; no notice can arrive before the computers connect (below).
+        val storedInbox = scope.async(Dispatchers.IO) { readInbox() }
+        var pairingKnown = true
         val stored = try {
             store.load()
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Log.e(TAG, "Couldn't load paired computers", e)
+            pairingKnown = false
             emptyList()
         }
         for (loadedMachine in stored) {
@@ -194,6 +233,7 @@ internal class BatonRepositoryImpl(
             runtimes[runtime.id] = runtime
             cache.load(runtime.id)?.let { restoreSnapshot(runtime, it) }
         }
+        restoreInbox(storedInbox.await(), pairingKnown)
         loadedFromDisk = true
         machinesDirty = true
         linksDirty = true
@@ -240,7 +280,10 @@ internal class BatonRepositoryImpl(
         for (rt in runtimes.values) rt.connection.setRepoWants(wants)
         updateNsd()
         // Going quiet (background / demo): persist the latest state now, the process may be killed.
-        if (appliedWants && !wants) runtimes.values.forEach { saveCacheSoon(it, immediately = true) }
+        if (appliedWants && !wants) {
+            runtimes.values.forEach { saveCacheSoon(it, immediately = true) }
+            transcripts.values.forEach { saveTranscript(it, force = true) }
+        }
         appliedWants = wants
     }
 
@@ -442,14 +485,20 @@ internal class BatonRepositoryImpl(
 
     private fun removeSession(rt: MachineRuntime, sessionId: String) {
         rt.sessions.remove(sessionId) ?: return
-        unread.forget(key(rt.id, sessionId))
+        val k = key(rt.id, sessionId)
+        unread.forget(k)
         sessionsDirty = true
         approvalsDirty = true
-        transcripts[key(rt.id, sessionId)]?.let { holder ->
+        transcripts[k]?.let { holder ->
             holder.loading = false
             holder.error = "This session was removed on ${rt.paired.name}."
             holder.dirty = true
         }
+        // Nothing left to read offline.
+        recentTranscripts.remove(k)
+        transcriptSavedAt.remove(k)
+        val machineId = rt.id
+        ioScope.launch(transcriptIo) { transcriptCache.delete(machineId, sessionId) }
         saveCacheSoon(rt)
     }
 
@@ -530,23 +579,59 @@ internal class BatonRepositoryImpl(
 
     // ==================================================================================== inbox
 
+    /** Blocking (I/O thread). A failure leaves the file alone and keeps this run's notices in memory only. */
+    private fun readInbox(): List<StoredNotice> = try {
+        inboxHistory.load()
+    } catch (e: Exception) {
+        Log.e(TAG, "Couldn't read the Inbox", e)
+        emptyList()
+    }
+
+    private fun restoreInbox(stored: List<StoredNotice>, pairingKnown: Boolean) {
+        val now = System.currentTimeMillis()
+        val restored = restoredInbox(
+            stored = stored,
+            now = now,
+            names = runtimes.mapValues { it.value.paired.name },
+            // Notices of computers forgotten meanwhile go. No computers at all may as well be an unreadable pairing
+            // file (its store reads as empty then): keep the history for when they are paired again.
+            paired = if (pairingKnown && runtimes.isNotEmpty()) runtimes.keys.toHashSet() else null,
+        )
+        val early = _inbox.value
+        _inbox.value = early.fold(restored) { list, entry -> withNotice(list, entry, now) ?: list }
+        inboxRestored = true
+        if (early.isNotEmpty() || restored.size != stored.size) persistInbox()
+    }
+
+    /** Saves the Inbox soon, off this thread (coalesced); never before the stored one was read. */
+    private fun persistInbox() {
+        if (inboxRestored) inboxHistory.save(_inbox.value.map { it.toStored() })
+    }
+
     private fun addNotice(rt: MachineRuntime, notice: Notice) {
-        val list = _inbox.value
-        if (list.any { it.machineId == rt.id && it.notice.id == notice.id }) return
-        val entry = InboxEntry(rt.id, rt.paired.name, notice, read = false)
-        val at = list.indexOfFirst { it.notice.ts < notice.ts }.let { if (it < 0) list.size else it }
-        val updated = ArrayList<InboxEntry>(list.size + 1)
-        updated.addAll(list.subList(0, at))
-        updated.add(entry)
-        updated.addAll(list.subList(at, list.size))
-        _inbox.value = if (updated.size > MAX_INBOX) updated.subList(0, MAX_INBOX).toList() else updated
+        val now = System.currentTimeMillis()
+        // A notice without a time sorts and ages by when it arrived.
+        val dated = if (notice.ts > 0) notice else notice.copy(ts = now)
+        val updated = withNotice(_inbox.value, InboxEntry(rt.id, rt.paired.name, dated, read = false), now) ?: return
+        _inbox.value = updated
+        persistInbox()
         pendingEvents += RepoEvent.NoticeReceived(rt.id, rt.paired.name, notice)
     }
 
-    override fun markInboxRead() {
+    override fun markInboxRead() = markRead(null)
+
+    override fun markInboxRead(keys: Collection<String>) {
+        if (keys.isNotEmpty()) markRead(keys.toHashSet())
+    }
+
+    private fun markRead(keys: Set<String>?) {
         scope.launch {
             val list = _inbox.value
-            if (list.any { !it.read }) _inbox.value = list.map { if (it.read) it else it.copy(read = true) }
+            val updated = markedRead(list, keys)
+            if (updated !== list) {
+                _inbox.value = updated
+                persistInbox()
+            }
         }
     }
 
@@ -594,6 +679,7 @@ internal class BatonRepositoryImpl(
         val list = _inbox.value
         if (list.any { it.machineId == machineId && it.machineName != name }) {
             _inbox.value = list.map { if (it.machineId == machineId) it.copy(machineName = name) else it }
+            persistInbox()
         }
     }
 
@@ -657,9 +743,8 @@ internal class BatonRepositoryImpl(
         val k = key(machineId, sessionId)
         val holder = transcripts.getOrPut(k) {
             TranscriptHolder(machineId, sessionId).also { fresh ->
-                recentTranscripts.remove(k)?.let { cached ->
-                    fresh.buffer.replaceAll(cached.items, cached.cursor)
-                }
+                val cached = recentTranscripts.remove(k)
+                if (cached != null) fresh.source.seedFromMemory(fresh.buffer, cached) else loadSavedCopy(fresh)
             }
         }
         holder.refs++
@@ -699,7 +784,69 @@ internal class BatonRepositoryImpl(
             )
         }
         if (rt != null && !holder.buffer.isEmpty()) {
-            recentTranscripts[holder.key] = CachedTranscript(holder.buffer.snapshot(), holder.buffer.olderCursor)
+            recentTranscripts[holder.key] = holder.source.memoryCopy(holder.buffer, System.currentTimeMillis())
+            saveTranscript(holder, force = true)
+        }
+    }
+
+    // ---------------------------------------------------------------------------- saved copies (offline reading)
+
+    /**
+     * Fills a new transcript with the copy saved on this phone, if there is one, while the computer is asked for the
+     * live one. Never over live data: the copy only lands on a transcript that has received nothing from the computer.
+     */
+    private fun loadSavedCopy(holder: TranscriptHolder) {
+        if (runtimes[holder.machineId] == null) return
+        holder.diskLoadPending = true
+        scope.launch {
+            val copy = try {
+                withContext(transcriptIo) { transcriptCache.load(holder.machineId, holder.sessionId) }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "Couldn't read a saved transcript", e)
+                null
+            }
+            holder.diskLoadPending = false
+            if (transcripts[holder.key] !== holder) return@launch
+            val rt = runtimes[holder.machineId] ?: return@launch
+            if (copy != null && holder.source.seedFromDisk(holder.buffer, copy)) {
+                holder.error = null
+                holder.loading = holder.subscribing
+            } else if (!holder.source.live && holder.buffer.isEmpty() && !holder.subscribing) {
+                applyOfflineState(holder, rt) // no copy after all: say why there is nothing
+            }
+            holder.dirty = true
+            publish()
+        }
+    }
+
+    /**
+     * Saves the transcript's live content for offline reading (off this thread, in order), when it changed since the
+     * last save. Only data the computer sent is saved, never a copy that live data hasn't replaced. Without [force],
+     * at most once a minute per session.
+     */
+    private fun saveTranscript(holder: TranscriptHolder, force: Boolean) {
+        if (!holder.source.live || !holder.unsaved || holder.buffer.isEmpty()) return
+        val rt = runtimes[holder.machineId] ?: return
+        if (!rt.sessions.containsKey(holder.sessionId)) return // removed: nothing to read later
+        val now = System.currentTimeMillis()
+        val last = transcriptSavedAt[holder.key]
+        if (!force && last != null && now - last in 0 until TRANSCRIPT_RESAVE_MS) return
+        transcriptSavedAt[holder.key] = now
+        holder.unsaved = false
+        val copy = TranscriptCopy(
+            machineId = holder.machineId,
+            sessionId = holder.sessionId,
+            savedAt = now,
+            items = holder.buffer.snapshot(),
+            cursor = holder.buffer.olderCursor,
+        )
+        ioScope.launch(transcriptIo) {
+            try {
+                transcriptCache.save(copy)
+            } catch (e: Exception) {
+                Log.w(TAG, "Couldn't save a transcript copy", e)
+            }
         }
     }
 
@@ -742,15 +889,19 @@ internal class BatonRepositoryImpl(
 
     private fun onSubscribed(holder: TranscriptHolder, rt: MachineRuntime, generation: Int, result: SubscribeResult) {
         if (transcripts[holder.key] !== holder || holder.subscribedGeneration != generation) return
-        holder.buffer.mergeReload(result.items, result.cursor)
+        // Replaces a copy from an earlier run whole; merges into one from this run (TranscriptSource).
+        holder.source.applyLive(holder.buffer, result.items, result.cursor)
         // Item events that raced the snapshot (the bridge subscribes before loading): upsert by id.
         holder.buffered?.forEach { (name, payload) -> applyItemEvent(holder, name, payload, tick = false) }
         holder.buffered = null
         holder.subscribing = false
         holder.loading = false
         holder.error = null
+        holder.olderError = null
+        holder.unsaved = true
         holder.dirty = true
         upsertSession(rt, result.session, inStreamOrder = true)
+        saveTranscript(holder, force = false)
     }
 
     private fun onSubscribeFailed(holder: TranscriptHolder, rt: MachineRuntime, generation: Int, error: BatonException) {
@@ -774,7 +925,8 @@ internal class BatonRepositoryImpl(
             }
             else -> {
                 holder.loading = false
-                if (holder.buffer.isEmpty()) holder.error = error.message ?: "Couldn't load this session."
+                // Over a saved copy too: it may be all that is left of the session.
+                if (holder.buffer.isEmpty() || holder.source.savedAt != null) holder.error = error.message ?: "Couldn't load this session."
             }
         }
         holder.dirty = true
@@ -789,12 +941,18 @@ internal class BatonRepositoryImpl(
             else -> {
                 holder.loading = false
                 if (holder.buffer.isEmpty()) {
-                    holder.error = rt.connection.publicError ?: "${rt.paired.name} is offline."
+                    if (holder.diskLoadPending) {
+                        holder.loading = true // a saved copy is on its way
+                    } else {
+                        holder.error = offlineMessage(rt)
+                    }
                 }
             }
         }
         holder.dirty = true
     }
+
+    private fun offlineMessage(rt: MachineRuntime): String = rt.connection.publicError ?: "${rt.paired.name} is offline."
 
     private fun onItemEvent(rt: MachineRuntime, name: String, sessionId: String, payload: Any) {
         val holder = transcripts[key(rt.id, sessionId)] ?: return
@@ -807,6 +965,7 @@ internal class BatonRepositoryImpl(
     }
 
     private fun applyItemEvent(holder: TranscriptHolder, name: String, payload: Any, tick: Boolean) {
+        holder.unsaved = true
         when (payload) {
             is ItemEvent -> holder.buffer.upsert(payload.item, isNew = name == Events.ITEM_ADDED)
             is ItemDeltaEvent -> {
@@ -842,9 +1001,12 @@ internal class BatonRepositoryImpl(
             holder.state.value = TranscriptState(
                 loading = holder.loading,
                 items = holder.buffer.snapshot(),
-                hasMore = holder.buffer.olderCursor != null,
+                // A trimmed copy has older items too, though only the computer can page to them.
+                hasMore = holder.source.hasMore(holder.buffer),
                 loadingMore = holder.loadingMore,
                 error = holder.error,
+                olderError = holder.olderError,
+                savedAt = holder.source.savedAt,
             )
             holder.dirty = false
             holder.lastPublishNs = now
@@ -862,12 +1024,24 @@ internal class BatonRepositoryImpl(
         withContext(serial) {
             val holder = transcripts[key(machineId, sessionId)]
             val rt = runtimes[machineId]
-            val cursor = holder?.buffer?.olderCursor
-            if (holder == null || rt == null || cursor == null || holder.loadingMore || holder.subscribing) {
+            if (holder == null || rt == null || holder.loadingMore || holder.subscribing) {
+                done.complete(Unit)
+                return@withContext
+            }
+            // A copy saved in an earlier run never pages with its own cursor (the computer may not know it anymore):
+            // its earlier items come with the computer's transcript, which replaces the copy.
+            val cursor = holder.source.pagingCursor(holder.buffer)
+            if (cursor == null) {
+                if (holder.source.olderNeedsComputer) {
+                    if (rt.connection.isReady) ensureSubscribed(holder) else holder.olderError = offlineMessage(rt)
+                    holder.dirty = true
+                    publish()
+                }
                 done.complete(Unit)
                 return@withContext
             }
             holder.loadingMore = true
+            holder.olderError = null
             holder.dirty = true
             publish()
             val sent = rt.connection.callIfReady(
@@ -877,20 +1051,26 @@ internal class BatonRepositoryImpl(
                 MachineConnection.DEFAULT_TIMEOUT_MS,
                 onResult = { result ->
                     // Ignore a page for a cursor that a reload has replaced meanwhile.
-                    if (holder.buffer.olderCursor == cursor) holder.buffer.prependOlder(result.items, result.cursor)
+                    if (holder.buffer.olderCursor == cursor) {
+                        holder.buffer.prependOlder(result.items, result.cursor)
+                        holder.unsaved = true
+                    }
                     holder.loadingMore = false
+                    holder.olderError = null
                     holder.dirty = true
                     done.complete(Unit)
                 },
                 onError = { e ->
                     Log.w(TAG, "Loading older items failed: ${e.message}")
                     holder.loadingMore = false
+                    holder.olderError = e.message?.trim()?.takeIf { it.isNotEmpty() } ?: "${rt.paired.name} didn't send them."
                     holder.dirty = true
                     done.complete(Unit)
                 },
             )
             if (!sent) {
                 holder.loadingMore = false
+                holder.olderError = offlineMessage(rt)
                 holder.dirty = true
                 publish()
                 done.complete(Unit)
@@ -1323,13 +1503,19 @@ internal class BatonRepositoryImpl(
             rt.saveJob = null
             for (approvalId in rt.approvals.keys) emitResolved(rt, approvalId, CANCELLED, CANCELLED)
             unread.forgetMachine(machineId)
-            _inbox.value = _inbox.value.filterNot { it.machineId == machineId }
+            if (_inbox.value.any { it.machineId == machineId }) {
+                _inbox.value = _inbox.value.filterNot { it.machineId == machineId }
+                persistInbox()
+            }
             for (holder in holdersOf(machineId)) {
                 holder.loading = false
                 holder.error = "This computer was removed from Baton."
+                holder.source.forget()
                 holder.dirty = true
             }
             recentTranscripts.keys.removeAll { it.startsWith("$machineId/") }
+            transcriptSavedAt.keys.removeAll { it.startsWith("$machineId/") }
+            pendingEvents += RepoEvent.MachineForgotten(machineId)
             machinesDirty = true
             linksDirty = true
             updateNsd()
@@ -1344,6 +1530,14 @@ internal class BatonRepositoryImpl(
                 Log.w(TAG, "Couldn't delete the pairing: ${e.message}")
             }
             cache.delete(machineId)
+            // After any copy still queued for that computer (same single-threaded dispatcher).
+            withContext(transcriptIo) {
+                try {
+                    transcriptCache.deleteMachine(machineId)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Couldn't delete saved transcripts of $machineId", e)
+                }
+            }
         }
     }
 
@@ -1441,13 +1635,21 @@ internal class BatonRepositoryImpl(
         var loading = true
         var loadingMore = false
         var error: String? = null
+        var olderError: String? = null
         var dirty = true
         var lastPublishNs = 0L
         var publishJob: Job? = null
         var lastTickNs = 0L
-    }
 
-    private class CachedTranscript(val items: List<TranscriptItem>, val cursor: String?)
+        /** Saved copy or live data, and the rules between them. */
+        val source = TranscriptSource()
+
+        /** Live content changed since the last saved copy. */
+        var unsaved = false
+
+        /** The disk copy is being read. */
+        var diskLoadPending = false
+    }
 
     /** Who this phone is, for pairing and `hello`. */
     private class DeviceIdentity(private val context: Context) {
@@ -1488,8 +1690,12 @@ internal class BatonRepositoryImpl(
         const val RELEASE_GRACE_MS = 5_000L
         const val TRANSCRIPT_FRAME_NS = 33_000_000L
         const val TICK_INTERVAL_NS = 90_000_000L
-        const val MAX_INBOX = 200
         const val MAX_CACHED_TRANSCRIPTS = 6
+        const val HISTORY_DIR = "baton_history"
+        const val INBOX_FILE = "inbox.json"
+        const val INBOX_SAVE_INTERVAL_MS = 1_000L
+        const val TRANSCRIPTS_DIR = "baton_transcripts"
+        const val TRANSCRIPT_RESAVE_MS = 60_000L
         const val MAX_CACHED_SESSIONS = 150
         const val MAX_TITLE = 200
         const val CACHE_SAVE_DELAY_MS = 4_000L

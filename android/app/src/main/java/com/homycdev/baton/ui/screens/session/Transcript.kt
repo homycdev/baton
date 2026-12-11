@@ -114,9 +114,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Keeps the newest item on screen while the user is at the bottom ("follow tail"); otherwise
@@ -187,7 +185,6 @@ internal fun TranscriptList(
     val pendingDisplay = remember(pending) { pending.asReversed() }
     val latestTodoId = remember(state.items) { state.items.lastOrNull { it.tool?.kind == ToolKind.Todo }?.id }
     val scope = rememberCoroutineScope()
-    val latestState by rememberUpdatedState(state)
     val loadOlder by rememberUpdatedState(onLoadOlder)
 
     val keys = remember(display, pendingDisplay) {
@@ -225,33 +222,26 @@ internal fun TranscriptList(
             }
     }
 
-    // Earlier pages: loaded automatically near the top; a failed page shows "Retry" instead of
-    // silently trying again and again (audit m15).
-    var olderFailed by remember { mutableStateOf(false) }
+    // Earlier pages: loaded automatically near the top; a failed page (state.olderError) shows "Retry"
+    // instead of silently trying again and again (audit m15).
     var olderBusy by remember { mutableStateOf(false) }
     fun requestOlder() {
         if (olderBusy) return
         olderBusy = true
-        olderFailed = false
         scope.launch {
-            val before = latestState.items.size
             try {
                 loadOlder()
-                // The new page arrives through the transcript flow, a frame or two after the call returns.
-                val arrived = withTimeoutOrNull(OLDER_SETTLE_MS) {
-                    snapshotFlow { latestState }.first { !it.loadingMore && (it.items.size != before || !it.hasMore) }
-                }
-                olderFailed = arrived == null && latestState.hasMore && latestState.items.size == before
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                olderFailed = true
+                // The repository reports failures in the state (olderError); nothing to add here.
             } finally {
                 olderBusy = false
             }
         }
     }
-    val canLoadOlder = state.hasMore && !state.loadingMore && !state.loading && rows.isNotEmpty() && !olderFailed && !olderBusy
+    val canLoadOlder = state.hasMore && !state.loadingMore && !state.loading && rows.isNotEmpty() &&
+        state.olderError == null && !olderBusy
     LaunchedEffect(listState, canLoadOlder) {
         if (!canLoadOlder) return@LaunchedEffect
         snapshotFlow {
@@ -313,7 +303,7 @@ internal fun TranscriptList(
                         BusyGlyph(Modifier.size(36.dp), label = "Loading earlier messages")
                     }
                     state.error != null -> InlineError(state.error, onRetry)
-                    olderFailed -> InlineError("Couldn't load earlier messages", ::requestOlder)
+                    state.olderError != null -> InlineError("Couldn't load earlier messages. ${state.olderError}", ::requestOlder)
                     state.hasMore -> TextButton(onClick = ::requestOlder) { Text("Load earlier messages") }
                     else -> Text(
                         text = if (sessionCreatedAt > 0) {
@@ -333,7 +323,6 @@ internal fun TranscriptList(
 
 private const val START_KEY = "__start"
 private const val PENDING_TYPE = 9
-private const val OLDER_SETTLE_MS = 1_500L
 
 @Composable
 private fun TranscriptRowView(

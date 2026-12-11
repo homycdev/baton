@@ -26,18 +26,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Handles notification actions: Allow / Deny / question options on approval notifications,
- * inline replies on finished turns, "Unpin" and "Pause alerts" on the status notification,
- * "Resume" on the paused notice, and dismissals. Never offers "Always allow" — that needs the
- * in-app explanation.
+ * Handles notification actions: Allow / Deny / "Deny with note" / question options on approval
+ * notifications, inline replies on finished turns, "Unpin" and "Pause alerts" on the status
+ * notification, "Resume" on the paused notice, and dismissals. Never offers "Always allow" — that
+ * needs the in-app explanation.
  */
 class NotificationActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext
         when (intent.action) {
-            ACTION_RESPOND -> {
-                val request = RespondRequest.from(intent) ?: return
+            ACTION_RESPOND, ACTION_DENY_NOTE -> {
+                val parsed = RespondRequest.from(intent) ?: return
+                val request = if (intent.action == ACTION_DENY_NOTE) {
+                    parsed.withDenyNote(RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_DENY_NOTE))
+                } else {
+                    parsed
+                }
                 val container = SystemIntegration.containerOrNull(app) ?: return
                 val pending = goAsync()
                 SystemIntegration.scope.launch {
@@ -91,6 +96,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
         private const val TAG = "NotificationAction"
 
         internal const val ACTION_RESPOND = "com.homycdev.baton.action.RESPOND"
+        internal const val ACTION_DENY_NOTE = "com.homycdev.baton.action.DENY_NOTE"
         internal const val ACTION_REPLY = "com.homycdev.baton.action.REPLY"
         internal const val ACTION_DISMISSED = "com.homycdev.baton.action.APPROVAL_DISMISSED"
         internal const val ACTION_PAUSE = "com.homycdev.baton.action.PAUSE_BACKGROUND"
@@ -99,6 +105,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
         internal const val ACTION_UNPIN = "com.homycdev.baton.action.UNPIN_LIVE_UPDATE"
 
         internal const val KEY_REPLY = "baton.reply"
+        internal const val KEY_DENY_NOTE = "baton.denyNote"
 
         private const val EXTRA_MACHINE_ID = "baton.machineId"
         private const val EXTRA_MACHINE_NAME = "baton.machineName"
@@ -140,6 +147,31 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 "respond|${entry.key}|$decision|$index".hashCode(),
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
+        /**
+         * "Deny with note": a denial that carries the typed text as its message. Mutable on purpose (the system writes the
+         * RemoteInput text into it); explicit component.
+         */
+        internal fun denyNotePendingIntent(context: Context, entry: ApprovalEntry): PendingIntent {
+            val a = entry.approval
+            val intent = Intent(context, NotificationActionReceiver::class.java)
+                .setAction(ACTION_DENY_NOTE)
+                .setData(uri("deny-note", entry.key))
+                .putExtra(EXTRA_MACHINE_ID, entry.machineId)
+                .putExtra(EXTRA_MACHINE_NAME, entry.machineName)
+                .putExtra(EXTRA_SESSION_ID, a.sessionId)
+                .putExtra(EXTRA_APPROVAL_ID, a.id)
+                .putExtra(EXTRA_DECISION, Decision.DENY)
+                .putExtra(EXTRA_TITLE, NotificationText.approvalTitle(a))
+                .putExtra(EXTRA_KIND, a.kind.name)
+            val mutable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            return PendingIntent.getBroadcast(
+                context,
+                "deny-note|${entry.key}".hashCode(),
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or mutable,
             )
         }
 
@@ -239,8 +271,17 @@ internal data class RespondRequest(
     val answers: Map<String, String>?,
     val title: String,
     val kind: ApprovalKind?,
+    /** Told to the agent with a denial ("Deny with note"). */
+    val message: String? = null,
 ) {
     val key: String get() = "$machineId/$approvalId"
+
+    /**
+     * The answer of a "Deny with note" reply: always a denial (whatever the intent said), carrying the typed [note]
+     * trimmed and capped; a blank note is a plain denial.
+     */
+    fun withDenyNote(note: CharSequence?): RespondRequest =
+        copy(decision = Decision.DENY, answers = null, message = NotificationText.denyMessage(Decision.DENY, note))
 
     companion object {
         fun from(intent: Intent): RespondRequest? = NotificationActionReceiver.requestFrom(intent)
@@ -261,7 +302,7 @@ internal object NotificationResponses {
         val sending = NotificationText.sendingText(req.decision, known?.approval?.kind ?: req.kind)
         BatonNotifications.post(
             context, tag, BatonNotifications.ID_APPROVAL,
-            if (known != null) BatonNotifications.approval(context, known, alert = false, sending = sending)
+            if (known != null) BatonNotifications.approval(context, known, alert = false, sending = sending, note = req.message)
             else BatonNotifications.approvalSending(context, key, req.title, sending),
         )
         val machine = req.machineName.ifBlank { "Your computer" }
@@ -273,7 +314,7 @@ internal object NotificationResponses {
                 if (!awaitOnline(repo, req.machineId)) {
                     Result.failure(BatonException(ErrorCodes.TIMEOUT, "$machine isn't reachable right now."))
                 } else {
-                    repo.respond(req.machineId, req.approvalId, req.decision, null, req.answers)
+                    repo.respond(req.machineId, req.approvalId, req.decision, req.message, req.answers)
                 }
             }
         } ?: Result.failure(BatonException(ErrorCodes.TIMEOUT, "$machine didn't answer in time."))
@@ -306,7 +347,9 @@ internal object NotificationResponses {
                 BatonNotifications.sendFailed(
                     context, req.machineId, req.sessionId,
                     title = "Couldn't send your answer",
-                    message = (e.message?.takeIf { it.isNotBlank() } ?: "$machine didn't respond.") + " Open Baton to try again.",
+                    message = (e.message?.takeIf { it.isNotBlank() } ?: "$machine didn't respond.") + " Open Baton to try again." +
+                        // The note isn't lost: it is right here to copy.
+                        (req.message?.let { "\n\nYour note: “$it”" } ?: ""),
                 ),
             )
             container.haptics.play(HapticSignature.Alarm)

@@ -122,7 +122,7 @@ import kotlinx.coroutines.flow.combine
  *   ("You allowed a command · from a notification"), each naming "Computer › project". A tap opens the session, or
  *   the computer ([onOpenMachine]) for notices about the computer itself.
  *
- * Notices are marked read once each unread one has been on screen, so a notice far down stays new until seen.
+ * Each notice is marked read once it has been on screen, so a notice far down stays new until seen.
  */
 @Composable
 fun InboxScreen(
@@ -159,12 +159,14 @@ fun InboxScreen(
                 // Seen = on screen while the list rests for a moment, not flicked past (or shown for one frame
                 // while the screen loads).
                 delay(SeenAfterMs)
-                val unread = list.filter { !it.read }.mapTo(HashSet(), ::noticeRowKey)
+                val unread = list.filter { !it.read }
                 visible.filterTo(seenThisVisit) { it.startsWith("n:") }
-                unread.filter { it in visible }.forEach { freshThisVisit[it] = true }
-                if (allUnreadSeen(unread, seenThisVisit)) {
+                unread.map(::noticeRowKey).filter { it in visible }.forEach { freshThisVisit[it] = true }
+                // Each notice is read once it has rested on screen; one further down stays new until scrolled to.
+                val seen = unread.filter { noticeRowKey(it) in seenThisVisit }
+                if (seen.isNotEmpty()) {
                     delay(MarkReadDelayMs)
-                    repo.markInboxRead()
+                    repo.markInboxRead(seen.map { it.key })
                 }
             }
         }

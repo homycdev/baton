@@ -17,10 +17,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,7 +63,10 @@ internal val Licences: List<LicenceGroup> = listOf(
 /** Open-source licences: the components by licence, each licence a tap away in the browser. */
 @Composable
 internal fun LicencesSheet(onDismiss: () -> Unit) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
     val uriHandler = LocalUriHandler.current
     val cs = MaterialTheme.colorScheme
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
@@ -100,7 +104,13 @@ internal fun LicencesSheet(onDismiss: () -> Unit) {
                             }
                         }
                         TextButton(
-                            onClick = { runCatching { uriHandler.openUri(group.url) } },
+                            onClick = {
+                                try {
+                                    uriHandler.openUri(group.url)
+                                } catch (_: RuntimeException) {
+                                    // no browser to open it
+                                }
+                            },
                             shapes = ButtonDefaults.shapes(),
                             modifier = Modifier
                                 .align(Alignment.End)

@@ -1,5 +1,6 @@
 package com.homycdev.baton.system
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
@@ -99,6 +100,8 @@ class BatonTileService : TileService() {
         }
     }
 
+    // The Intent form runs before Android 14 only; from 14 on (where it throws) the PendingIntent form is used.
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     private fun open(m: TileModel?) {
         val session = m?.session
         try {

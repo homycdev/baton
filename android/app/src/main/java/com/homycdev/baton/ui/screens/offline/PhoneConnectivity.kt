@@ -66,7 +66,15 @@ internal object PhoneConnectivity {
             trySend(true)
             false
         }
-        awaitClose { if (registered) runCatching { cm.unregisterNetworkCallback(callback) } }
+        awaitClose {
+            if (registered) {
+                try {
+                    cm.unregisterNetworkCallback(callback)
+                } catch (_: RuntimeException) {
+                    // already unregistered
+                }
+            }
+        }
     }.distinctUntilChanged()
 
     /** Going offline counts only after [graceMs]; coming back counts at once. */

@@ -489,7 +489,13 @@ internal fun RenameSessionDialog(initial: String, onDismiss: () -> Unit, onConfi
         title = { Text("Rename session") },
         text = {
             val focus = remember { FocusRequester() }
-            LaunchedEffect(focus) { runCatching { focus.requestFocus() } }
+            LaunchedEffect(focus) {
+                try {
+                    focus.requestFocus()
+                } catch (_: RuntimeException) {
+                    // not attached yet
+                }
+            }
             OutlinedTextField(
                 value = value,
                 onValueChange = { value = it },

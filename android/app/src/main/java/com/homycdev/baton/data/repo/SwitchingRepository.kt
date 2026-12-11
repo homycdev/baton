@@ -189,6 +189,8 @@ internal class SwitchingRepository(
 
     override fun markInboxRead() = delegate.markInboxRead()
 
+    override fun markInboxRead(keys: Collection<String>) = delegate.markInboxRead(keys)
+
     override fun markSeen(machineId: String, sessionId: String) = delegate.markSeen(machineId, sessionId)
 
     override fun setActive(active: Boolean) {

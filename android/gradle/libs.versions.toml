@@ -1,20 +1,20 @@
 [versions]
-# Verified 2026-12-11 on compileSdk 36.1 / Gradle 9.3.1 / JDK 17 (docs/research/android-stack.md).
-agp = "9.1.1"
-kotlin = "2.4.21"
-# BOM 2026.06.01 = Compose 1.11.4 (newest that accepts compileSdk 36.x).
-composeBom = "2026.06.01"
-# Newest material3 with the Expressive APIs that accepts compileSdk 36.x.
-material3 = "1.5.0-alpha18"
+# Config B, verified 2026-12-11 on compileSdk 37.2 / Gradle 9.8.2 / JDK 17 (docs/research/android-stack.md §5).
+agp = "9.5.3"
+kotlin = "2.5.0"
+# BOM 2026.12.00 = Compose 1.13.1, material3 1.5.0, adaptive 1.3.0, ui-text-google-fonts 1.13.1.
+composeBom = "2026.12.00"
+# material3 1.5.0 stable (Expressive APIs); same version the BOM maps, kept explicit.
+material3 = "1.5.0"
 materialIconsExtended = "1.7.8"
 activityCompose = "1.13.0"
-coreKtx = "1.18.0"
+coreKtx = "1.19.1"            # requires compileSdk 37
 coreSplashscreen = "1.2.0"
-lifecycle = "2.10.0"
+lifecycle = "2.11.1"          # compose artifacts require compileSdk 37
 datastore = "1.3.0"
 kotlinxSerialization = "1.13.0"
 kotlinxCoroutines = "1.11.0"
-okhttp = "5.4.0"
+okhttp = "5.5.1"              # okhttp-android 5.5.x requires compileSdk 37
 codeScanner = "16.1.0"
 junit = "4.13.2"
 

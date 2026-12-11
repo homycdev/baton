@@ -128,7 +128,7 @@ internal object HapticsProbe {
     private fun legacyVibrator(context: Context): Vibrator? =
         context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
 
-    fun probe(vibrator: Vibrator?, timeline: TimelineBridge?, multisensory: Boolean): DeviceHaptics {
+    fun probe(vibrator: Vibrator?, timeline: Timeline372?, multisensory: Boolean): DeviceHaptics {
         val api = Build.VERSION.SDK_INT
         val v = vibrator
         if (v == null || !runCatching { v.hasVibrator() }.getOrDefault(false)) return none(api, multisensory)
@@ -139,7 +139,6 @@ internal object HapticsProbe {
         val resonance = if (Build.VERSION.SDK_INT >= 34) runCatching { Api34.resonance(v) }.getOrNull() else null
         val envelope = if (Build.VERSION.SDK_INT >= 36) runCatching { Api36.envelope(v) }.getOrNull() else null
         val frequency = if (Build.VERSION.SDK_INT >= 36) runCatching { Api36.frequency(v) }.getOrNull() else null
-        val presetIds = intArrayOf(PresetId.CLICK, PresetId.TICK, PresetId.LOW_TICK)
         return DeviceHaptics(
             apiLevel = api,
             sdkFull = Sdk.full,
@@ -161,8 +160,8 @@ internal object HapticsProbe {
             foam = frequency?.foam.orEmpty(),
             usableRangeHz = frequency?.usable,
             timeline = timeline != null,
-            presetSupport = timeline?.let { t -> presetIds.associateWith { t.isPresetSupported(v, it) } }.orEmpty(),
-            presetDurationsMs = timeline?.let { t -> presetIds.associateWith { t.presetDurationMs(v, it) ?: 0L } }.orEmpty(),
+            presetSupport = if (Build.VERSION.SDK_INT >= 37 && timeline != null) timeline.presetSupport(v) else emptyMap(),
+            presetDurationsMs = if (Build.VERSION.SDK_INT >= 37 && timeline != null) timeline.presetDurationsMs(v) else emptyMap(),
             multisensory = multisensory,
         )
     }

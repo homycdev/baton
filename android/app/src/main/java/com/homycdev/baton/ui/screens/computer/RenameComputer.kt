@@ -75,7 +75,13 @@ internal fun RenameComputerDialog(
     var edited by rememberSaveable { mutableStateOf(false) }
     val check = checkComputerName(value.text, current)
     val focus = remember { FocusRequester() }
-    LaunchedEffect(focus) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(focus) {
+        try {
+            focus.requestFocus()
+        } catch (_: RuntimeException) {
+            // not attached yet
+        }
+    }
     val own = hostname?.trim()?.takeIf { it.isNotEmpty() }
     val offerOwnName = own == null || own != current.trim()
     val length = nameLength(normaliseComputerName(value.text))
