@@ -183,8 +183,8 @@ data class SessionCapabilities(
 
 @Serializable
 data class Usage(
-    val inputTokens: Long? = null,
-    val outputTokens: Long? = null,
+    val inputTokens: WireLong? = null,
+    val outputTokens: WireLong? = null,
     val costUsd: Double? = null,
     val contextPercent: Double? = null,
 )
@@ -203,11 +203,11 @@ data class Session(
     val origin: Origin = Origin.Unknown,
     val model: String? = null,
     val mode: String? = null,
-    val createdAt: Long = 0,
-    val updatedAt: Long = 0,
-    val turnStartedAt: Long? = null,
+    val createdAt: WireLong = 0,
+    val updatedAt: WireLong = 0,
+    val turnStartedAt: WireLong? = null,
     val lastActivity: String? = null,
-    val pendingApprovals: Int = 0,
+    val pendingApprovals: WireInt = 0,
     val usage: Usage? = null,
     val capabilities: SessionCapabilities = SessionCapabilities(),
     val resumeCommand: String? = null,
@@ -219,8 +219,8 @@ data class Session(
 
 @Serializable
 data class SessionProgress(
-    val done: Int = 0,
-    val total: Int = 0,
+    val done: WireInt = 0,
+    val total: WireInt = 0,
     val current: String? = null,
 )
 
@@ -238,18 +238,18 @@ data class ToolCall(
     val status: ToolStatus = ToolStatus.Pending,
     val input: String? = null,
     val output: String? = null,
-    val exitCode: Int? = null,
+    val exitCode: WireInt? = null,
     val diff: String? = null,
     val path: String? = null,
     val todos: List<TodoEntry>? = null,
-    val durationMs: Long? = null,
+    val durationMs: WireLong? = null,
 )
 
 @Serializable
 data class TranscriptItem(
     val id: String,
     val kind: ItemKind = ItemKind.System,
-    val ts: Long = 0,
+    val ts: WireLong = 0,
     val text: String? = null,
     val streaming: Boolean? = null,
     val tool: ToolCall? = null,
@@ -289,8 +289,8 @@ data class Approval(
     val decisions: List<String> = listOf(Decision.ALLOW, Decision.DENY),
     /** What `allowAlways` does, e.g. "Always allow Bash(npm test:*) in this project". */
     val alwaysLabel: String? = null,
-    val createdAt: Long = 0,
-    val expiresAt: Long? = null,
+    val createdAt: WireLong = 0,
+    val expiresAt: WireLong? = null,
     val source: ApprovalSource = ApprovalSource.Managed,
 )
 
@@ -302,7 +302,7 @@ data class Notice(
     val title: String = "",
     val body: String? = null,
     val sessionId: String? = null,
-    val ts: Long = 0,
+    val ts: WireLong = 0,
 )
 
 @Serializable
@@ -347,7 +347,7 @@ data class MachineInfo(
     val os: OsKind = OsKind.MacOs,
     val arch: String = "",
     val bridgeVersion: String = "",
-    val protocol: Int = PROTOCOL_VERSION,
+    val protocol: WireInt = PROTOCOL_VERSION,
     val agents: MachineAgents = MachineAgents(),
     val away: Boolean = false,
     val hooksInstalled: Boolean = false,
@@ -356,28 +356,28 @@ data class MachineInfo(
 @Serializable
 data class BridgeSettings(
     val awayMode: AwayMode = AwayMode.Auto,
-    val awayIdleSeconds: Int = 120,
+    val awayIdleSeconds: WireInt = 120,
     /** Opt-in "Codex terminal control" (shared app-server that new `codex` terminal sessions attach to). */
     val codexSharedServer: Boolean = false,
 )
 
 @Serializable
 data class HelloResult(
-    val protocol: Int = PROTOCOL_VERSION,
+    val protocol: WireInt = PROTOCOL_VERSION,
     val machine: MachineInfo,
     val settings: BridgeSettings = BridgeSettings(),
-    val sessions: List<Session> = emptyList(),
-    val approvals: List<Approval> = emptyList(),
-    val serverTime: Long = 0,
+    @Serializable(with = SessionListSerializer::class) val sessions: List<Session> = emptyList(),
+    @Serializable(with = ApprovalListSerializer::class) val approvals: List<Approval> = emptyList(),
+    val serverTime: WireLong = 0,
 )
 
 @Serializable
 data class Project(
     val path: String,
     val name: String = "",
-    val lastUsed: Long = 0,
+    val lastUsed: WireLong = 0,
     val agents: List<String> = emptyList(),
-    val sessionCount: Int = 0,
+    val sessionCount: WireInt = 0,
 )
 
 @Serializable
@@ -431,17 +431,24 @@ data class SettingsUpdateParams(
 
 // -------------------------------------------------------------------------------------- results
 
-@Serializable data class PingResult(val now: Long = 0)
-@Serializable data class SessionsResult(val sessions: List<Session> = emptyList())
+@Serializable data class PingResult(val now: WireLong = 0)
+@Serializable data class SessionsResult(
+    @Serializable(with = SessionListSerializer::class) val sessions: List<Session> = emptyList(),
+)
 @Serializable
 data class SubscribeResult(
     val session: Session,
-    val items: List<TranscriptItem> = emptyList(),
+    @Serializable(with = TranscriptItemListSerializer::class) val items: List<TranscriptItem> = emptyList(),
     val cursor: String? = null,
 )
-@Serializable data class HistoryResult(val items: List<TranscriptItem> = emptyList(), val cursor: String? = null)
+@Serializable data class HistoryResult(
+    @Serializable(with = TranscriptItemListSerializer::class) val items: List<TranscriptItem> = emptyList(),
+    val cursor: String? = null,
+)
 @Serializable data class SessionResult(val session: Session)
-@Serializable data class ProjectsResult(val projects: List<Project> = emptyList())
+@Serializable data class ProjectsResult(
+    @Serializable(with = ProjectListSerializer::class) val projects: List<Project> = emptyList(),
+)
 @Serializable data class FsListResult(val path: String, val parent: String? = null, val entries: List<FsEntry> = emptyList())
 @Serializable data class SettingsResult(val settings: BridgeSettings)
 @Serializable data class MachineResult(val machine: MachineInfo)
@@ -533,7 +540,7 @@ data class IncomingFrame(
     val result: JsonElement? = null,
     val error: ErrorBody? = null,
     val event: String? = null,
-    val seq: Long? = null,
+    val seq: WireLong? = null,
     val data: JsonElement? = null,
 )
 

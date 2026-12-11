@@ -829,7 +829,8 @@ internal class MachineConnection(
         }
 
         private fun badResponse(method: String, e: Exception): BatonException {
-            Log.w(TAG, "Unexpected $method reply from ${machine.name}: ${e.message}")
+            // First line only: the decoder appends a snippet of the payload (session data) after it.
+            Log.w(TAG, "Unexpected $method reply from ${machine.name}: ${e.message?.lineSequence()?.firstOrNull()}")
             return BatonException(ErrorCodes.INTERNAL, "${machine.name} sent an unexpected reply. Update Baton bridge and the app.")
         }
     }
