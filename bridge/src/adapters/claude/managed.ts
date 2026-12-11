@@ -1,0 +1,871 @@
+/**
+ * One Baton-managed Claude session driven through the Agent SDK (research E.2): streaming input,
+ * SDK-bundled Claude Code, CLI-parity options, phone approvals through `canUseTool`, live token
+ * deltas, and a process lifecycle that can sleep when idle and transparently resume on the next
+ * message. Messages are parsed defensively: the stream format evolves with Claude Code.
+ */
+import { randomUUID } from 'node:crypto';
+import type { CanUseTool, ModelInfo, Options, PermissionMode, PermissionResult, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { ApprovalOutcome, Hub } from '../../hub.js';
+import { log } from '../../log.js';
+import {
+  BatonError,
+  LIMITS,
+  truncateHead,
+  type NoticeKind,
+  type NoticeLevel,
+  type SessionStatus,
+  type ToolStatus,
+  type TranscriptItem,
+  type Usage,
+} from '../../protocol.js';
+import { approvalKindFor, buildApprovalRequest, managedResult, sanitizeSuggestions } from './approval-map.js';
+import { InputQueue } from './input-queue.js';
+import { ProgressTracker } from './progress.js';
+import { isPermissionMode, type ClaudeSdk, type Effort, type QueryHandle } from './sdk.js';
+import { compactText } from './transcript-map.js';
+import { inputDiff, resultText, todosFrom, toolInputText, toolKind, toolPath, toolResultInfo, toolTitle } from './tools.js';
+import { errorMessage, isRecord, num, oneLine, str, text } from './util.js';
+
+export type ManagedState = 'starting' | 'live' | 'dormant' | 'closed';
+export type EndReason = 'stopped' | 'slept' | 'exited' | 'failed';
+
+export interface ManagedHost {
+  hub: Hub;
+  sdk(): Promise<ClaudeSdk>;
+  /** Base environment for the CLI child (PATH etc.); the session adds BATON_MANAGED_SESSION. */
+  env(): Promise<Record<string, string | undefined>>;
+  /** Called before a process (re)opens; may throw (cap reached, session live elsewhere). */
+  beforeOpen(s: ManagedSession): Promise<void>;
+  /** Session fields changed: republish. */
+  changed(s: ManagedSession): void;
+  /** The CLI process ended. */
+  ended(s: ManagedSession, reason: EndReason): void;
+  /** The CLI moved to a new conversation id (e.g. after /clear). */
+  rekeyed(s: ManagedSession, oldNativeId: string): void;
+  /** Models reported by a live CLI. */
+  models(models: ModelInfo[]): void;
+  projectName(cwd: string): string;
+}
+
+export type Launch = { kind: 'new' } | { kind: 'resume' } | { kind: 'fork'; from: string };
+
+export interface ManagedInit {
+  nativeId: string;
+  cwd: string;
+  mode: PermissionMode;
+  model?: string;
+  effort?: Effort;
+  launch: Launch;
+}
+
+interface Proc {
+  q: QueryHandle;
+  input: InputQueue;
+  abort: AbortController;
+  done: Promise<void>;
+}
+
+interface StreamState {
+  kind: 'assistant' | 'reasoning';
+  text: string;
+  ts: number;
+}
+
+const MAX_RECENT = 400;
+const DELTA_FLUSH_MS = 50;
+const CLOSE_GRACE_MS = 4000;
+
+const RESULT_ERRORS: Record<string, string> = {
+  error_max_turns: 'Stopped after reaching the maximum number of turns.',
+  error_max_budget_usd: 'Stopped after reaching the budget limit.',
+  error_during_execution: 'The turn failed.',
+  error_max_structured_output_retries: 'Claude could not produce the requested output.',
+};
+
+function delay(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms).unref?.());
+}
+
+export class ManagedSession {
+  nativeId: string;
+  readonly cwd: string;
+  mode: PermissionMode;
+  model: string | undefined;
+  effort: Effort | undefined;
+  status: SessionStatus = 'idle';
+  /** `dormant` until the first open (sessions taken over open lazily on the first message). */
+  state: ManagedState = 'dormant';
+  turnStartedAt: number | undefined;
+  lastActivity: string | undefined;
+  lastAssistantText: string | undefined;
+  lastEventAt = Date.now();
+  readonly createdAt = Date.now();
+  usage: Usage | undefined;
+  version: string | undefined;
+  readonly progress = new ProgressTracker();
+
+  private launch: Launch;
+  private proc: Proc | undefined;
+  private opening: Promise<void> | undefined;
+  private stopping: EndReason | undefined;
+  private lastTurnFailed = false;
+  private interruptRequested = false;
+  private modelsRequested = false;
+  private lastErrorNoticeAt = 0;
+  private rateLimitStatus: string | undefined;
+  private turnId: string | undefined;
+  private streamMsgId: string | undefined;
+  private contextTokens: number | undefined;
+  private contextWindow: number | undefined;
+  private readonly recent = new Map<string, TranscriptItem>();
+  private readonly streams = new Map<string, StreamState>();
+  private readonly blockIndex = new Map<string, number>();
+  private readonly ordinals = new Map<string, number>();
+  private readonly toolCalls = new Map<string, { name: string; input: unknown; ts: number }>();
+  private readonly approvals = new Map<string, Promise<PermissionResult>>();
+  private readonly deltaBuf = new Map<string, string>();
+  private deltaTimer: NodeJS.Timeout | undefined;
+
+  constructor(
+    private readonly host: ManagedHost,
+    init: ManagedInit,
+  ) {
+    this.nativeId = init.nativeId;
+    this.cwd = init.cwd;
+    this.mode = init.mode;
+    this.model = init.model && init.model !== 'default' ? init.model : undefined;
+    this.effort = init.effort;
+    this.launch = init.launch;
+  }
+
+  get hubId(): string {
+    return `claude:${this.nativeId}`;
+  }
+
+  get isLive(): boolean {
+    return this.proc !== undefined;
+  }
+
+  /** How the next process start attaches to the conversation. */
+  get launchKind(): Launch['kind'] {
+    return this.launch.kind;
+  }
+
+  /** Items produced by the live stream recently (oldest → newest), for transcript merges. */
+  recentItems(): TranscriptItem[] {
+    this.flushDeltas();
+    return [...this.recent.values()];
+  }
+
+  // ------------------------------------------------------------------ lifecycle
+
+  /** Start (or resume) the CLI process; optionally run a first prompt. */
+  async open(firstPrompt?: string): Promise<void> {
+    if (this.state === 'closed') throw new BatonError('not_controllable', 'This session was stopped. Resume it to continue.');
+    if (this.proc) {
+      if (firstPrompt) this.pushUser(firstPrompt);
+      return;
+    }
+    this.opening ??= this.doOpen().finally(() => {
+      this.opening = undefined;
+    });
+    await this.opening;
+    if (firstPrompt) this.pushUser(firstPrompt);
+  }
+
+  private async doOpen(): Promise<void> {
+    this.state = 'starting';
+    let q: QueryHandle;
+    let input: InputQueue;
+    let abort: AbortController;
+    try {
+      await this.host.beforeOpen(this);
+      const sdk = await this.host.sdk();
+      const env = await this.host.env();
+      input = new InputQueue();
+      abort = new AbortController();
+      try {
+        q = sdk.query({ prompt: input, options: this.buildOptions(env, abort) });
+      } catch (e) {
+        input.close();
+        throw new BatonError('agent_unavailable', `Could not start Claude Code: ${errorMessage(e)}`);
+      }
+    } catch (e) {
+      if (this.state === 'starting') this.state = 'dormant';
+      throw e instanceof BatonError ? e : new BatonError('agent_unavailable', `Could not start Claude Code: ${errorMessage(e)}`);
+    }
+    const proc: Proc = { q, input, abort, done: Promise.resolve() };
+    this.proc = proc;
+    this.launch = { kind: 'resume' }; // later re-opens continue the same conversation
+    this.state = 'live';
+    this.lastEventAt = Date.now();
+    proc.done = this.pump(proc);
+    this.host.changed(this);
+  }
+
+  private buildOptions(env: Record<string, string | undefined>, abort: AbortController): Options {
+    const options: Options = {
+      cwd: this.cwd,
+      settingSources: ['user', 'project', 'local'],
+      systemPrompt: { type: 'preset', preset: 'claude_code' },
+      permissionMode: this.mode,
+      // Makes "Full auto" selectable later from the phone (biometric-gated there); it does not enable it.
+      allowDangerouslySkipPermissions: true,
+      canUseTool: this.canUseTool,
+      includePartialMessages: true,
+      thinking: { type: 'adaptive', display: 'summarized' },
+      toolConfig: { askUserQuestion: { previewFormat: 'markdown' } },
+      env: { ...env, BATON_MANAGED_SESSION: this.nativeId },
+      abortController: abort,
+      stderr: (data: string) => log.debug(`claude[${this.nativeId.slice(0, 8)}] ${data.trimEnd().slice(0, 500)}`),
+      ...(this.model ? { model: this.model } : {}),
+      ...(this.effort ? { effort: this.effort } : {}),
+    };
+    const launch = this.launch;
+    if (launch.kind === 'new') options.sessionId = this.nativeId;
+    else if (launch.kind === 'resume') options.resume = this.nativeId;
+    else {
+      options.resume = launch.from;
+      options.forkSession = true;
+      options.sessionId = this.nativeId;
+    }
+    return options;
+  }
+
+  private async pump(proc: Proc): Promise<void> {
+    let failure: unknown;
+    try {
+      for await (const m of proc.q) {
+        this.lastEventAt = Date.now();
+        try {
+          this.handle(m, proc);
+        } catch (e) {
+          log.warn(`claude managed ${this.nativeId}: failed to handle a ${String((m as { type?: unknown }).type)} message`, e);
+        }
+      }
+    } catch (e) {
+      failure = e;
+    }
+    try {
+      this.processEnded(proc, failure);
+    } catch (e) {
+      log.warn(`claude managed ${this.nativeId}: cleanup after the process ended failed`, e);
+    }
+  }
+
+  private processEnded(proc: Proc, failure: unknown): void {
+    if (this.proc !== proc) return;
+    this.proc = undefined;
+    proc.input.close();
+    const reason: EndReason = this.stopping ?? (failure ? 'failed' : 'exited');
+    this.stopping = undefined;
+    this.flushDeltas();
+    this.finalizeStreams();
+    this.interruptOpenTools();
+    this.turnStartedAt = undefined;
+    if (reason === 'stopped') {
+      this.state = 'closed';
+      this.status = 'ended';
+    } else {
+      this.state = 'dormant';
+      if (reason === 'slept') {
+        this.status = this.lastTurnFailed ? 'error' : 'idle';
+      } else {
+        this.status = 'error';
+        this.lastTurnFailed = true;
+        if (Date.now() - this.lastErrorNoticeAt > 5000) {
+          this.notice('error', 'error', `Claude stopped · ${this.host.projectName(this.cwd)}`, failure ? errorMessage(failure) : 'The Claude Code process exited.');
+        }
+      }
+    }
+    log.info(`claude managed ${this.nativeId}: process ended (${reason})`);
+    this.host.ended(this, reason);
+    this.host.changed(this);
+  }
+
+  /** Close the process because it has been idle; the next message resumes it. */
+  async sleep(): Promise<void> {
+    if (!this.proc || this.status === 'running' || this.status === 'waiting') return;
+    await this.closeProc('slept');
+  }
+
+  /** Bridge shutdown: end the process whatever it is doing; the conversation stays resumable. */
+  async shutdown(): Promise<void> {
+    if (this.opening) await this.opening.catch(() => undefined);
+    const proc = this.proc;
+    if (!proc) return;
+    if (this.status === 'running' || this.status === 'waiting') await proc.q.interrupt().catch(() => undefined);
+    await this.closeProc('slept');
+  }
+
+  /** End the session for good: it becomes history. */
+  async stop(): Promise<void> {
+    if (this.state === 'closed') return;
+    if (this.opening) await this.opening.catch(() => undefined);
+    if (!this.proc) {
+      this.state = 'closed';
+      this.status = 'ended';
+      this.host.ended(this, 'stopped');
+      this.host.changed(this);
+      return;
+    }
+    if (this.status === 'running' || this.status === 'waiting') {
+      await this.proc.q.interrupt().catch(() => undefined);
+    }
+    await this.closeProc('stopped');
+  }
+
+  private async closeProc(reason: EndReason): Promise<void> {
+    const proc = this.proc;
+    if (!proc) return;
+    this.stopping = reason;
+    proc.input.close();
+    const finished = await Promise.race([proc.done.then(() => true), delay(CLOSE_GRACE_MS).then(() => false)]);
+    if (!finished) {
+      try {
+        proc.q.close();
+      } catch {
+        /* already closed */
+      }
+      proc.abort.abort();
+      await Promise.race([proc.done, delay(CLOSE_GRACE_MS)]);
+    }
+    this.processEnded(proc, undefined); // no-op when the pump already finished
+  }
+
+  // ------------------------------------------------------------------ controls
+
+  async send(textIn: string): Promise<void> {
+    if (this.state === 'closed') throw new BatonError('not_controllable', 'This session was stopped. Resume it to continue.');
+    await this.open();
+    this.pushUser(textIn);
+  }
+
+  async interrupt(): Promise<void> {
+    const proc = this.proc;
+    if (!proc) return;
+    this.interruptRequested = true;
+    try {
+      await proc.q.interrupt();
+    } catch (e) {
+      this.interruptRequested = false;
+      throw new BatonError('conflict', `Could not interrupt: ${errorMessage(e)}`);
+    }
+  }
+
+  async setMode(mode: PermissionMode): Promise<void> {
+    if (this.proc) {
+      try {
+        const r = await this.proc.q.setPermissionMode(mode);
+        const applied = isRecord(r) && isPermissionMode(r.mode) ? r.mode : mode;
+        this.mode = applied;
+      } catch (e) {
+        throw new BatonError('conflict', `Claude Code refused the mode change: ${errorMessage(e)}`);
+      }
+    } else {
+      this.mode = mode;
+    }
+    this.host.changed(this);
+  }
+
+  async setModel(model: string): Promise<void> {
+    const next = model === 'default' ? undefined : model;
+    if (this.proc) {
+      try {
+        await this.proc.q.setModel(next);
+      } catch (e) {
+        throw new BatonError('conflict', `Claude Code refused the model change: ${errorMessage(e)}`);
+      }
+    }
+    this.model = next;
+    this.host.changed(this);
+  }
+
+  private pushUser(textIn: string): void {
+    const proc = this.proc;
+    if (!proc) throw new BatonError('not_controllable', 'The session is not running');
+    if (proc.input.isClosed) throw new BatonError('conflict', 'The session is restarting; try again in a moment');
+    const uuid = proc.input.push(textIn, { uuid: randomUUID() });
+    const now = Date.now();
+    this.turnId = uuid;
+    this.addItem({ id: uuid, kind: 'user', ts: now, text: truncateHead(textIn, LIMITS.textMax), turnId: uuid });
+    this.status = 'running';
+    this.turnStartedAt ??= now;
+    this.lastTurnFailed = false;
+    this.lastEventAt = now;
+    this.host.changed(this);
+  }
+
+  // ------------------------------------------------------------------ approvals
+
+  private readonly canUseTool: CanUseTool = (toolName, input, opts) => {
+    // Re-delivered requests (after a transport gap) share one phone prompt.
+    const existing = this.approvals.get(opts.requestId);
+    if (existing) return existing;
+    const p = this.askPhone(toolName, input, opts).finally(() => this.approvals.delete(opts.requestId));
+    this.approvals.set(opts.requestId, p);
+    return p;
+  };
+
+  private async askPhone(toolName: string, input: Record<string, unknown>, opts: Parameters<CanUseTool>[2]): Promise<PermissionResult> {
+    const cancelled: PermissionResult = { behavior: 'deny', message: 'The permission request was cancelled.' };
+    if (opts.signal.aborted) return cancelled;
+    const suggestions = sanitizeSuggestions(opts.suggestions);
+    const kind = approvalKindFor(toolName);
+    const req = await buildApprovalRequest({
+      sessionId: this.hubId,
+      toolName,
+      input,
+      cwd: this.cwd,
+      suggestions,
+      suppressAlways: opts.suppressAlwaysAllowRule,
+      title: opts.title,
+      displayName: opts.displayName,
+      description: opts.description,
+      decisionReason: opts.decisionReason,
+      blockedPath: opts.blockedPath,
+      source: 'managed',
+    });
+    if (opts.signal.aborted) return cancelled;
+    this.setToolStatus(opts.toolUseID, 'pending');
+    const { id, outcome } = this.host.hub.requestApproval(req);
+    const onAbort = () => this.host.hub.cancelApproval(id, 'cancelled');
+    opts.signal.addEventListener('abort', onAbort, { once: true });
+    let result: ApprovalOutcome;
+    try {
+      result = await outcome;
+    } finally {
+      opts.signal.removeEventListener('abort', onAbort);
+    }
+    const permission = managedResult(kind, result, input, suggestions);
+    if (kind === 'plan' && result.decision === 'allowAlways') {
+      this.mode = 'acceptEdits';
+      this.host.changed(this);
+    }
+    if (result.decision === 'deny') this.setToolStatus(opts.toolUseID, 'denied');
+    else if (permission.behavior === 'allow') this.setToolStatus(opts.toolUseID, 'running');
+    return permission;
+  }
+
+  // ------------------------------------------------------------------ stream handling
+
+  private handle(msg: SDKMessage, proc: Proc): void {
+    const m = msg as unknown as Record<string, unknown>;
+    if (m.parent_tool_use_id) return; // subagent traffic: its result shows on the Task tool card
+    switch (m.type) {
+      case 'system':
+        this.onSystem(m, proc);
+        return;
+      case 'stream_event':
+        this.onStreamEvent(m.event);
+        return;
+      case 'assistant':
+        this.onAssistant(m);
+        return;
+      case 'user':
+        this.onUser(m);
+        return;
+      case 'result':
+        this.onResult(m);
+        return;
+      case 'auth_status':
+        if (text(m.error)) {
+          this.addItem({ id: str(m.uuid) ?? randomUUID(), kind: 'error', ts: Date.now(), text: `Sign-in problem: ${String(m.error)}` });
+          this.notice('error', 'error', `Claude needs you to sign in · ${this.host.projectName(this.cwd)}`, 'Open Claude Code on the computer to sign in again.');
+        }
+        return;
+      case 'rate_limit_event':
+        this.onRateLimit(m.rate_limit_info);
+        return;
+      case 'conversation_reset':
+        this.onReset(m);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private onSystem(m: Record<string, unknown>, proc: Proc): void {
+    switch (m.subtype) {
+      case 'init': {
+        this.version = text(m.claude_code_version) ?? this.version;
+        const model = text(m.model);
+        if (model) this.model = model;
+        if (isPermissionMode(m.permissionMode)) this.mode = m.permissionMode;
+        if (!this.modelsRequested) {
+          this.modelsRequested = true;
+          proc.q
+            .supportedModels()
+            .then((models) => this.host.models(models))
+            .catch((e) => log.debug('supportedModels failed', e));
+        }
+        this.host.changed(this);
+        return;
+      }
+      case 'session_state_changed': {
+        if (m.state === 'running') {
+          this.status = 'running';
+          this.turnStartedAt ??= Date.now();
+        } else if (m.state === 'requires_action') {
+          this.status = 'waiting';
+        } else if (m.state === 'idle') {
+          this.flushDeltas();
+          this.status = this.lastTurnFailed ? 'error' : 'idle';
+          this.turnStartedAt = undefined;
+        }
+        this.host.changed(this);
+        return;
+      }
+      case 'status': {
+        if (m.status === 'compacting') this.lastActivity = 'Compacting conversation…';
+        if (isPermissionMode(m.permissionMode)) this.mode = m.permissionMode;
+        this.host.changed(this);
+        return;
+      }
+      case 'compact_boundary':
+        this.addItem({ id: str(m.uuid) ?? randomUUID(), kind: 'system', ts: Date.now(), text: compactText(m.compact_metadata) });
+        return;
+      case 'api_retry': {
+        const attempt = num(m.attempt);
+        const max = num(m.max_retries);
+        this.lastActivity = attempt !== undefined && max !== undefined ? `Retrying (${attempt}/${max})…` : 'Retrying…';
+        this.host.changed(this);
+        return;
+      }
+      case 'permission_denied': {
+        const id = text(m.tool_use_id);
+        if (id) this.setToolStatus(id, 'denied');
+        return;
+      }
+      case 'informational':
+      case 'local_command_output': {
+        const content = text(m.content);
+        if (content) {
+          this.addItem({
+            id: str(m.uuid) ?? randomUUID(),
+            kind: 'system',
+            ts: Date.now(),
+            text: truncateHead(content, LIMITS.textMax),
+          });
+        }
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  private onStreamEvent(ev: unknown): void {
+    if (!isRecord(ev)) return;
+    switch (ev.type) {
+      case 'message_start':
+        this.streamMsgId = isRecord(ev.message) ? text(ev.message.id) : undefined;
+        return;
+      case 'content_block_start': {
+        const msgId = this.streamMsgId;
+        const index = num(ev.index);
+        if (!msgId || index === undefined) return;
+        this.noteBlock(msgId, index);
+        const block = isRecord(ev.content_block) ? ev.content_block : undefined;
+        if (!block || (block.type !== 'text' && block.type !== 'thinking')) return;
+        const kind = block.type === 'text' ? 'assistant' : 'reasoning';
+        const initial = (block.type === 'text' ? str(block.text) : str(block.thinking)) ?? '';
+        const id = `${msgId}#${index}`;
+        const ts = Date.now();
+        this.streams.set(id, { kind, text: initial, ts });
+        this.addItem({ id, kind, ts, text: initial, streaming: true, ...(this.turnId ? { turnId: this.turnId } : {}) });
+        return;
+      }
+      case 'content_block_delta': {
+        const msgId = this.streamMsgId;
+        const index = num(ev.index);
+        if (!msgId || index === undefined || !isRecord(ev.delta)) return;
+        const id = `${msgId}#${index}`;
+        const s = this.streams.get(id);
+        if (!s) return;
+        const d = ev.delta;
+        const chunk = d.type === 'text_delta' ? str(d.text) : d.type === 'thinking_delta' ? str(d.thinking) : undefined;
+        if (!chunk || s.text.length >= LIMITS.textMax) return;
+        s.text += chunk;
+        this.deltaBuf.set(id, (this.deltaBuf.get(id) ?? '') + chunk);
+        this.deltaTimer ??= setTimeout(() => {
+          try {
+            this.flushDeltas();
+          } catch (e) {
+            log.debug('claude managed: delta flush failed', e);
+          }
+        }, DELTA_FLUSH_MS);
+        return;
+      }
+      case 'content_block_stop': {
+        const index = num(ev.index);
+        if (this.streamMsgId && index !== undefined) this.noteBlock(this.streamMsgId, index);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  private onAssistant(m: Record<string, unknown>): void {
+    const msg = isRecord(m.message) ? m.message : undefined;
+    if (!msg) return;
+    const blocks: unknown[] = Array.isArray(msg.content) ? msg.content : [];
+    const msgId = text(msg.id);
+    const uuid = text(m.uuid) ?? randomUUID();
+    const isError = m.error !== undefined && m.error !== null;
+    const model = text(msg.model);
+    if (model && model !== '<synthetic>') this.model = model;
+    if (isRecord(msg.usage)) {
+      const u = msg.usage;
+      const tokens = (num(u.input_tokens) ?? 0) + (num(u.cache_read_input_tokens) ?? 0) + (num(u.cache_creation_input_tokens) ?? 0) + (num(u.output_tokens) ?? 0);
+      if (tokens > 0) this.contextTokens = tokens;
+    }
+    const turn = this.turnId ? { turnId: this.turnId } : {};
+    blocks.forEach((b, i) => {
+      if (!isRecord(b)) return;
+      const idx = blocks.length > 1 ? i : msgId ? (this.blockIndex.get(msgId) ?? this.nextOrdinal(msgId)) : i;
+      const id = msgId ? `${msgId}#${idx}` : `${uuid}#${i}`;
+      if (b.type === 'text' || b.type === 'thinking') {
+        const kind = b.type === 'text' ? (isError ? 'error' : 'assistant') : 'reasoning';
+        const stream = this.streams.get(id);
+        const full = (b.type === 'text' ? str(b.text) : str(b.thinking)) || stream?.text || '';
+        this.streams.delete(id);
+        if (!full.trim()) {
+          if (stream) this.updateItem({ id, kind, ts: stream.ts, text: '', streaming: false, ...turn });
+          return;
+        }
+        const item: TranscriptItem = { id, kind, ts: stream?.ts ?? Date.now(), text: truncateHead(full, LIMITS.textMax), streaming: false, ...turn };
+        if (stream || this.recent.has(id)) this.updateItem(item);
+        else this.addItem(item);
+        if (b.type === 'text') {
+          this.lastActivity = oneLine(full, LIMITS.lastActivityMax);
+          this.lastAssistantText = oneLine(full, 300);
+        }
+      } else if (b.type === 'tool_use' || b.type === 'server_tool_use' || b.type === 'mcp_tool_use') {
+        const toolId = text(b.id) ?? id;
+        const name = text(b.name) ?? 'tool';
+        const input = b.input ?? {};
+        const ts = Date.now();
+        this.toolCalls.set(toolId, { name, input, ts });
+        this.progress.onToolUse(name, toolId, input);
+        const p = toolPath(name, input);
+        const todos = name === 'TodoWrite' ? todosFrom(input) : undefined;
+        const diff = name === 'Edit' || name === 'MultiEdit' || name === 'Write' ? inputDiff(name, input, this.cwd) : undefined;
+        const inputText = toolInputText(name, input);
+        const prev = this.recent.get(toolId);
+        const item: TranscriptItem = {
+          id: toolId,
+          kind: 'tool',
+          ts: prev?.ts ?? ts,
+          ...turn,
+          tool: {
+            name,
+            kind: toolKind(name),
+            title: toolTitle(name, input, this.cwd),
+            status: prev?.tool?.status ?? 'running',
+            ...(inputText !== undefined ? { input: inputText } : {}),
+            ...(p ? { path: p } : {}),
+            ...(todos ? { todos } : {}),
+            ...(diff ? { diff } : {}),
+          },
+        };
+        if (prev) this.updateItem(item);
+        else this.addItem(item);
+        this.lastActivity = item.tool!.title;
+      }
+    });
+    this.host.changed(this);
+  }
+
+  private onUser(m: Record<string, unknown>): void {
+    const msg = isRecord(m.message) ? m.message : undefined;
+    if (!msg || !Array.isArray(msg.content)) return;
+    const results = msg.content.filter((b): b is Record<string, unknown> => isRecord(b) && b.type === 'tool_result');
+    for (const b of results) this.onToolResult(b, results.length === 1 ? m.tool_use_result : undefined);
+  }
+
+  private onToolResult(b: Record<string, unknown>, structured: unknown): void {
+    const id = text(b.tool_use_id);
+    if (!id) return;
+    const item = this.recent.get(id);
+    const call = this.toolCalls.get(id);
+    if (!item?.tool || !call) return;
+    const info = toolResultInfo(call.name, call.input, b, structured, this.cwd);
+    this.progress.onToolResult(call.name, id, structured, resultText(b.content), info.status !== 'ok');
+    const tool = { ...item.tool, status: info.status };
+    if (info.output !== undefined) tool.output = info.output;
+    if (info.exitCode !== undefined) tool.exitCode = info.exitCode;
+    if (info.diff) tool.diff = info.diff;
+    if (info.todos) tool.todos = info.todos;
+    tool.durationMs = info.durationMs ?? Math.max(0, Date.now() - call.ts);
+    this.toolCalls.delete(id);
+    this.updateItem({ ...item, tool });
+  }
+
+  private onResult(r: Record<string, unknown>): void {
+    this.flushDeltas();
+    this.finalizeStreams();
+    this.updateUsage(r);
+    const interrupted =
+      this.interruptRequested || r.terminal_reason === 'aborted_streaming' || r.terminal_reason === 'aborted_tools';
+    this.interruptRequested = false;
+    const project = this.host.projectName(this.cwd);
+    if (r.subtype === 'success' && r.is_error !== true) {
+      this.lastTurnFailed = false;
+      const body = text(r.result) ? oneLine(String(r.result), 300) : this.lastAssistantText;
+      this.notice('turn_complete', 'success', `Claude finished · ${project}`, body);
+    } else if (interrupted) {
+      this.lastTurnFailed = false;
+    } else {
+      this.lastTurnFailed = true;
+      const errors = Array.isArray(r.errors) ? r.errors.filter((e): e is string => typeof e === 'string' && e.trim().length > 0) : [];
+      const detail =
+        (r.subtype === 'success' ? text(r.result) : undefined) ?? (errors.length ? errors.join('\n') : RESULT_ERRORS[String(r.subtype)] ?? 'The turn failed.');
+      this.addItem({ id: str(r.uuid) ?? randomUUID(), kind: 'error', ts: Date.now(), text: truncateHead(detail, LIMITS.textMax) });
+      this.lastErrorNoticeAt = Date.now();
+      this.notice('error', 'error', `Claude hit an error · ${project}`, oneLine(detail, 300));
+    }
+    this.status = this.lastTurnFailed ? 'error' : 'idle';
+    this.turnStartedAt = undefined;
+    this.host.changed(this);
+  }
+
+  private updateUsage(r: Record<string, unknown>): void {
+    const usage: Usage = { ...(this.usage ?? {}) };
+    const cost = num(r.total_cost_usd);
+    if (cost !== undefined) usage.costUsd = cost;
+    if (isRecord(r.modelUsage)) {
+      let input = 0;
+      let output = 0;
+      let window = 0;
+      for (const v of Object.values(r.modelUsage)) {
+        if (!isRecord(v)) continue;
+        input += (num(v.inputTokens) ?? 0) + (num(v.cacheReadInputTokens) ?? 0) + (num(v.cacheCreationInputTokens) ?? 0);
+        output += num(v.outputTokens) ?? 0;
+        window = Math.max(window, num(v.contextWindow) ?? 0);
+      }
+      if (input || output) {
+        usage.inputTokens = input;
+        usage.outputTokens = output;
+      }
+      if (window > 0) this.contextWindow = window;
+    }
+    if (this.contextTokens && this.contextWindow) {
+      usage.contextPercent = Math.min(100, Math.round((100 * this.contextTokens) / this.contextWindow));
+    }
+    this.usage = usage;
+  }
+
+  private onRateLimit(info: unknown): void {
+    if (!isRecord(info)) return;
+    const status = str(info.status);
+    if (!status || status === this.rateLimitStatus) return;
+    this.rateLimitStatus = status;
+    if (status === 'allowed_warning') this.notice('info', 'warning', 'Approaching the Claude usage limit', undefined);
+    else if (status === 'rejected') this.notice('error', 'error', 'Claude usage limit reached', 'Claude will continue when the limit resets.');
+  }
+
+  private onReset(m: Record<string, unknown>): void {
+    const next = text(m.new_conversation_id);
+    if (!next || next === this.nativeId) return;
+    const old = this.nativeId;
+    this.flushDeltas();
+    this.nativeId = next;
+    this.recent.clear();
+    this.streams.clear();
+    this.toolCalls.clear();
+    this.blockIndex.clear();
+    this.ordinals.clear();
+    this.contextTokens = undefined;
+    this.host.rekeyed(this, old);
+  }
+
+  // ------------------------------------------------------------------ items
+
+  /** The API block index the next `assistant` message of `msgId` refers to (bounded map). */
+  private noteBlock(msgId: string, index: number): void {
+    this.blockIndex.delete(msgId);
+    this.blockIndex.set(msgId, index);
+    if (this.blockIndex.size > 256) {
+      const first = this.blockIndex.keys().next().value;
+      if (first !== undefined) this.blockIndex.delete(first);
+    }
+  }
+
+  private nextOrdinal(msgId: string): number {
+    const n = this.ordinals.get(msgId) ?? 0;
+    this.ordinals.set(msgId, n + 1);
+    if (this.ordinals.size > 256) {
+      const first = this.ordinals.keys().next().value;
+      if (first !== undefined) this.ordinals.delete(first);
+    }
+    return n;
+  }
+
+  private setToolStatus(toolUseId: string | undefined, status: ToolStatus): void {
+    if (!toolUseId) return;
+    const item = this.recent.get(toolUseId);
+    if (!item?.tool || item.tool.status === status) return;
+    if (item.tool.status === 'ok' || item.tool.status === 'error') return;
+    this.updateItem({ ...item, tool: { ...item.tool, status } });
+  }
+
+  private interruptOpenTools(): void {
+    for (const [id] of this.toolCalls) {
+      const item = this.recent.get(id);
+      if (item?.tool && (item.tool.status === 'running' || item.tool.status === 'pending')) {
+        this.updateItem({ ...item, tool: { ...item.tool, status: 'error', output: item.tool.output ?? 'Interrupted' } });
+      }
+    }
+    this.toolCalls.clear();
+  }
+
+  private finalizeStreams(): void {
+    for (const [id, s] of this.streams) {
+      this.updateItem({ id, kind: s.kind, ts: s.ts, text: truncateHead(s.text, LIMITS.textMax), streaming: false, ...(this.turnId ? { turnId: this.turnId } : {}) });
+    }
+    this.streams.clear();
+  }
+
+  private flushDeltas(): void {
+    if (this.deltaTimer) {
+      clearTimeout(this.deltaTimer);
+      this.deltaTimer = undefined;
+    }
+    if (this.deltaBuf.size === 0) return;
+    const pending = [...this.deltaBuf];
+    this.deltaBuf.clear();
+    for (const [id, chunk] of pending) {
+      const s = this.streams.get(id);
+      const item = this.recent.get(id);
+      if (s && item) this.recent.set(id, { ...item, text: s.text });
+      this.host.hub.appendDelta(this.hubId, id, 'text', chunk);
+    }
+  }
+
+  private remember(item: TranscriptItem): void {
+    this.recent.set(item.id, item);
+    if (this.recent.size > MAX_RECENT) {
+      const first = this.recent.keys().next().value;
+      if (first !== undefined) this.recent.delete(first);
+    }
+  }
+
+  private addItem(item: TranscriptItem): void {
+    this.flushDeltas();
+    this.remember(item);
+    this.host.hub.addItem(this.hubId, item);
+  }
+
+  private updateItem(item: TranscriptItem): void {
+    this.flushDeltas();
+    this.remember(item);
+    this.host.hub.updateItem(this.hubId, item);
+  }
+
+  private notice(kind: NoticeKind, level: NoticeLevel, title: string, body: string | undefined): void {
+    this.host.hub.notice({ kind, level, title, ...(body ? { body } : {}), sessionId: this.hubId });
+  }
+}

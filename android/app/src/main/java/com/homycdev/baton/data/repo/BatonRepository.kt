@@ -1,0 +1,196 @@
+package com.homycdev.baton.data.repo
+
+import com.homycdev.baton.data.protocol.Approval
+import com.homycdev.baton.data.protocol.AwayMode
+import com.homycdev.baton.data.protocol.BridgeSettings
+import com.homycdev.baton.data.protocol.FsListResult
+import com.homycdev.baton.data.protocol.MachineInfo
+import com.homycdev.baton.data.protocol.Notice
+import com.homycdev.baton.data.protocol.OsKind
+import com.homycdev.baton.data.protocol.PairingLink
+import com.homycdev.baton.data.protocol.Project
+import com.homycdev.baton.data.protocol.Session
+import com.homycdev.baton.data.protocol.StartParams
+import com.homycdev.baton.data.protocol.TranscriptItem
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+
+/*
+ * The contract between the data layer and the UI. UI code depends only on this file, the protocol
+ * models and AppSettings. Implemented by BatonRepositoryImpl.
+ */
+
+/** A computer paired with this phone (persisted; token kept encrypted at rest). */
+data class PairedMachine(
+    val id: String,
+    val name: String,
+    val hosts: List<String>,
+    val port: Int,
+    /** SHA-256 of the bridge's DER certificate, lowercase hex. */
+    val fingerprint: String,
+    val token: String,
+    val deviceId: String,
+    val pairedAt: Long,
+    val lastHost: String? = null,
+    val os: OsKind? = null,
+)
+
+enum class LinkState { Connecting, Online, Offline, Unauthorized, Error }
+
+data class MachineState(
+    val machine: PairedMachine,
+    val link: LinkState,
+    /** From the last successful hello; kept while offline. */
+    val info: MachineInfo? = null,
+    val settings: BridgeSettings? = null,
+    val latencyMs: Long? = null,
+    /** Last time the link was online (epoch ms). */
+    val lastSeen: Long? = null,
+    val activeHost: String? = null,
+    val error: String? = null,
+) {
+    val id: String get() = machine.id
+    val displayName: String get() = machine.name
+    val online: Boolean get() = link == LinkState.Online
+}
+
+data class SessionEntry(
+    val machineId: String,
+    val machineName: String,
+    val session: Session,
+    /** Machine link is online (otherwise the session state is stale). */
+    val online: Boolean,
+    /**
+     * A turn finished (status went running → idle/error) after the user last opened this session.
+     * Cleared by [BatonRepository.markSeen]. Drives the "Done · 2m ago" triage state.
+     */
+    val unread: Boolean = false,
+) {
+    /** Globally unique key across machines. */
+    val key: String get() = "$machineId/${session.id}"
+}
+
+data class ApprovalEntry(
+    val machineId: String,
+    val machineName: String,
+    val approval: Approval,
+    val session: Session?,
+) {
+    val key: String get() = "$machineId/${approval.id}"
+}
+
+data class InboxEntry(
+    val machineId: String,
+    val machineName: String,
+    val notice: Notice,
+    val read: Boolean,
+)
+
+data class TranscriptState(
+    val loading: Boolean = true,
+    /** Oldest → newest. */
+    val items: List<TranscriptItem> = emptyList(),
+    val hasMore: Boolean = false,
+    val loadingMore: Boolean = false,
+    val error: String? = null,
+)
+
+/** One-shot events for haptics, snackbars and notifications. */
+sealed interface RepoEvent {
+    data class ApprovalRequested(val entry: ApprovalEntry) : RepoEvent
+    data class ApprovalResolved(
+        val machineId: String,
+        val approvalId: String,
+        val decision: String,
+        val resolvedBy: String,
+    ) : RepoEvent
+    data class NoticeReceived(val machineId: String, val machineName: String, val notice: Notice) : RepoEvent
+    data class LinkChanged(val machineId: String, val machineName: String, val from: LinkState, val to: LinkState) : RepoEvent
+    /** Throttled (≤ 1 per 90 ms per session) while assistant text streams into a watched session. */
+    data class StreamingTick(val machineId: String, val sessionId: String) : RepoEvent
+    data class SessionStatusChanged(val entry: SessionEntry, val previous: Session?) : RepoEvent
+}
+
+class BatonException(val code: String, message: String) : Exception(message)
+
+interface BatonRepository {
+    val machines: StateFlow<List<MachineState>>
+
+    /** All sessions on all machines, newest activity first. */
+    val sessions: StateFlow<List<SessionEntry>>
+
+    /** Pending approvals on all online machines, oldest first. */
+    val approvals: StateFlow<List<ApprovalEntry>>
+
+    /** Notices (newest first), kept in memory for this process lifetime (≤ 200). */
+    val inbox: StateFlow<List<InboxEntry>>
+
+    val events: SharedFlow<RepoEvent>
+
+    fun session(machineId: String, sessionId: String): Flow<SessionEntry?>
+
+    /**
+     * Live transcript. Collecting subscribes (`session.subscribe`); when the last collector stops
+     * (after a 5 s grace period) it unsubscribes. Survives reconnects (re-subscribes and reloads).
+     */
+    fun transcript(machineId: String, sessionId: String): Flow<TranscriptState>
+
+    suspend fun loadOlder(machineId: String, sessionId: String)
+
+    suspend fun send(machineId: String, sessionId: String, text: String): Result<Unit>
+    suspend fun interrupt(machineId: String, sessionId: String): Result<Unit>
+    suspend fun startSession(machineId: String, params: StartParams): Result<Session>
+    suspend fun takeover(machineId: String, sessionId: String): Result<Session>
+    suspend fun setMode(machineId: String, sessionId: String, mode: String): Result<Unit>
+    suspend fun setModel(machineId: String, sessionId: String, model: String): Result<Unit>
+    suspend fun stop(machineId: String, sessionId: String): Result<Unit>
+    suspend fun rename(machineId: String, sessionId: String, title: String): Result<Unit>
+
+    suspend fun respond(
+        machineId: String,
+        approvalId: String,
+        decision: String,
+        message: String? = null,
+        answers: Map<String, String>? = null,
+    ): Result<Unit>
+
+    suspend fun projects(machineId: String): Result<List<Project>>
+    suspend fun listDir(machineId: String, path: String? = null): Result<FsListResult>
+    suspend fun setAwayMode(machineId: String, mode: AwayMode): Result<BridgeSettings>
+
+    /**
+     * Opt-in "Codex terminal control" for a computer (BridgeSettings.codexSharedServer). Explain the
+     * trade-offs before enabling (new `codex` terminal sessions attach to the bridge's shared server).
+     */
+    suspend fun setCodexSharedServer(machineId: String, enabled: Boolean): Result<BridgeSettings>
+
+    /**
+     * Turn "Approve from phone" on/off for a computer: installs/removes Baton's Claude Code hooks
+     * there (`hooks.install` / `hooks.uninstall`). Only on explicit user action with an explanation.
+     */
+    suspend fun setHooksInstalled(machineId: String, installed: Boolean): Result<MachineInfo>
+
+    /** Pair from a scanned QR / deep link. */
+    suspend fun pair(link: PairingLink): Result<PairedMachine>
+
+    /** Manual pairing step 1: connect and return the certificate fingerprint for the user to confirm. */
+    suspend fun probeFingerprint(host: String, port: Int): Result<String>
+
+    /** Manual pairing step 2 (after the user confirmed [fingerprint]). */
+    suspend fun pairManual(host: String, port: Int, code: String, fingerprint: String): Result<PairedMachine>
+
+    suspend fun renameMachine(machineId: String, name: String)
+    suspend fun forgetMachine(machineId: String)
+
+    /** Reconnect every machine now (pull-to-refresh, network regained). */
+    fun reconnectAll()
+
+    fun markInboxRead()
+
+    /** The user is looking at this session now (clears [SessionEntry.unread]); call while it is open. */
+    fun markSeen(machineId: String, sessionId: String)
+
+    /** Start/stop all network activity (driven by app visibility + background-connection setting). */
+    fun setActive(active: Boolean)
+}

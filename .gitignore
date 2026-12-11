@@ -1,0 +1,23 @@
+# OS and editors
+.DS_Store
+.idea/
+*.iml
+.vscode/
+
+# Android
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+*.apk
+*.aab
+
+# Bridge
+bridge/node_modules/
+bridge/dist/
+
+# Release artifacts (built with `npm pack`)
+release/
+*.tgz

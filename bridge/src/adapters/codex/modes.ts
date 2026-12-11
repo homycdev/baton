@@ -1,0 +1,167 @@
+/**
+ * Codex modes (docs/PROTOCOL.md §5.1): ids are approval policies with an implied sandbox, plus
+ * `plan` (collaboration mode) when the server offers it. The user's config.toml supplies defaults
+ * and is only ever read (`config/read`), never written.
+ */
+import type { ModeOption, ModelOption } from '../../protocol.js';
+import type {
+  AskForApproval,
+  CollaborationMode,
+  Model,
+  SandboxMode,
+  SandboxPolicy,
+} from './generated/app-server.js';
+import { modeFromPolicy } from './rollout.js';
+import { bool, isRecord, str, strArr, text } from './util.js';
+
+export const MODE_ASK = 'untrusted';
+export const MODE_AUTO = 'on-request';
+export const MODE_FULL = 'never';
+export const MODE_PLAN = 'plan';
+
+const BASE_MODES: ModeOption[] = [
+  { id: MODE_ASK, label: 'Ask', description: 'Asks before edits and before commands that are not known to be safe' },
+  { id: MODE_AUTO, label: 'Auto', description: 'Edits and runs commands inside the project sandbox; asks to go beyond it' },
+  { id: MODE_FULL, label: 'Full auto', description: 'Never asks; no sandbox (danger-full-access)' },
+];
+
+const PLAN_MODE: ModeOption = { id: MODE_PLAN, label: 'Plan', description: 'Codex plan mode: proposes a plan before changing anything' };
+
+export function isKnownMode(mode: string, planSupported: boolean): boolean {
+  return mode === MODE_ASK || mode === MODE_AUTO || mode === MODE_FULL || (planSupported && mode === MODE_PLAN);
+}
+
+export interface WorkspaceWriteDefaults {
+  writableRoots: string[];
+  networkAccess: boolean;
+  excludeTmpdirEnvVar: boolean;
+  excludeSlashTmp: boolean;
+}
+
+/** The parts of the user's effective config Baton uses as defaults. */
+export interface CodexDefaults {
+  model?: string;
+  effort?: string;
+  /** Mode id derived from `approval_policy`. */
+  mode?: string;
+  sandboxMode?: string;
+  workspaceWrite: WorkspaceWriteDefaults;
+  modelProvider?: string;
+}
+
+export function parseConfig(res: unknown): CodexDefaults {
+  const cfg: Record<string, unknown> = isRecord(res) && isRecord(res.config) ? res.config : {};
+  const ww = isRecord(cfg.sandbox_workspace_write) ? cfg.sandbox_workspace_write : {};
+  return {
+    model: text(cfg.model),
+    effort: text(cfg.model_reasoning_effort),
+    mode: modeFromPolicy(cfg.approval_policy),
+    sandboxMode: text(cfg.sandbox_mode),
+    modelProvider: text(cfg.model_provider),
+    workspaceWrite: {
+      writableRoots: strArr(ww.writable_roots),
+      networkAccess: bool(ww.network_access) ?? false,
+      excludeTmpdirEnvVar: bool(ww.exclude_tmpdir_env_var) ?? false,
+      excludeSlashTmp: bool(ww.exclude_slash_tmp) ?? false,
+    },
+  };
+}
+
+/** `thread/start` policy for a mode (undefined: leave the user's config in charge). */
+export function startPolicy(mode: string | undefined): { approvalPolicy: AskForApproval; sandbox: SandboxMode } | undefined {
+  switch (mode) {
+    case MODE_ASK:
+      return { approvalPolicy: 'untrusted', sandbox: 'workspace-write' };
+    case MODE_AUTO:
+      return { approvalPolicy: 'on-request', sandbox: 'workspace-write' };
+    case MODE_FULL:
+      return { approvalPolicy: 'never', sandbox: 'danger-full-access' };
+    default:
+      return undefined;
+  }
+}
+
+/** `thread/settings/update` / `turn/start` policy overrides for a (non-plan) mode. */
+export function policyOverrides(mode: string, defaults: CodexDefaults): { approvalPolicy: AskForApproval; sandboxPolicy: SandboxPolicy } | undefined {
+  const workspace: SandboxPolicy = {
+    type: 'workspaceWrite',
+    writableRoots: defaults.workspaceWrite.writableRoots,
+    networkAccess: defaults.workspaceWrite.networkAccess,
+    excludeTmpdirEnvVar: defaults.workspaceWrite.excludeTmpdirEnvVar,
+    excludeSlashTmp: defaults.workspaceWrite.excludeSlashTmp,
+  };
+  switch (mode) {
+    case MODE_ASK:
+      return { approvalPolicy: 'untrusted', sandboxPolicy: workspace };
+    case MODE_AUTO:
+      return { approvalPolicy: 'on-request', sandboxPolicy: workspace };
+    case MODE_FULL:
+      return { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } };
+    default:
+      return undefined;
+  }
+}
+
+export function collaborationMode(kind: 'plan' | 'default', model: string, effort: string | undefined): CollaborationMode {
+  return { mode: kind, settings: { model, reasoning_effort: effort ?? null, developer_instructions: null } };
+}
+
+export function modeOptions(defaults: CodexDefaults, planSupported: boolean): ModeOption[] {
+  const def = defaults.mode && defaults.mode !== MODE_PLAN ? defaults.mode : MODE_AUTO;
+  const modes = BASE_MODES.map((m) => (m.id === def ? { ...m, isDefault: true } : { ...m }));
+  if (planSupported) modes.push({ ...PLAN_MODE });
+  return modes;
+}
+
+export interface ModelCatalog {
+  models: ModelOption[];
+  efforts: string[];
+  /** model slug → its supported efforts / default effort. */
+  byId: Map<string, { efforts: string[]; defaultEffort?: string }>;
+  defaultModel?: string;
+}
+
+const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+
+export function parseModels(res: unknown, defaults: CodexDefaults): ModelCatalog {
+  const data = isRecord(res) && Array.isArray(res.data) ? res.data : [];
+  const byId = new Map<string, { efforts: string[]; defaultEffort?: string }>();
+  const models: ModelOption[] = [];
+  const effortSet = new Set<string>();
+  let serverDefault: string | undefined;
+  for (const raw of data) {
+    if (!isRecord(raw)) continue;
+    const m = raw as Partial<Model> & Record<string, unknown>;
+    const slug = text(m.model) ?? text(m.id);
+    if (!slug) continue;
+    const efforts = Array.isArray(m.supportedReasoningEfforts)
+      ? m.supportedReasoningEfforts
+          .map((e) => (isRecord(e) ? str(e.reasoningEffort) : undefined))
+          .filter((e): e is string => !!e)
+      : [];
+    byId.set(slug, { efforts, defaultEffort: text(m.defaultReasoningEffort) });
+    if (m.hidden === true && slug !== defaults.model) continue;
+    for (const e of efforts) effortSet.add(e);
+    if (m.isDefault === true) serverDefault = slug;
+    const opt: ModelOption = { id: slug, label: text(m.displayName) ?? slug };
+    if (text(m.description)) opt.description = m.description;
+    models.push(opt);
+  }
+  const defaultModel = defaults.model ?? serverDefault;
+  if (defaults.model && !models.some((m) => m.id === defaults.model)) {
+    models.unshift({ id: defaults.model, label: defaults.model, description: 'From your Codex config' });
+  }
+  for (const m of models) if (m.id === defaultModel) m.isDefault = true;
+  const efforts = [...effortSet].sort((a, b) => {
+    const ia = EFFORT_ORDER.indexOf(a);
+    const ib = EFFORT_ORDER.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+  return { models, efforts, byId, defaultModel };
+}
+
+/** Whether `collaborationMode/list` offers plan mode. */
+export function planSupportedFrom(res: unknown): boolean {
+  const data = isRecord(res) && Array.isArray(res.data) ? res.data : [];
+  return data.some((m) => isRecord(m) && m.mode === 'plan');
+}

@@ -1,0 +1,290 @@
+package com.homycdev.baton.ui.screens.home
+
+import com.homycdev.baton.data.protocol.Agent
+import com.homycdev.baton.data.protocol.Approval
+import com.homycdev.baton.data.protocol.ApprovalKind
+import com.homycdev.baton.data.protocol.Control
+import com.homycdev.baton.data.protocol.Risk
+import com.homycdev.baton.data.protocol.Session
+import com.homycdev.baton.data.protocol.SessionCapabilities
+import com.homycdev.baton.data.protocol.SessionStatus
+import com.homycdev.baton.data.repo.ApprovalEntry
+import com.homycdev.baton.data.repo.LinkState
+import com.homycdev.baton.data.repo.MachineState
+import com.homycdev.baton.data.repo.PairedMachine
+import com.homycdev.baton.data.repo.SessionEntry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HomeModelTest {
+
+    private val now = 10L * 24 * 60 * 60 * 1000
+
+    private fun machine(id: String, name: String = id, link: LinkState = LinkState.Online, latency: Long? = null, lastSeen: Long? = null) =
+        MachineState(
+            machine = PairedMachine(
+                id = id,
+                name = name,
+                hosts = listOf("10.0.0.2"),
+                port = 7766,
+                fingerprint = "00",
+                token = "t",
+                deviceId = "d",
+                pairedAt = 0,
+            ),
+            link = link,
+            latencyMs = latency,
+            lastSeen = lastSeen,
+        )
+
+    private fun session(
+        id: String,
+        machineId: String = "m1",
+        status: SessionStatus = SessionStatus.Idle,
+        agent: Agent = Agent.Claude,
+        updatedAt: Long = now - 60_000,
+        control: Control = Control.Observed,
+        online: Boolean = true,
+        unread: Boolean = false,
+        caps: SessionCapabilities = SessionCapabilities(),
+        resume: String? = null,
+    ) = SessionEntry(
+        machineId = machineId,
+        machineName = machineId.uppercase(),
+        session = Session(
+            id = id,
+            agent = agent,
+            title = "Session $id",
+            status = status,
+            control = control,
+            updatedAt = updatedAt,
+            capabilities = caps,
+            resumeCommand = resume,
+        ),
+        online = online,
+        unread = unread,
+    )
+
+    private fun approval(
+        id: String,
+        sessionId: String,
+        kind: ApprovalKind = ApprovalKind.Command,
+        risk: Risk = Risk.Medium,
+        createdAt: Long = 0,
+        machineId: String = "m1",
+        agent: Agent = Agent.Claude,
+    ) = ApprovalEntry(
+        machineId = machineId,
+        machineName = machineId.uppercase(),
+        approval = Approval(id = id, sessionId = sessionId, kind = kind, risk = risk, createdAt = createdAt, agent = agent),
+        session = null,
+    )
+
+    @Test
+    fun approvalsSortPermissionKindsFirstThenRiskThenAge() {
+        val approvals = listOf(
+            approval("q", "s1", kind = ApprovalKind.Question, risk = Risk.High, createdAt = 0),
+            approval("cmdMedium", "s2", risk = Risk.Medium, createdAt = 2),
+            approval("cmdHigh", "s3", risk = Risk.High, createdAt = 3),
+            approval("edit", "s4", kind = ApprovalKind.Edit, risk = Risk.Medium, createdAt = 1),
+        )
+        val model = buildHomeModel(listOf(machine("m1")), emptyList(), approvals, now)
+        assertEquals(listOf("cmdHigh", "edit", "cmdMedium", "q"), model.approvals.map { it.approval.id })
+    }
+
+    @Test
+    fun waitingSessionsWithoutApprovalNeedInputAndLeaveTheirSection() {
+        val sessions = listOf(
+            session("withApproval", status = SessionStatus.Waiting),
+            session("waitingLong", status = SessionStatus.Waiting, updatedAt = now - 600_000),
+            session("waitingShort", status = SessionStatus.Waiting, updatedAt = now - 10_000),
+            session("idle"),
+        )
+        val model = buildHomeModel(
+            listOf(machine("m1")),
+            sessions,
+            listOf(approval("a1", "withApproval")),
+            now,
+        )
+        assertEquals(listOf("waitingLong", "waitingShort"), model.waiting.map { it.session.id })
+        assertEquals(listOf("idle"), model.sections.single().recent.map { it.session.id })
+        assertEquals(4, model.sections.single().total)
+        assertEquals(3, model.sections.single().needsYou)
+        assertEquals(3, model.needsYou)
+    }
+
+    @Test
+    fun unreadListsFailuresFirstAndSkipsActiveSessions() {
+        val sessions = listOf(
+            session("doneOld", unread = true, updatedAt = now - 500_000),
+            session("doneNew", unread = true, updatedAt = now - 5_000),
+            session("failed", status = SessionStatus.Error, unread = true, updatedAt = now - 900_000),
+            session("runningUnread", status = SessionStatus.Running, unread = true),
+            session("offlineUnread", machineId = "m2", unread = true, online = false),
+        )
+        val model = buildHomeModel(listOf(machine("m1"), machine("m2", link = LinkState.Offline)), sessions, emptyList(), now)
+        assertEquals(listOf("failed", "doneNew", "doneOld"), model.unread.map { it.session.id })
+        val m1 = model.sections.first { it.machine.id == "m1" }
+        assertEquals(listOf("runningUnread"), m1.recent.map { it.session.id })
+        val m2 = model.sections.first { it.machine.id == "m2" }
+        assertEquals(listOf("offlineUnread"), m2.recent.map { it.session.id })
+    }
+
+    @Test
+    fun machinesSortOnlineFirstThenByName() {
+        val machines = listOf(
+            machine("a", name = "Zeta", link = LinkState.Offline),
+            machine("b", name = "beta"),
+            machine("c", name = "Alpha"),
+            machine("d", name = "Gamma", link = LinkState.Connecting),
+            machine("e", name = "Delta", link = LinkState.Unauthorized),
+        )
+        val model = buildHomeModel(machines, emptyList(), emptyList(), now)
+        assertEquals(listOf("Alpha", "beta", "Gamma", "Delta", "Zeta"), model.sections.map { it.machine.displayName })
+        assertEquals(2, model.onlineMachines)
+        assertEquals(1, model.connectingMachines)
+        assertEquals(2, model.offlineMachines)
+    }
+
+    @Test
+    fun sectionsOrderByStatusAndHideOldHistory() {
+        val sessions = listOf(
+            session("history", status = SessionStatus.Ended, control = Control.History, updatedAt = now - HistoryWindowMs - 1),
+            session("recentHistory", status = SessionStatus.Ended, control = Control.History, updatedAt = now - 3_600_000),
+            session("idle", updatedAt = now - 30_000),
+            session("running", status = SessionStatus.Running, updatedAt = now - 120_000),
+        )
+        val section = buildHomeModel(listOf(machine("m1")), sessions, emptyList(), now).sections.single()
+        assertEquals(listOf("running", "idle", "recentHistory"), section.recent.map { it.session.id })
+        assertEquals(listOf("history"), section.older.map { it.session.id })
+        assertEquals(1, section.working)
+    }
+
+    @Test
+    fun filtersNarrowTheModel() {
+        val sessions = listOf(
+            session("claudeRunning", status = SessionStatus.Running),
+            session("codexIdle", agent = Agent.Codex),
+            session("codexWaiting", agent = Agent.Codex, status = SessionStatus.Waiting),
+        )
+        val model = buildHomeModel(listOf(machine("m1"), machine("m2")), sessions, emptyList(), now)
+
+        val needsYou = model.filtered(HomeFilter.NeedsYou)
+        assertTrue(needsYou.sections.isEmpty())
+        assertEquals(listOf("codexWaiting"), needsYou.waiting.map { it.session.id })
+
+        val working = model.filtered(HomeFilter.Working)
+        assertFalse(working.hasNeedsYou)
+        assertEquals(listOf("claudeRunning"), working.sections.single().recent.map { it.session.id })
+
+        val codex = model.filtered(HomeFilter.Codex)
+        assertEquals(listOf("codexWaiting"), codex.waiting.map { it.session.id })
+        assertEquals(listOf("codexIdle"), codex.sections.single().recent.map { it.session.id })
+
+        val claude = model.filtered(HomeFilter.Claude)
+        assertTrue(claude.waiting.isEmpty())
+        assertEquals("m1", claude.sections.single().machine.id)
+
+        assertEquals(2, model.filtered(HomeFilter.All).sections.size)
+    }
+
+    @Test
+    fun triageMapping() {
+        val approvals = listOf(
+            approval("perm", "needsApproval"),
+            approval("plan", "planned", kind = ApprovalKind.Plan),
+        )
+        assertEquals(Triage.NeedsApproval, triageOf(session("needsApproval", status = SessionStatus.Waiting), approvals))
+        assertEquals(Triage.NeedsInput, triageOf(session("planned", status = SessionStatus.Waiting), approvals))
+        assertEquals(Triage.NeedsInput, triageOf(session("waiting", status = SessionStatus.Waiting), approvals))
+        assertEquals(Triage.Failed, triageOf(session("failed", status = SessionStatus.Error, unread = true), approvals))
+        assertEquals(Triage.DoneUnread, triageOf(session("done", unread = true), approvals))
+        assertEquals(Triage.Running, triageOf(session("running", status = SessionStatus.Running), approvals))
+        assertEquals(Triage.Idle, triageOf(session("idle"), approvals))
+        assertEquals(Triage.Ended, triageOf(session("ended", status = SessionStatus.Ended), approvals))
+        assertEquals(Triage.Offline, triageOf(session("off", status = SessionStatus.Running, online = false), approvals))
+    }
+
+    @Test
+    fun viewOnlyMeansObservedWithoutNudge() {
+        assertTrue(session("a", control = Control.Observed).viewOnly)
+        assertFalse(session("b", control = Control.Observed, caps = SessionCapabilities(nudge = true)).viewOnly)
+        assertFalse(session("c", control = Control.Managed).viewOnly)
+    }
+
+    @Test
+    fun subtitleSummarisesTheFleet() {
+        assertEquals("No computers yet", homeSubtitle(HomeModel.Empty))
+        val busy = buildHomeModel(
+            listOf(machine("m1"), machine("m2", link = LinkState.Offline)),
+            listOf(session("r", status = SessionStatus.Running), session("w", status = SessionStatus.Waiting)),
+            emptyList(),
+            now,
+        )
+        assertEquals("1 working · 1 needs you · 1 offline", homeSubtitle(busy))
+        val quiet = buildHomeModel(listOf(machine("m1")), listOf(session("i")), emptyList(), now)
+        assertEquals("All quiet", homeSubtitle(quiet))
+        val offline = buildHomeModel(listOf(machine("m1", link = LinkState.Offline)), emptyList(), emptyList(), now)
+        assertEquals("Your computer is offline", homeSubtitle(offline))
+        val connecting = buildHomeModel(listOf(machine("m1", link = LinkState.Connecting)), emptyList(), emptyList(), now)
+        assertEquals("Connecting…", homeSubtitle(connecting))
+    }
+
+    @Test
+    fun prettyModelShortensClaudeIds() {
+        assertEquals("opus-4.5", prettyModel("claude-opus-4-5-20251101"))
+        assertEquals("sonnet-4.5", prettyModel("claude-sonnet-4-5"))
+        assertEquals("gpt-5-codex", prettyModel("gpt-5-codex"))
+        assertEquals(null, prettyModel(" "))
+    }
+
+    @Test
+    fun commandHeuristic() {
+        assertTrue(looksLikeCommand("npm test"))
+        assertTrue(looksLikeCommand("./gradlew :app:test"))
+        assertTrue(looksLikeCommand("NODE_ENV=test node index.js"))
+        assertTrue(looksLikeCommand("$ make"))
+        assertFalse(looksLikeCommand("Reading the auth middleware"))
+        assertFalse(looksLikeCommand(null))
+    }
+
+    @Test
+    fun quickActionsFollowCapabilities() {
+        val full = SessionCapabilities(interrupt = true, takeover = true, rename = true)
+        assertEquals(
+            listOf(SessionQuickAction.Open, SessionQuickAction.Interrupt, SessionQuickAction.TakeOver, SessionQuickAction.CopyResume, SessionQuickAction.Rename),
+            quickActionsFor(session("s", status = SessionStatus.Running, caps = full, resume = "claude --resume abc")),
+        )
+        // Offline: only what works without the computer.
+        assertEquals(
+            listOf(SessionQuickAction.Open, SessionQuickAction.CopyResume),
+            quickActionsFor(session("s", status = SessionStatus.Running, caps = full, resume = "claude --resume abc", online = false)),
+        )
+        // Already managed by Baton: no take over; idle: no interrupt.
+        assertEquals(
+            listOf(SessionQuickAction.Open, SessionQuickAction.Rename),
+            quickActionsFor(session("s", control = Control.Managed, caps = full)),
+        )
+    }
+
+    @Test
+    fun linkLabels() {
+        assertEquals("Online · 24 ms", linkLabel(machine("m", latency = 24), now))
+        assertEquals("Not paired anymore", linkLabel(machine("m", link = LinkState.Unauthorized), now))
+        assertTrue(linkLabel(machine("m", link = LinkState.Offline, lastSeen = now - 60_000), now).startsWith("Offline since "))
+        assertEquals("Offline", linkLabel(machine("m", link = LinkState.Offline), now))
+    }
+
+    @Test
+    fun plainPreviewStripsMarkdownButKeepsIdentifiers() {
+        assertEquals(
+            "Start with the sample task. It shows what the tool adds",
+            plainPreview("Start with the **sample task**. It shows what the tool adds"),
+        )
+        assertEquals("Run npm test in bridge", plainPreview("Run `npm test` in [bridge](https://x/y)"))
+        assertEquals("Fixed snake_case_name and *.kt globs", plainPreview("Fixed snake_case_name and *.kt globs"))
+        assertEquals("Plan done keep", plainPreview("## Plan\n- *done*\n- ~~keep~~"))
+    }
+}

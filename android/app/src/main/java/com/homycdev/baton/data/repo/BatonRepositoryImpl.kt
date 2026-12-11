@@ -1,0 +1,1330 @@
+package com.homycdev.baton.data.repo
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
+import com.homycdev.baton.data.net.ConnectionHost
+import com.homycdev.baton.data.net.ERROR_OFFLINE
+import com.homycdev.baton.data.net.EmptyParams
+import com.homycdev.baton.data.net.Fingerprints
+import com.homycdev.baton.data.net.HttpClients
+import com.homycdev.baton.data.net.MachineConnection
+import com.homycdev.baton.data.net.NearbyBridge
+import com.homycdev.baton.data.net.NetworkMonitor
+import com.homycdev.baton.data.net.NsdDiscovery
+import com.homycdev.baton.data.net.PairingClient
+import com.homycdev.baton.data.net.normalizeHost
+import com.homycdev.baton.data.net.probeCertificateFingerprint
+import com.homycdev.baton.data.protocol.Approval
+import com.homycdev.baton.data.protocol.ApprovalRequestedEvent
+import com.homycdev.baton.data.protocol.ApprovalResolvedEvent
+import com.homycdev.baton.data.protocol.ApprovalRespondParams
+import com.homycdev.baton.data.protocol.AwayMode
+import com.homycdev.baton.data.protocol.BatonJson
+import com.homycdev.baton.data.protocol.BridgeSettings
+import com.homycdev.baton.data.protocol.ClientInfo
+import com.homycdev.baton.data.protocol.ErrorCodes
+import com.homycdev.baton.data.protocol.Events
+import com.homycdev.baton.data.protocol.FsListParams
+import com.homycdev.baton.data.protocol.FsListResult
+import com.homycdev.baton.data.protocol.HelloResult
+import com.homycdev.baton.data.protocol.HistoryParams
+import com.homycdev.baton.data.protocol.HistoryResult
+import com.homycdev.baton.data.protocol.ItemDeltaEvent
+import com.homycdev.baton.data.protocol.ItemEvent
+import com.homycdev.baton.data.protocol.ItemKind
+import com.homycdev.baton.data.protocol.MachineInfo
+import com.homycdev.baton.data.protocol.MachineResult
+import com.homycdev.baton.data.protocol.MachineUpdatedEvent
+import com.homycdev.baton.data.protocol.Methods
+import com.homycdev.baton.data.protocol.Notice
+import com.homycdev.baton.data.protocol.PairDevice
+import com.homycdev.baton.data.protocol.PairResponse
+import com.homycdev.baton.data.protocol.PairingLink
+import com.homycdev.baton.data.protocol.Project
+import com.homycdev.baton.data.protocol.ProjectsResult
+import com.homycdev.baton.data.protocol.RenameParams
+import com.homycdev.baton.data.protocol.SendParams
+import com.homycdev.baton.data.protocol.Session
+import com.homycdev.baton.data.protocol.SessionIdParams
+import com.homycdev.baton.data.protocol.SessionRemovedEvent
+import com.homycdev.baton.data.protocol.SessionResult
+import com.homycdev.baton.data.protocol.SessionUpdatedEvent
+import com.homycdev.baton.data.protocol.SessionsResult
+import com.homycdev.baton.data.protocol.SetModeParams
+import com.homycdev.baton.data.protocol.SetModelParams
+import com.homycdev.baton.data.protocol.SettingsResult
+import com.homycdev.baton.data.protocol.SettingsUpdateParams
+import com.homycdev.baton.data.protocol.SettingsUpdatedEvent
+import com.homycdev.baton.data.protocol.StartParams
+import com.homycdev.baton.data.protocol.SubscribeParams
+import com.homycdev.baton.data.protocol.SubscribeResult
+import com.homycdev.baton.data.protocol.TranscriptItem
+import com.homycdev.baton.data.store.MachineCacheStore
+import com.homycdev.baton.data.store.MachineSnapshot
+import com.homycdev.baton.data.store.PairedMachineStore
+import com.homycdev.baton.system.ForegroundState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+
+/**
+ * The real [BatonRepository]: one [MachineConnection] per paired computer, aggregated into the
+ * flows the UI observes.
+ *
+ * Threading: all mutable state is confined to [serial] (a single-threaded view of
+ * Dispatchers.Default). Frames are decoded on OkHttp threads and handed over in order; each batch
+ * of frames ends with one [publish] (coalesced StateFlow updates, then one-shot events).
+ */
+internal class BatonRepositoryImpl(
+    context: Context,
+    parentScope: CoroutineScope,
+    startSuspended: Boolean = false,
+    private val isWatching: (machineId: String, sessionId: String) -> Boolean = ForegroundState::isWatching,
+) : BatonRepository, ConnectionHost {
+
+    private val appContext = context.applicationContext
+    private val serial: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1)
+    private val scope = CoroutineScope(
+        SupervisorJob(parentScope.coroutineContext[Job]) + serial +
+            CoroutineExceptionHandler { _, e -> Log.e(TAG, "Unexpected repository error", e) },
+    )
+
+    private val store = PairedMachineStore(appContext)
+    private val cache = MachineCacheStore(appContext)
+    private val clients by lazy { HttpClients() }
+    private val pairing by lazy { PairingClient(clients) }
+    private val device = DeviceIdentity(appContext)
+    private val network = NetworkMonitor(appContext) { switched -> scope.launch { onNetworkChange(switched) } }
+    private val nsd = NsdDiscovery(appContext, scope) { bridge -> scope.launch { onNearby(bridge) } }
+
+    // ---- state confined to [serial]
+    private val runtimes = LinkedHashMap<String, MachineRuntime>()
+    private val unread = UnreadTracker()
+    private val transcripts = HashMap<String, TranscriptHolder>()
+    private val recentTranscripts = object : LinkedHashMap<String, CachedTranscript>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTranscript>?): Boolean =
+            size > MAX_CACHED_TRANSCRIPTS
+    }
+    private val resolvedApprovals = object : LinkedHashMap<String, Unit>(64, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?): Boolean = size > 512
+    }
+    private val pendingEvents = ArrayList<RepoEvent>()
+
+    /** Machine-level fields changed (latency, info, settings): rebuild [machines] only. */
+    private var machinesDirty = false
+
+    /** Something sessions/approvals depend on changed (link state, machine names, set of machines). */
+    private var linksDirty = false
+    private var sessionsDirty = false
+    private var approvalsDirty = false
+    private var requestedActive = true
+    private var suspended = startSuspended
+    private var loadedFromDisk = false
+    private var appliedWants = false
+    private var nsdStopJob: Job? = null
+
+    private val _machines = MutableStateFlow<List<MachineState>>(emptyList())
+    private val _sessions = MutableStateFlow<List<SessionEntry>>(emptyList())
+    private val sessionIndex = MutableStateFlow<Map<String, SessionEntry>>(emptyMap())
+    private val _approvals = MutableStateFlow<List<ApprovalEntry>>(emptyList())
+    private val _inbox = MutableStateFlow<List<InboxEntry>>(emptyList())
+    private val _events = MutableSharedFlow<RepoEvent>(
+        extraBufferCapacity = 256,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    private val _loaded = MutableStateFlow(false)
+
+    /** Paired computers and cached state are loaded (the splash screen waits for it). */
+    val loaded: StateFlow<Boolean> = _loaded
+
+    override val machines: StateFlow<List<MachineState>> = _machines
+    override val sessions: StateFlow<List<SessionEntry>> = _sessions
+    override val approvals: StateFlow<List<ApprovalEntry>> = _approvals
+    override val inbox: StateFlow<List<InboxEntry>> = _inbox
+    override val events: SharedFlow<RepoEvent> = _events
+
+    override val networkAvailable: StateFlow<Boolean> get() = network.available
+
+    init {
+        scope.launch { loadInitial() }
+    }
+
+    // ==================================================================================== startup
+
+    private suspend fun loadInitial() {
+        network.start()
+        val stored = try {
+            store.load()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.e(TAG, "Couldn't load paired computers", e)
+            emptyList()
+        }
+        for (loadedMachine in stored) {
+            val runtime = MachineRuntime(loadedMachine.machine, loadedMachine.nameCustom)
+            runtimes[runtime.id] = runtime
+            cache.load(runtime.id)?.let { restoreSnapshot(runtime, it) }
+        }
+        loadedFromDisk = true
+        machinesDirty = true
+        linksDirty = true
+        applyActivity()
+        publish()
+        _loaded.value = true
+    }
+
+    private fun restoreSnapshot(rt: MachineRuntime, snapshot: MachineSnapshot) {
+        rt.info = snapshot.info
+        rt.settings = snapshot.settings
+        rt.lastSeen = snapshot.lastSeen
+        rt.activeHost = snapshot.activeHost
+        snapshot.sessions.forEach { rt.sessions[it.id] = it }
+        rt.sessionsFromCache = snapshot.sessions.isNotEmpty()
+        rt.cacheSavedAt = snapshot.savedAt
+        unread.restore(rt.id, snapshot.unread.filter { rt.sessions.containsKey(it) })
+        rt.announced.addAll(snapshot.announcedApprovals)
+    }
+
+    // ==================================================================================== activity
+
+    override fun setActive(active: Boolean) {
+        scope.launch {
+            requestedActive = active
+            applyActivity()
+            publish()
+        }
+    }
+
+    /** Demo mode: close everything without forgetting the requested activity. */
+    fun setSuspended(value: Boolean) {
+        scope.launch {
+            suspended = value
+            applyActivity()
+            publish()
+        }
+    }
+
+    private val wantsConnections: Boolean get() = loadedFromDisk && requestedActive && !suspended
+
+    private fun applyActivity() {
+        val wants = wantsConnections
+        for (rt in runtimes.values) rt.connection.setRepoWants(wants)
+        updateNsd()
+        // Going quiet (background / demo): persist the latest state now, the process may be killed.
+        if (appliedWants && !wants) runtimes.values.forEach { saveCacheSoon(it, immediately = true) }
+        appliedWants = wants
+    }
+
+    private fun updateNsd() {
+        val wanted = wantsConnections && runtimes.values.any {
+            !it.connection.isReady && it.connection.publicState != LinkState.Unauthorized
+        }
+        if (wanted) {
+            nsdStopJob?.cancel()
+            nsdStopJob = null
+            nsd.setEnabled(true)
+        } else if (nsdStopJob == null) {
+            nsdStopJob = scope.launch {
+                delay(NSD_LINGER_MS)
+                nsdStopJob = null
+                nsd.setEnabled(false)
+            }
+        }
+    }
+
+    private fun onNetworkChange(switched: Boolean) {
+        for (rt in runtimes.values) {
+            if (switched) rt.connection.restartLink() else rt.connection.kick(reset = true)
+        }
+    }
+
+    private fun onNearby(bridge: NearbyBridge) {
+        val rt = runtimes[bridge.machineId] ?: return
+        if (bridge.fingerprintPrefix.isNotEmpty() && !rt.paired.fingerprint.startsWith(bridge.fingerprintPrefix)) return
+        if (!rt.connection.isReady) rt.connection.kick(reset = true)
+    }
+
+    override fun reconnectAll() {
+        scope.launch {
+            for (rt in runtimes.values) {
+                if (rt.connection.isReady) resyncSessions(rt) else rt.connection.retryNow()
+            }
+            updateNsd()
+            publish()
+        }
+    }
+
+    // ==================================================================================== ConnectionHost
+
+    override fun clientInfo(): ClientInfo = ClientInfo(
+        name = "Baton for Android",
+        version = device.appVersion,
+        platform = "android",
+        device = device.deviceName,
+    )
+
+    override fun candidateHosts(machine: PairedMachine): List<String> {
+        val learned = nsd.addressesFor(machine.id, machine.fingerprint)
+        return (listOfNotNull(machine.lastHost) + machine.hosts + learned)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+    }
+
+    override fun onPublicState(machineId: String, from: LinkState, to: LinkState, error: String?, silent: Boolean) {
+        val rt = runtimes[machineId] ?: return
+        val now = System.currentTimeMillis()
+        if (to == LinkState.Online || from == LinkState.Online) rt.lastSeen = now
+        if (from == LinkState.Online && to != LinkState.Online) {
+            rt.latencyMs = null
+            saveCacheSoon(rt)
+        }
+        machinesDirty = true
+        if (from != to) {
+            linksDirty = true
+            if (!silent) pendingEvents += RepoEvent.LinkChanged(machineId, rt.paired.name, from, to)
+        }
+        if (to != LinkState.Online) holdersOf(machineId).forEach { applyOfflineState(it, rt) }
+        updateNsd()
+        publish()
+    }
+
+    override fun onHello(machineId: String, host: String, hello: HelloResult) {
+        val rt = runtimes[machineId] ?: return
+        rt.helloInProgress = true
+        try {
+            rt.info = hello.machine
+            rt.settings = hello.settings
+            rt.activeHost = host
+            rt.lastSeen = System.currentTimeMillis()
+            followMachineInfo(rt, hello.machine, workingHost = host)
+            replaceSessions(rt, hello.sessions)
+            replaceApprovals(rt, hello.approvals)
+            rt.hadLiveSnapshot = true
+            rt.sessionsFromCache = false
+            machinesDirty = true
+            saveCacheSoon(rt)
+        } finally {
+            rt.helloInProgress = false
+        }
+    }
+
+    override fun onLinkReady(machineId: String) {
+        for (holder in holdersOf(machineId)) {
+            holder.subscribing = false
+            holder.buffered = null
+            holder.subscribedGeneration = -1
+            ensureSubscribed(holder)
+        }
+        updateNsd()
+    }
+
+    override fun onLinkClosed(machineId: String) {
+        val rt = runtimes[machineId] ?: return
+        for (holder in holdersOf(machineId)) {
+            holder.subscribing = false
+            holder.buffered = null
+            holder.subscribedGeneration = -1
+            applyOfflineState(holder, rt)
+        }
+    }
+
+    /**
+     * Events were skipped (never expected: `seq` is per connection). Sessions, approvals and open
+     * transcripts may all be stale, and only `hello` returns approvals: reconnect for a fresh
+     * snapshot (hidden by the link's grace period).
+     */
+    override fun onSeqGap(machineId: String) {
+        val rt = runtimes[machineId] ?: return
+        Log.w(TAG, "Missed events from ${rt.paired.name}; reconnecting for a fresh snapshot")
+        rt.connection.restartLink()
+    }
+
+    override fun onLatency(machineId: String, latencyMs: Long) {
+        val rt = runtimes[machineId] ?: return
+        rt.latencyMs = latencyMs
+        rt.lastSeen = System.currentTimeMillis()
+        machinesDirty = true
+    }
+
+    override fun afterBatch() = publish()
+
+    override fun onEvent(machineId: String, name: String, payload: Any) {
+        val rt = runtimes[machineId] ?: return
+        when (payload) {
+            is SessionUpdatedEvent -> upsertSession(rt, payload.session, inStreamOrder = true)
+            is SessionRemovedEvent -> removeSession(rt, payload.sessionId)
+            is ItemEvent -> onItemEvent(rt, name, payload.sessionId, payload)
+            is ItemDeltaEvent -> onItemEvent(rt, name, payload.sessionId, payload)
+            is ApprovalRequestedEvent -> addApproval(rt, payload.approval)
+            is ApprovalResolvedEvent -> resolveApproval(rt, payload.approvalId, payload.decision, payload.resolvedBy)
+            is Notice -> addNotice(rt, payload)
+            is SettingsUpdatedEvent -> {
+                rt.settings = payload.settings
+                machinesDirty = true
+                saveCacheSoon(rt)
+            }
+            is MachineUpdatedEvent -> {
+                rt.info = payload.machine
+                followMachineInfo(rt, payload.machine, workingHost = null)
+                machinesDirty = true
+                saveCacheSoon(rt)
+            }
+        }
+    }
+
+    // ==================================================================================== sessions
+
+    private fun replaceSessions(rt: MachineRuntime, list: List<Session>) {
+        val emitEvents = rt.hadLiveSnapshot
+        val compareWithCache = rt.sessionsFromCache &&
+            System.currentTimeMillis() - rt.cacheSavedAt < CACHE_STATUS_MAX_AGE_MS
+        val previous = HashMap(rt.sessions)
+        rt.sessions.clear()
+        for (session in list) {
+            rt.sessions[session.id] = session
+            if (emitEvents || compareWithCache) trackStatus(rt, previous[session.id], session, emitEvents)
+        }
+        for (id in previous.keys) if (!rt.sessions.containsKey(id)) unread.forget(key(rt.id, id))
+        sessionsDirty = true
+        approvalsDirty = true
+    }
+
+    /** [inStreamOrder]: from the event stream (always newest); else a reply that may be older. */
+    private fun upsertSession(rt: MachineRuntime, session: Session, inStreamOrder: Boolean) {
+        val previous = rt.sessions[session.id]
+        if (!inStreamOrder && previous != null && previous.updatedAt > session.updatedAt) return
+        rt.sessions[session.id] = session
+        trackStatus(rt, previous, session, emitEvent = true)
+        sessionsDirty = true
+        approvalsDirty = true
+        saveCacheSoon(rt)
+    }
+
+    private fun patchSession(rt: MachineRuntime, sessionId: String, transform: (Session) -> Session) {
+        val current = rt.sessions[sessionId] ?: return
+        val patched = transform(current)
+        if (patched == current) return
+        rt.sessions[sessionId] = patched
+        sessionsDirty = true
+        approvalsDirty = true
+    }
+
+    private fun removeSession(rt: MachineRuntime, sessionId: String) {
+        rt.sessions.remove(sessionId) ?: return
+        unread.forget(key(rt.id, sessionId))
+        sessionsDirty = true
+        approvalsDirty = true
+        transcripts[key(rt.id, sessionId)]?.let { holder ->
+            holder.loading = false
+            holder.error = "This session was removed on ${rt.paired.name}."
+            holder.dirty = true
+        }
+        saveCacheSoon(rt)
+    }
+
+    private fun trackStatus(rt: MachineRuntime, previous: Session?, current: Session, emitEvent: Boolean) {
+        val k = key(rt.id, current.id)
+        if (unread.onStatus(k, previous?.status, current.status, isWatching(rt.id, current.id))) {
+            sessionsDirty = true
+        }
+        if (emitEvent && (previous == null || previous.status != current.status)) {
+            pendingEvents += RepoEvent.SessionStatusChanged(entryOf(rt, current), previous)
+        }
+    }
+
+    private fun resyncSessions(rt: MachineRuntime) {
+        rt.connection.callIfReady(
+            Methods.SESSIONS_LIST,
+            EmptyParams,
+            SessionsResult.serializer(),
+            MachineConnection.DEFAULT_TIMEOUT_MS,
+            onResult = { result ->
+                replaceSessions(rt, result.sessions)
+                saveCacheSoon(rt)
+            },
+            onError = { e -> Log.w(TAG, "Resync of ${rt.paired.name} failed: ${e.message}") },
+        )
+    }
+
+    private fun entryOf(rt: MachineRuntime, session: Session) = SessionEntry(
+        machineId = rt.id,
+        machineName = rt.paired.name,
+        session = session,
+        online = rt.helloInProgress || rt.connection.publicState == LinkState.Online,
+        unread = unread.isUnread(key(rt.id, session.id)),
+    )
+
+    // ==================================================================================== approvals
+
+    private fun replaceApprovals(rt: MachineRuntime, list: List<Approval>) {
+        val previous = LinkedHashMap(rt.approvals)
+        rt.approvals.clear()
+        for (approval in list.sortedBy { it.createdAt }) rt.approvals[approval.id] = approval
+        for (approval in rt.approvals.values) {
+            if (!previous.containsKey(approval.id) && rt.announced.add(approval.id)) {
+                pendingEvents += RepoEvent.ApprovalRequested(approvalEntryOf(rt, approval))
+            }
+        }
+        // Resolved while we were disconnected: let notifications clear.
+        for (id in previous.keys) if (!rt.approvals.containsKey(id)) emitResolved(rt, id, CANCELLED, CANCELLED)
+        rt.announced.retainAll(rt.approvals.keys)
+        approvalsDirty = true
+    }
+
+    private fun addApproval(rt: MachineRuntime, approval: Approval) {
+        val isNew = !rt.approvals.containsKey(approval.id)
+        rt.approvals[approval.id] = approval
+        approvalsDirty = true
+        if (isNew && rt.announced.add(approval.id)) {
+            pendingEvents += RepoEvent.ApprovalRequested(approvalEntryOf(rt, approval))
+        }
+    }
+
+    private fun resolveApproval(rt: MachineRuntime, approvalId: String, decision: String, resolvedBy: String) {
+        if (rt.approvals.remove(approvalId) != null) approvalsDirty = true
+        rt.announced.remove(approvalId)
+        emitResolved(rt, approvalId, decision, resolvedBy)
+    }
+
+    /** At most one ApprovalResolved per approval (the event and our own reply can both report it). */
+    private fun emitResolved(rt: MachineRuntime, approvalId: String, decision: String, resolvedBy: String) {
+        val k = key(rt.id, approvalId)
+        if (resolvedApprovals.containsKey(k)) return
+        resolvedApprovals[k] = Unit
+        pendingEvents += RepoEvent.ApprovalResolved(rt.id, approvalId, decision, resolvedBy)
+    }
+
+    private fun approvalEntryOf(rt: MachineRuntime, approval: Approval) =
+        ApprovalEntry(rt.id, rt.paired.name, approval, rt.sessions[approval.sessionId])
+
+    // ==================================================================================== inbox
+
+    private fun addNotice(rt: MachineRuntime, notice: Notice) {
+        val list = _inbox.value
+        if (list.any { it.machineId == rt.id && it.notice.id == notice.id }) return
+        val entry = InboxEntry(rt.id, rt.paired.name, notice, read = false)
+        val at = list.indexOfFirst { it.notice.ts < notice.ts }.let { if (it < 0) list.size else it }
+        val updated = ArrayList<InboxEntry>(list.size + 1)
+        updated.addAll(list.subList(0, at))
+        updated.add(entry)
+        updated.addAll(list.subList(at, list.size))
+        _inbox.value = if (updated.size > MAX_INBOX) updated.subList(0, MAX_INBOX).toList() else updated
+        pendingEvents += RepoEvent.NoticeReceived(rt.id, rt.paired.name, notice)
+    }
+
+    override fun markInboxRead() {
+        scope.launch {
+            val list = _inbox.value
+            if (list.any { !it.read }) _inbox.value = list.map { if (it.read) it else it.copy(read = true) }
+        }
+    }
+
+    override fun markSeen(machineId: String, sessionId: String) {
+        scope.launch {
+            if (unread.markSeen(key(machineId, sessionId))) {
+                sessionsDirty = true
+                runtimes[machineId]?.let { saveCacheSoon(it) }
+                publish()
+            }
+        }
+    }
+
+    // ==================================================================================== machine info
+
+    /** Keep the stored pairing in sync with what the bridge reports (name unless renamed, OS, good host). */
+    private fun followMachineInfo(rt: MachineRuntime, info: MachineInfo, workingHost: String?) {
+        var updated = rt.paired
+        if (workingHost != null && updated.lastHost != workingHost) updated = updated.copy(lastHost = workingHost)
+        if (updated.os != info.os) updated = updated.copy(os = info.os)
+        if (!rt.nameCustom && info.name.isNotBlank() && updated.name != info.name) updated = updated.copy(name = info.name)
+        if (updated == rt.paired) return
+        val renamed = updated.name != rt.paired.name
+        rt.paired = updated
+        rt.connection.update(updated)
+        machinesDirty = true
+        if (renamed) linksDirty = true
+        val snapshot = updated
+        val custom = rt.nameCustom
+        scope.launch {
+            try {
+                store.update(snapshot.id) {
+                    it.copy(name = snapshot.name, nameCustom = custom, lastHost = snapshot.lastHost, os = snapshot.os)
+                }
+            } catch (e: BatonException) {
+                Log.w(TAG, "Couldn't persist ${snapshot.name}: ${e.message}")
+            }
+        }
+    }
+
+    // ==================================================================================== publish
+
+    private fun publish() {
+        val structural = linksDirty
+        if (machinesDirty || structural) {
+            _machines.value = runtimes.values.map { it.toState() }
+        }
+        if (sessionsDirty || structural) {
+            val list = ArrayList<SessionEntry>()
+            for (rt in runtimes.values) {
+                val online = rt.connection.publicState == LinkState.Online
+                for (session in rt.sessions.values) {
+                    list += SessionEntry(rt.id, rt.paired.name, session, online, unread.isUnread(key(rt.id, session.id)))
+                }
+            }
+            list.sortWith(SESSION_ORDER)
+            _sessions.value = list
+            sessionIndex.value = list.associateBy { it.key }
+        }
+        if (approvalsDirty || sessionsDirty || structural) {
+            val list = ArrayList<ApprovalEntry>()
+            for (rt in runtimes.values) {
+                if (rt.connection.publicState != LinkState.Online) continue
+                for (approval in rt.approvals.values) list += approvalEntryOf(rt, approval)
+            }
+            list.sortWith(APPROVAL_ORDER)
+            _approvals.value = list
+        }
+        machinesDirty = false
+        linksDirty = false
+        sessionsDirty = false
+        approvalsDirty = false
+        flushTranscripts()
+        if (pendingEvents.isNotEmpty()) {
+            val events = pendingEvents.toList()
+            pendingEvents.clear()
+            events.forEach { _events.tryEmit(it) }
+        }
+    }
+
+    override fun session(machineId: String, sessionId: String): Flow<SessionEntry?> {
+        val k = key(machineId, sessionId)
+        return sessionIndex.map { it[k] }.distinctUntilChanged()
+    }
+
+    // ==================================================================================== transcripts
+
+    override fun transcript(machineId: String, sessionId: String): Flow<TranscriptState> = flow {
+        val holder = withContext(serial) { acquire(machineId, sessionId) }
+        try {
+            emitAll(holder.state)
+        } finally {
+            withContext(NonCancellable + serial) { release(holder) }
+        }
+    }
+
+    private fun acquire(machineId: String, sessionId: String): TranscriptHolder {
+        val k = key(machineId, sessionId)
+        val holder = transcripts.getOrPut(k) {
+            TranscriptHolder(machineId, sessionId).also { fresh ->
+                recentTranscripts.remove(k)?.let { cached ->
+                    fresh.buffer.replaceAll(cached.items, cached.cursor)
+                }
+            }
+        }
+        holder.refs++
+        holder.releaseJob?.cancel()
+        holder.releaseJob = null
+        ensureSubscribed(holder)
+        publishHolder(holder, force = true)
+        return holder
+    }
+
+    private fun release(holder: TranscriptHolder) {
+        holder.refs = (holder.refs - 1).coerceAtLeast(0)
+        if (holder.refs > 0) return
+        holder.releaseJob?.cancel()
+        holder.releaseJob = scope.launch {
+            delay(RELEASE_GRACE_MS)
+            holder.releaseJob = null
+            if (holder.refs == 0) teardownHolder(holder)
+        }
+    }
+
+    private fun teardownHolder(holder: TranscriptHolder) {
+        if (transcripts[holder.key] === holder) transcripts.remove(holder.key)
+        holder.publishJob?.cancel()
+        holder.publishJob = null
+        holder.retryJob?.cancel()
+        holder.retryJob = null
+        val rt = runtimes[holder.machineId]
+        if (rt != null && holder.subscribedGeneration == rt.connection.generation) {
+            rt.connection.callIfReady(
+                Methods.SESSION_UNSUBSCRIBE,
+                encode(SessionIdParams(holder.sessionId)),
+                JsonElement.serializer(),
+                MachineConnection.DEFAULT_TIMEOUT_MS,
+                onResult = {},
+                onError = {},
+            )
+        }
+        if (rt != null && !holder.buffer.isEmpty()) {
+            recentTranscripts[holder.key] = CachedTranscript(holder.buffer.snapshot(), holder.buffer.olderCursor)
+        }
+    }
+
+    private fun holdersOf(machineId: String): List<TranscriptHolder> =
+        transcripts.values.filter { it.machineId == machineId }
+
+    private fun ensureSubscribed(holder: TranscriptHolder) {
+        if (holder.subscribing) return
+        val rt = runtimes[holder.machineId]
+        if (rt == null) {
+            holder.loading = false
+            holder.error = "This computer isn't paired anymore."
+            holder.dirty = true
+            return
+        }
+        val connection = rt.connection
+        if (!connection.isReady) {
+            applyOfflineState(holder, rt)
+            return
+        }
+        if (holder.subscribedGeneration == connection.generation) return
+        val generation = connection.generation
+        holder.subscribing = true
+        holder.buffered = ArrayList()
+        holder.subscribedGeneration = generation
+        if (holder.buffer.isEmpty()) {
+            holder.loading = true
+            holder.error = null
+        }
+        holder.dirty = true
+        connection.callIfReady(
+            Methods.SESSION_SUBSCRIBE,
+            encode(SubscribeParams(holder.sessionId, TAIL_LIMIT)),
+            SubscribeResult.serializer(),
+            SUBSCRIBE_TIMEOUT_MS,
+            onResult = { result -> onSubscribed(holder, rt, generation, result) },
+            onError = { e -> onSubscribeFailed(holder, rt, generation, e) },
+        )
+    }
+
+    private fun onSubscribed(holder: TranscriptHolder, rt: MachineRuntime, generation: Int, result: SubscribeResult) {
+        if (transcripts[holder.key] !== holder || holder.subscribedGeneration != generation) return
+        holder.buffer.mergeReload(result.items, result.cursor)
+        // Item events that raced the snapshot (the bridge subscribes before loading): upsert by id.
+        holder.buffered?.forEach { (name, payload) -> applyItemEvent(holder, name, payload, tick = false) }
+        holder.buffered = null
+        holder.subscribing = false
+        holder.loading = false
+        holder.error = null
+        holder.dirty = true
+        upsertSession(rt, result.session, inStreamOrder = true)
+    }
+
+    private fun onSubscribeFailed(holder: TranscriptHolder, rt: MachineRuntime, generation: Int, error: BatonException) {
+        if (transcripts[holder.key] !== holder || holder.subscribedGeneration != generation) return
+        holder.subscribing = false
+        holder.buffered = null
+        holder.subscribedGeneration = -1
+        when (error.code) {
+            ERROR_OFFLINE -> applyOfflineState(holder, rt)
+            ErrorCodes.TIMEOUT -> {
+                applyOfflineState(holder, rt)
+                holder.retryJob?.cancel()
+                holder.retryJob = scope.launch {
+                    delay(SUBSCRIBE_RETRY_MS)
+                    holder.retryJob = null
+                    if (transcripts[holder.key] === holder) {
+                        ensureSubscribed(holder)
+                        publish()
+                    }
+                }
+            }
+            else -> {
+                holder.loading = false
+                if (holder.buffer.isEmpty()) holder.error = error.message ?: "Couldn't load this session."
+            }
+        }
+        holder.dirty = true
+    }
+
+    private fun applyOfflineState(holder: TranscriptHolder, rt: MachineRuntime) {
+        when (rt.connection.publicState) {
+            LinkState.Connecting, LinkState.Online -> if (holder.buffer.isEmpty()) {
+                holder.loading = true
+                holder.error = null
+            }
+            else -> {
+                holder.loading = false
+                if (holder.buffer.isEmpty()) {
+                    holder.error = rt.connection.publicError ?: "${rt.paired.name} is offline."
+                }
+            }
+        }
+        holder.dirty = true
+    }
+
+    private fun onItemEvent(rt: MachineRuntime, name: String, sessionId: String, payload: Any) {
+        val holder = transcripts[key(rt.id, sessionId)] ?: return
+        if (holder.subscribing) {
+            holder.buffered?.add(name to payload)
+            return
+        }
+        if (holder.subscribedGeneration != rt.connection.generation) return
+        applyItemEvent(holder, name, payload, tick = true)
+    }
+
+    private fun applyItemEvent(holder: TranscriptHolder, name: String, payload: Any, tick: Boolean) {
+        when (payload) {
+            is ItemEvent -> holder.buffer.upsert(payload.item, isNew = name == Events.ITEM_ADDED)
+            is ItemDeltaEvent -> {
+                val result = holder.buffer.appendDelta(payload.itemId, payload.field, payload.text, System.currentTimeMillis())
+                if (tick && result != TranscriptBuffer.DeltaResult.Ignored && payload.field == TranscriptBuffer.FIELD_TEXT) {
+                    val kind = holder.buffer.kindOf(payload.itemId)
+                    if (kind == ItemKind.Assistant || kind == ItemKind.Reasoning) streamingTick(holder)
+                }
+            }
+        }
+        holder.dirty = true
+    }
+
+    private fun streamingTick(holder: TranscriptHolder) {
+        if (holder.refs == 0) return
+        val now = System.nanoTime()
+        if (now - holder.lastTickNs < TICK_INTERVAL_NS) return
+        holder.lastTickNs = now
+        pendingEvents += RepoEvent.StreamingTick(holder.machineId, holder.sessionId)
+    }
+
+    private fun flushTranscripts() {
+        for (holder in transcripts.values) if (holder.dirty) publishHolder(holder, force = false)
+    }
+
+    /** Snapshots at most every ~33 ms per transcript (≈ 30 per second while streaming). */
+    private fun publishHolder(holder: TranscriptHolder, force: Boolean) {
+        val now = System.nanoTime()
+        val elapsed = now - holder.lastPublishNs
+        if (force || elapsed >= TRANSCRIPT_FRAME_NS) {
+            holder.publishJob?.cancel()
+            holder.publishJob = null
+            holder.state.value = TranscriptState(
+                loading = holder.loading,
+                items = holder.buffer.snapshot(),
+                hasMore = holder.buffer.olderCursor != null,
+                loadingMore = holder.loadingMore,
+                error = holder.error,
+            )
+            holder.dirty = false
+            holder.lastPublishNs = now
+        } else if (holder.publishJob == null) {
+            holder.publishJob = scope.launch {
+                delay((TRANSCRIPT_FRAME_NS - elapsed) / 1_000_000L + 1)
+                holder.publishJob = null
+                if (holder.dirty) publishHolder(holder, force = true)
+            }
+        }
+    }
+
+    override suspend fun loadOlder(machineId: String, sessionId: String) {
+        val done = CompletableDeferred<Unit>()
+        withContext(serial) {
+            val holder = transcripts[key(machineId, sessionId)]
+            val rt = runtimes[machineId]
+            val cursor = holder?.buffer?.olderCursor
+            if (holder == null || rt == null || cursor == null || holder.loadingMore || holder.subscribing) {
+                done.complete(Unit)
+                return@withContext
+            }
+            holder.loadingMore = true
+            holder.dirty = true
+            publish()
+            val sent = rt.connection.callIfReady(
+                Methods.SESSION_HISTORY,
+                encode(HistoryParams(sessionId, cursor, HISTORY_PAGE)),
+                HistoryResult.serializer(),
+                MachineConnection.DEFAULT_TIMEOUT_MS,
+                onResult = { result ->
+                    // Ignore a page for a cursor that a reload has replaced meanwhile.
+                    if (holder.buffer.olderCursor == cursor) holder.buffer.prependOlder(result.items, result.cursor)
+                    holder.loadingMore = false
+                    holder.dirty = true
+                    done.complete(Unit)
+                },
+                onError = { e ->
+                    Log.w(TAG, "Loading older items failed: ${e.message}")
+                    holder.loadingMore = false
+                    holder.dirty = true
+                    done.complete(Unit)
+                },
+            )
+            if (!sent) {
+                holder.loadingMore = false
+                holder.dirty = true
+                publish()
+                done.complete(Unit)
+            }
+        }
+        done.await()
+    }
+
+    // ==================================================================================== commands
+
+    override suspend fun send(machineId: String, sessionId: String, text: String): Result<Unit> =
+        withMachine(machineId) { rt ->
+            rt.connection.call(Methods.SESSION_SEND, encode(SendParams(sessionId, text)), JsonElement.serializer())
+        }
+
+    override suspend fun interrupt(machineId: String, sessionId: String): Result<Unit> =
+        withMachine(machineId) { rt ->
+            rt.connection.call(Methods.SESSION_INTERRUPT, encode(SessionIdParams(sessionId)), JsonElement.serializer())
+        }
+
+    override suspend fun startSession(machineId: String, params: StartParams): Result<Session> =
+        withMachine(machineId) { rt ->
+            val result = rt.connection.call(
+                Methods.SESSION_START,
+                encode(params),
+                SessionResult.serializer(),
+                MachineConnection.LONG_TIMEOUT_MS,
+            )
+            withContext(serial) {
+                upsertSession(rt, result.session, inStreamOrder = false)
+                publish()
+            }
+            result.session
+        }
+
+    override suspend fun takeover(machineId: String, sessionId: String): Result<Session> =
+        withMachine(machineId) { rt ->
+            val result = rt.connection.call(
+                Methods.SESSION_TAKEOVER,
+                encode(SessionIdParams(sessionId)),
+                SessionResult.serializer(),
+                MachineConnection.LONG_TIMEOUT_MS,
+            )
+            withContext(serial) {
+                upsertSession(rt, result.session, inStreamOrder = false)
+                publish()
+            }
+            result.session
+        }
+
+    override suspend fun setMode(machineId: String, sessionId: String, mode: String): Result<Unit> =
+        withMachine(machineId) { rt ->
+            rt.connection.call(Methods.SESSION_SET_MODE, encode(SetModeParams(sessionId, mode)), JsonElement.serializer())
+            withContext(serial) {
+                patchSession(rt, sessionId) { it.copy(mode = mode) }
+                publish()
+            }
+        }
+
+    override suspend fun setModel(machineId: String, sessionId: String, model: String): Result<Unit> =
+        withMachine(machineId) { rt ->
+            rt.connection.call(Methods.SESSION_SET_MODEL, encode(SetModelParams(sessionId, model)), JsonElement.serializer())
+            withContext(serial) {
+                patchSession(rt, sessionId) { it.copy(model = model) }
+                publish()
+            }
+        }
+
+    override suspend fun stop(machineId: String, sessionId: String): Result<Unit> =
+        withMachine(machineId) { rt ->
+            rt.connection.call(Methods.SESSION_STOP, encode(SessionIdParams(sessionId)), JsonElement.serializer())
+        }
+
+    override suspend fun rename(machineId: String, sessionId: String, title: String): Result<Unit> =
+        withMachine(machineId) { rt ->
+            val trimmed = title.trim().take(MAX_TITLE)
+            if (trimmed.isEmpty()) throw BatonException(ErrorCodes.BAD_REQUEST, "The title can't be empty.")
+            rt.connection.call(Methods.SESSION_RENAME, encode(RenameParams(sessionId, trimmed)), JsonElement.serializer())
+            withContext(serial) {
+                patchSession(rt, sessionId) { it.copy(title = trimmed) }
+                publish()
+            }
+        }
+
+    override suspend fun respond(
+        machineId: String,
+        approvalId: String,
+        decision: String,
+        message: String?,
+        answers: Map<String, String>?,
+    ): Result<Unit> = withMachine(machineId) { rt ->
+        try {
+            rt.connection.call(
+                Methods.APPROVAL_RESPOND,
+                encode(ApprovalRespondParams(approvalId, decision, message?.takeIf { it.isNotBlank() }, answers)),
+                JsonElement.serializer(),
+            )
+        } catch (e: BatonException) {
+            if (e.code == ErrorCodes.NOT_FOUND) {
+                // Already answered elsewhere or expired: drop the stale card.
+                withContext(serial) {
+                    resolveApproval(rt, approvalId, CANCELLED, CANCELLED)
+                    publish()
+                }
+            }
+            throw e
+        }
+        withContext(serial) {
+            resolveApproval(rt, approvalId, decision, "phone")
+            publish()
+        }
+    }
+
+    override suspend fun projects(machineId: String): Result<List<Project>> =
+        withMachine(machineId) { rt ->
+            rt.connection.call(Methods.PROJECTS_LIST, EmptyParams, ProjectsResult.serializer()).projects
+        }
+
+    override suspend fun listDir(machineId: String, path: String?): Result<FsListResult> =
+        withMachine(machineId) { rt ->
+            rt.connection.call(Methods.FS_LIST, encode(FsListParams(path)), FsListResult.serializer())
+        }
+
+    override suspend fun setAwayMode(machineId: String, mode: AwayMode): Result<BridgeSettings> =
+        updateSettings(machineId, SettingsUpdateParams(awayMode = mode))
+
+    override suspend fun setCodexSharedServer(machineId: String, enabled: Boolean): Result<BridgeSettings> =
+        updateSettings(machineId, SettingsUpdateParams(codexSharedServer = enabled))
+
+    private suspend fun updateSettings(machineId: String, params: SettingsUpdateParams): Result<BridgeSettings> =
+        withMachine(machineId) { rt ->
+            val result = rt.connection.call(Methods.SETTINGS_UPDATE, encode(params), SettingsResult.serializer())
+            withContext(serial) {
+                rt.settings = result.settings
+                machinesDirty = true
+                saveCacheSoon(rt)
+                publish()
+            }
+            result.settings
+        }
+
+    override suspend fun setHooksInstalled(machineId: String, installed: Boolean): Result<MachineInfo> =
+        withMachine(machineId) { rt ->
+            val result = rt.connection.call(
+                if (installed) Methods.HOOKS_INSTALL else Methods.HOOKS_UNINSTALL,
+                EmptyParams,
+                MachineResult.serializer(),
+                HOOKS_TIMEOUT_MS,
+            )
+            withContext(serial) {
+                rt.info = result.machine
+                followMachineInfo(rt, result.machine, workingHost = null)
+                machinesDirty = true
+                saveCacheSoon(rt)
+                publish()
+            }
+            result.machine
+        }
+
+    private suspend fun <T> withMachine(machineId: String, block: suspend (MachineRuntime) -> T): Result<T> =
+        batonResult {
+            val rt = withContext(serial) { runtimes[machineId] }
+                ?: throw BatonException(ErrorCodes.NOT_FOUND, "That computer isn't paired anymore.")
+            block(rt)
+        }
+
+    // ==================================================================================== pairing
+
+    override suspend fun pair(link: PairingLink): Result<PairedMachine> = batonResult {
+        val identity = withContext(Dispatchers.IO) { device.pairDevice() }
+        val success = pairing.pair(link.hosts, link.port, link.fingerprint, link.code, identity, link.name)
+        addPairedMachine(
+            response = success.response,
+            hosts = link.hosts.map(::normalizeHost).filter { it.isNotEmpty() }.distinct(),
+            port = link.port,
+            fingerprint = Fingerprints.normalize(link.fingerprint),
+            workingHost = success.host,
+            fallbackName = link.name,
+        )
+    }
+
+    override suspend fun probeFingerprint(host: String, port: Int): Result<String> = batonResult {
+        probeCertificateFingerprint(host, port)
+    }
+
+    override suspend fun pairManual(host: String, port: Int, code: String, fingerprint: String): Result<PairedMachine> =
+        batonResult {
+            val target = normalizeHost(host)
+            val identity = withContext(Dispatchers.IO) { device.pairDevice() }
+            val success = pairing.pair(listOf(target), port, fingerprint, code, identity, null)
+            addPairedMachine(
+                response = success.response,
+                hosts = listOf(target),
+                port = port,
+                fingerprint = Fingerprints.normalize(fingerprint),
+                workingHost = success.host,
+                fallbackName = target,
+            )
+        }
+
+    private suspend fun addPairedMachine(
+        response: PairResponse,
+        hosts: List<String>,
+        port: Int,
+        fingerprint: String,
+        workingHost: String,
+        fallbackName: String,
+    ): PairedMachine = withContext(serial) {
+        val info = response.machine
+        val existing = runtimes[info.id]
+        val customName = existing?.nameCustom == true
+        val name = when {
+            existing != null && customName -> existing.paired.name
+            info.name.isNotBlank() -> info.name
+            fallbackName.isNotBlank() -> fallbackName
+            info.hostname.isNotBlank() -> info.hostname
+            else -> workingHost
+        }
+        val paired = PairedMachine(
+            id = info.id,
+            name = name,
+            hosts = hosts.ifEmpty { listOf(workingHost) },
+            port = port,
+            fingerprint = fingerprint,
+            token = response.token,
+            deviceId = response.deviceId,
+            pairedAt = existing?.paired?.pairedAt ?: System.currentTimeMillis(),
+            lastHost = workingHost,
+            os = info.os,
+        )
+        store.upsert(paired, customName)
+        // Re-read after the suspension: the set of machines may have changed meanwhile.
+        val rt = runtimes[info.id]?.also {
+            it.paired = paired
+            it.connection.update(paired)
+        } ?: MachineRuntime(paired, nameCustom = customName).also { runtimes[it.id] = it }
+        rt.info = info
+        rt.connection.setRepoWants(wantsConnections)
+        rt.connection.retryNow()
+        machinesDirty = true
+        linksDirty = true
+        updateNsd()
+        publish()
+        paired
+    }
+
+    override suspend fun renameMachine(machineId: String, name: String) {
+        val change = withContext(serial) {
+            val rt = runtimes[machineId] ?: return@withContext null
+            val trimmed = name.trim().take(MAX_MACHINE_NAME)
+            val custom = trimmed.isNotEmpty()
+            val newName = if (custom) trimmed else rt.info?.name?.takeIf { it.isNotBlank() } ?: rt.paired.name
+            rt.nameCustom = custom
+            rt.paired = rt.paired.copy(name = newName)
+            rt.connection.update(rt.paired)
+            _inbox.value = _inbox.value.map { if (it.machineId == machineId) it.copy(machineName = newName) else it }
+            machinesDirty = true
+            linksDirty = true
+            publish()
+            newName to custom
+        } ?: return
+        try {
+            store.update(machineId) { it.copy(name = change.first, nameCustom = change.second) }
+        } catch (e: BatonException) {
+            Log.w(TAG, "Couldn't save the new name: ${e.message}")
+        }
+    }
+
+    override suspend fun forgetMachine(machineId: String) {
+        val removed = withContext(serial) {
+            val rt = runtimes.remove(machineId) ?: return@withContext false
+            rt.connection.dispose()
+            rt.saveJob?.cancel()
+            rt.saveJob = null
+            for (approvalId in rt.approvals.keys) emitResolved(rt, approvalId, CANCELLED, CANCELLED)
+            unread.forgetMachine(machineId)
+            _inbox.value = _inbox.value.filterNot { it.machineId == machineId }
+            for (holder in holdersOf(machineId)) {
+                holder.loading = false
+                holder.error = "This computer was removed from Baton."
+                holder.dirty = true
+            }
+            recentTranscripts.keys.removeAll { it.startsWith("$machineId/") }
+            machinesDirty = true
+            linksDirty = true
+            updateNsd()
+            publish()
+            true
+        }
+        if (!removed) return
+        withContext(NonCancellable) {
+            try {
+                store.remove(machineId)
+            } catch (e: BatonException) {
+                Log.w(TAG, "Couldn't delete the pairing: ${e.message}")
+            }
+            cache.delete(machineId)
+        }
+    }
+
+    // ==================================================================================== cache
+
+    private fun saveCacheSoon(rt: MachineRuntime, immediately: Boolean = false) {
+        if (immediately) {
+            rt.saveJob?.cancel()
+            rt.saveJob = scope.launch { saveCache(rt) }
+            return
+        }
+        if (rt.saveJob?.isActive == true) return
+        rt.saveJob = scope.launch {
+            delay(CACHE_SAVE_DELAY_MS)
+            saveCache(rt)
+        }
+    }
+
+    private suspend fun saveCache(rt: MachineRuntime) {
+        if (runtimes[rt.id] !== rt) return
+        val snapshot = MachineSnapshot(
+            savedAt = System.currentTimeMillis(),
+            info = rt.info,
+            settings = rt.settings,
+            sessions = rt.sessions.values.sortedByDescending { it.updatedAt }.take(MAX_CACHED_SESSIONS),
+            lastSeen = rt.lastSeen,
+            latencyMs = rt.latencyMs,
+            activeHost = rt.activeHost,
+            unread = unread.sessionIdsFor(rt.id),
+            announcedApprovals = rt.announced.toList(),
+        )
+        rt.saveJob = null
+        withContext(NonCancellable) { cache.save(rt.id, snapshot) }
+    }
+
+    // ==================================================================================== helpers
+
+    private inline fun <reified T> encode(value: T): JsonElement = BatonJson.encodeToJsonElement(value)
+
+    private suspend fun <T> batonResult(block: suspend () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: BatonException) {
+        Result.failure(e)
+    } catch (e: Exception) {
+        Log.e(TAG, "Unexpected failure", e)
+        Result.failure(BatonException(ErrorCodes.INTERNAL, e.message ?: "Something went wrong."))
+    }
+
+    private inner class MachineRuntime(var paired: PairedMachine, var nameCustom: Boolean) {
+        val id: String = paired.id
+        val connection = MachineConnection(paired, this@BatonRepositoryImpl, scope, serial, clients)
+        var info: MachineInfo? = null
+        var settings: BridgeSettings? = null
+        var latencyMs: Long? = null
+        var lastSeen: Long? = null
+        var activeHost: String? = null
+        val sessions = HashMap<String, Session>()
+        val approvals = LinkedHashMap<String, Approval>()
+        val announced = HashSet<String>()
+        var sessionsFromCache = false
+        var cacheSavedAt = 0L
+        var hadLiveSnapshot = false
+        var helloInProgress = false
+        var saveJob: Job? = null
+
+        fun toState() = MachineState(
+            machine = paired,
+            link = connection.publicState,
+            info = info,
+            settings = settings,
+            latencyMs = if (connection.publicState == LinkState.Online) latencyMs else null,
+            lastSeen = lastSeen,
+            activeHost = activeHost,
+            error = connection.publicError,
+        )
+    }
+
+    private class TranscriptHolder(val machineId: String, val sessionId: String) {
+        val key = "$machineId/$sessionId"
+        val buffer = TranscriptBuffer()
+        val state = MutableStateFlow(TranscriptState())
+        var refs = 0
+        var releaseJob: Job? = null
+        var retryJob: Job? = null
+        var subscribedGeneration = -1
+        var subscribing = false
+        var buffered: MutableList<Pair<String, Any>>? = null
+        var loading = true
+        var loadingMore = false
+        var error: String? = null
+        var dirty = true
+        var lastPublishNs = 0L
+        var publishJob: Job? = null
+        var lastTickNs = 0L
+    }
+
+    private class CachedTranscript(val items: List<TranscriptItem>, val cursor: String?)
+
+    /** Who this phone is, for pairing and `hello`. */
+    private class DeviceIdentity(private val context: Context) {
+        val deviceName: String by lazy {
+            val configured = try {
+                Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+            } catch (_: Exception) {
+                null
+            }
+            configured?.trim()?.takeIf { it.isNotEmpty() } ?: Build.MODEL.orEmpty().ifBlank { "Android phone" }
+        }
+
+        val appVersion: String by lazy {
+            try {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0"
+            } catch (_: PackageManager.NameNotFoundException) {
+                "0"
+            }
+        }
+
+        fun pairDevice() = PairDevice(
+            name = deviceName,
+            model = Build.MODEL.orEmpty().ifBlank { "Android" },
+            platform = "android",
+            appVersion = appVersion,
+        )
+    }
+
+    private companion object {
+        const val TAG = "BatonRepository"
+        const val CANCELLED = "cancelled"
+        const val TAIL_LIMIT = 200
+        const val HISTORY_PAGE = 100
+        const val SUBSCRIBE_TIMEOUT_MS = 30_000L
+        const val SUBSCRIBE_RETRY_MS = 5_000L
+        const val HOOKS_TIMEOUT_MS = 30_000L
+        const val RELEASE_GRACE_MS = 5_000L
+        const val TRANSCRIPT_FRAME_NS = 33_000_000L
+        const val TICK_INTERVAL_NS = 90_000_000L
+        const val MAX_INBOX = 200
+        const val MAX_CACHED_TRANSCRIPTS = 6
+        const val MAX_CACHED_SESSIONS = 150
+        const val MAX_MACHINE_NAME = 60
+        const val MAX_TITLE = 200
+        const val CACHE_SAVE_DELAY_MS = 4_000L
+        const val CACHE_STATUS_MAX_AGE_MS = 24 * 60 * 60 * 1000L
+        const val NSD_LINGER_MS = 20_000L
+
+        fun key(machineId: String, id: String) = "$machineId/$id"
+
+        val SESSION_ORDER: Comparator<SessionEntry> =
+            compareByDescending<SessionEntry> { it.session.updatedAt }.thenBy { it.key }
+        val APPROVAL_ORDER: Comparator<ApprovalEntry> =
+            compareBy<ApprovalEntry> { it.approval.createdAt }.thenBy { it.key }
+    }
+}

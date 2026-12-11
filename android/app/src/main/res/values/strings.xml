@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Baton</string>
+    <string name="tile_label">Baton</string>
+    <string name="channel_approvals">Approvals</string>
+    <string name="channel_approvals_desc">An agent needs your permission to continue</string>
+    <string name="channel_completions">Finished turns</string>
+    <string name="channel_completions_desc">An agent finished working and is waiting for you</string>
+    <string name="channel_errors">Errors</string>
+    <string name="channel_errors_desc">A turn failed or a computer had a problem</string>
+    <string name="channel_status">Live status</string>
+    <string name="channel_status_desc">Ongoing status of your agents and connections</string>
+</resources>

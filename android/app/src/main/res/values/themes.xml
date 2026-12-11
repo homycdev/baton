@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose draws everything; the platform theme only sets the window colours. -->
+    <style name="Theme.Baton" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/baton_background</item>
+        <item name="android:colorBackground">@color/baton_background</item>
+    </style>
+
+    <!-- Splash screen (core-splashscreen); the app waits on it until settings are loaded. -->
+    <style name="Theme.Baton.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/baton_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="windowSplashScreenIconBackgroundColor">@color/baton_splash_icon_bg</item>
+        <item name="postSplashScreenTheme">@style/Theme.Baton</item>
+    </style>
+</resources>
