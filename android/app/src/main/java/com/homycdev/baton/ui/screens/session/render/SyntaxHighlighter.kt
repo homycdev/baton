@@ -29,6 +29,8 @@ internal object SyntaxHighlighter {
         val variables: Boolean = false,
         val hashCommentNeedsSpace: Boolean = false,
         val annotations: Boolean = false,
+        /** Shell: a number is a whole word ("-n 3", "x=10"), never part of one ("bbc9e23f-4989-…", "1.2.3"). */
+        val shellWords: Boolean = false,
     )
 
     fun highlight(code: String, language: String?): List<CodeToken> {
@@ -165,6 +167,10 @@ internal object SyntaxHighlighter {
             }
             // Numbers
             if (c.isDigit() && (i == 0 || !isIdentPart(code[i - 1]))) {
+                if (spec.shellWords && i > 0 && !isShellWordStart(code[i - 1])) {
+                    i = endOfShellWord(code, i)
+                    continue
+                }
                 var j = i + 1
                 if (c == '0' && j < n && (code[j] == 'x' || code[j] == 'X' || code[j] == 'b' || code[j] == 'B' || code[j] == 'o')) {
                     j++
@@ -185,6 +191,11 @@ internal object SyntaxHighlighter {
                     }
                     while (j < n && code[j].isLetter()) j++ // suffixes: 10L, 2f, 12px, 3u8
                 }
+                // Hash-like runs ("2610a840") and shell words that go on ("4989-9104", "1.2.3") aren't numbers.
+                if ((j < n && code[j].isDigit()) || (spec.shellWords && j < n && !isShellDelimiter(code[j]))) {
+                    i = if (spec.shellWords) endOfShellWord(code, i) else endOfIdent(code, j)
+                    continue
+                }
                 out += CodeToken(i, j, TokenKind.Number)
                 i = j
                 continue
@@ -193,6 +204,11 @@ internal object SyntaxHighlighter {
             if (isIdentStart(c)) {
                 var j = i + 1
                 while (j < n && isIdentPart(code[j])) j++
+                // Shell: a keyword is a whole word, not part of a path or flag ("~/.baton/x", "--resume").
+                if (spec.shellWords && i > 0 && !isShellWordStart(code[i - 1])) {
+                    i = j
+                    continue
+                }
                 val word = code.substring(i, j)
                 val lookup = if (spec.caseInsensitive) word.lowercase() else word
                 val kind = when {
@@ -213,6 +229,22 @@ internal object SyntaxHighlighter {
 
     private fun isIdentStart(c: Char) = c.isLetter() || c == '_'
     private fun isIdentPart(c: Char) = c.isLetterOrDigit() || c == '_'
+
+    private fun endOfIdent(code: String, from: Int): Int {
+        var k = from
+        while (k < code.length && isIdentPart(code[k])) k++
+        return k
+    }
+
+    private fun isShellWordStart(previous: Char) = previous.isWhitespace() || previous in "=([{,;|&<>:"
+
+    private fun isShellDelimiter(c: Char) = c.isWhitespace() || c in ";)]}|&<>,\"'`"
+
+    private fun endOfShellWord(code: String, from: Int): Int {
+        var k = from
+        while (k < code.length && !isShellDelimiter(code[k])) k++
+        return k
+    }
 
     private fun nextNonSpace(code: String, from: Int): Char? {
         var j = from
@@ -466,6 +498,7 @@ internal object SyntaxHighlighter {
         calls = false,
         variables = true,
         hashCommentNeedsSpace = true,
+        shellWords = true,
     )
 
     private val POWERSHELL = Spec(

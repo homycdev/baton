@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Sensors
@@ -29,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
@@ -156,8 +158,16 @@ internal fun SystemFeelSection(
         }
 
         Spacer(Modifier.height(12.dp))
+        val tokensOn = tokens && lab.tokensAvailable
         Surface(shape = MaterialTheme.shapes.large, color = scheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
-            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            // One switch node for TalkBack: the row's text is its label.
+            Row(
+                Modifier
+                    .toggleable(value = tokensOn, enabled = lab.tokensAvailable, role = Role.Switch, onValueChange = onTokensChange)
+                    .heightIn(min = 64.dp)
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Icon(Icons.Rounded.Sensors, contentDescription = null, tint = scheme.onSurfaceVariant, modifier = Modifier.size(22.dp))
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
@@ -173,7 +183,7 @@ internal fun SystemFeelSection(
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                Switch(checked = tokens && lab.tokensAvailable, onCheckedChange = onTokensChange, enabled = lab.tokensAvailable)
+                Switch(checked = tokensOn, onCheckedChange = null, enabled = lab.tokensAvailable)
             }
         }
     }

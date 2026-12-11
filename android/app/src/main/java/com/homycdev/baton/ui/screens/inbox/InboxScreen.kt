@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -24,12 +25,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Flag
+import androidx.compose.material.icons.rounded.FrontHand
+import androidx.compose.material.icons.rounded.HourglassEmpty
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.MarkEmailRead
 import androidx.compose.material.icons.rounded.PriorityHigh
@@ -41,8 +50,7 @@ import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.toShape
@@ -51,6 +59,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,9 +68,14 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,52 +87,82 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.homycdev.baton.LocalAppContainer
+import com.homycdev.baton.data.protocol.ApprovalKind
 import com.homycdev.baton.data.protocol.NoticeKind
 import com.homycdev.baton.data.protocol.NoticeLevel
-import com.homycdev.baton.data.repo.InboxEntry
-import com.homycdev.baton.ui.components.ApprovalCard
+import com.homycdev.baton.data.protocol.Risk
+import com.homycdev.baton.data.protocol.SessionStatus
+import com.homycdev.baton.data.repo.ApprovalEntry
+import com.homycdev.baton.haptics.HapticSignature
+import com.homycdev.baton.haptics.LocalHaptics
+import com.homycdev.baton.system.DecisionLog
+import com.homycdev.baton.system.NotificationText
+import com.homycdev.baton.ui.components.AgentAvatar
 import com.homycdev.baton.ui.components.relativeTime
 import com.homycdev.baton.ui.components.relativeTimeLong
-import com.homycdev.baton.ui.screens.home.KeyboardAwareBox
+import com.homycdev.baton.ui.screens.computer.projectNameOf
+import com.homycdev.baton.ui.screens.home.CountBubble
 import com.homycdev.baton.ui.screens.home.SectionHeader
-import com.homycdev.baton.ui.screens.home.rememberApprovalResponder
 import com.homycdev.baton.ui.screens.home.rememberScreenClock
+import com.homycdev.baton.ui.screens.home.whereText
+import com.homycdev.baton.ui.theme.BatonCode
 import com.homycdev.baton.ui.theme.LocalBatonColors
 import com.homycdev.baton.ui.theme.groupedItemShape
 import kotlinx.coroutines.delay
-import java.util.Calendar
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 
 /**
- * Inbox: pending approvals first, then notices (turn complete, needs input, errors, ...) grouped
- * Today / Earlier. Tap a notice to open its session. Notices are marked read while the screen is
- * shown; the ones that were unread keep their emphasis for this visit.
+ * Inbox: what happened, and a compact view of what is waiting (docs/DESIGN.md §8).
+ *
+ * - "Waiting for you": one dense row per pending request ("Claude wants to run a command · devbox › infra"), at
+ *   most three, then "and N more". A row opens its session, where the request is docked; [onReviewApprovals] (Home's
+ *   swipeable cards) answers them in a row. The full cards live on Home only.
+ * - History grouped by day: finished and failed turns and other notices, and every request answered while Baton ran
+ *   ("You allowed a command · from a notification"), each naming "Computer › project". A tap opens the session, or
+ *   the computer ([onOpenMachine]) for notices about the computer itself.
+ *
+ * Notices are marked read once each unread one has been on screen, so a notice far down stays new until seen.
  */
 @Composable
 fun InboxScreen(
     onOpenSession: (machineId: String, sessionId: String) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenMachine: ((machineId: String) -> Unit)? = null,
+    onReviewApprovals: (() -> Unit)? = null,
 ) {
     val container = LocalAppContainer.current
     val repo = container.repository
+    val haptics = LocalHaptics.current
     val scheme = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
     val inbox by repo.inbox.collectAsStateWithLifecycle()
     val approvals by repo.approvals.collectAsStateWithLifecycle()
+    val sessions by repo.sessions.collectAsStateWithLifecycle()
+    val decisions by DecisionLog.records.collectAsStateWithLifecycle()
     val now = rememberScreenClock()
-    val snackbar = remember { SnackbarHostState() }
-    val responder = rememberApprovalResponder(snackbar)
+    val listState = rememberLazyListState()
 
-    LaunchedEffect(approvals) { responder.retain(approvals.mapTo(HashSet()) { it.key }) }
-
-    // Remember what was unread when we looked, then mark everything read.
+    // Notices that were unread when they came into view keep their emphasis for this visit.
     val freshThisVisit = remember { mutableStateMapOf<String, Boolean>() }
+    val seenThisVisit = remember { HashSet<String>() }
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(repo, lifecycleOwner) {
-        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            repo.inbox.collect { list ->
-                val unread = list.filter { !it.read }
-                if (unread.isNotEmpty()) {
-                    unread.forEach { freshThisVisit[noticeKey(it)] = true }
+    LaunchedEffect(repo, lifecycleOwner, listState) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val visibleKeys = snapshotFlow {
+                val info = listState.layoutInfo
+                info.visibleItemsInfo
+                    .filter { mostlyVisible(it.offset, it.size, info.viewportStartOffset, info.viewportEndOffset) }
+                    .mapNotNullTo(HashSet()) { it.key as? String }
+            }
+            combine(visibleKeys, repo.inbox) { visible, list -> visible to list }.collectLatest { (visible, list) ->
+                // Seen = on screen while the list rests for a moment, not flicked past (or shown for one frame
+                // while the screen loads).
+                delay(SeenAfterMs)
+                val unread = list.filter { !it.read }.mapTo(HashSet(), ::noticeRowKey)
+                visible.filterTo(seenThisVisit) { it.startsWith("n:") }
+                unread.filter { it in visible }.forEach { freshThisVisit[it] = true }
+                if (allUnreadSeen(unread, seenThisVisit)) {
                     delay(MarkReadDelayMs)
                     repo.markInboxRead()
                 }
@@ -126,21 +170,33 @@ fun InboxScreen(
         }
     }
 
-    val startOfToday = remember(now / 60_000L) { startOfDay(now) }
-    val today = inbox.filter { it.notice.ts >= startOfToday }
-    val earlier = inbox.filter { it.notice.ts < startOfToday }
-    val freshCount = inbox.count { !it.read || freshThisVisit[noticeKey(it)] == true }
-    val subtitle = when {
-        approvals.isNotEmpty() && freshCount > 0 ->
-            "${approvals.size} waiting · $freshCount new"
-        approvals.isNotEmpty() -> if (approvals.size == 1) "1 request waiting" else "${approvals.size} requests waiting"
-        freshCount > 0 -> "$freshCount new"
-        inbox.isEmpty() -> "Nothing yet"
-        else -> "Up to date"
+    val context = LocalContext.current
+    val clock = remember(context) { android.text.format.DateFormat.getTimeFormat(context) }
+    val todayStart = remember(now / 60_000L) { startOfDay(now) }
+    // Rows of earlier days show their time of day (the day is in the header), today's how long ago.
+    val timeLabel: (Long) -> String = { at -> if (at >= todayStart) relativeTime(at, now) else clock.format(java.util.Date(at)) }
+    val freshKeys = freshThisVisit.keys.toSet()
+    val rows = remember(inbox, decisions, sessions, freshKeys) { buildInboxRows(inbox, decisions, sessions, freshKeys) }
+    val days = remember(rows, now / 60_000L) { groupByDay(rows, now) }
+    val (preview, more) = remember(approvals) { waitingPreview(approvals) }
+    val freshCount = rows.count { it is InboxRow.Notice && it.unread }
+    val subtitle = inboxSubtitle(approvals.size, freshCount, rows.isNotEmpty())
+
+    val open: (InboxRow) -> Unit = { row ->
+        val sid = row.sessionId
+        when {
+            sid != null -> {
+                haptics.play(HapticSignature.Tick)
+                onOpenSession(row.machineId, sid)
+            }
+            onOpenMachine != null -> {
+                haptics.play(HapticSignature.Tick)
+                onOpenMachine(row.machineId)
+            }
+        }
     }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-    val listState = rememberLazyListState()
     val itemFadeIn = remember(motion) { motion.defaultEffectsSpec<Float>() }
     val itemPlacement = remember(motion) { motion.defaultSpatialSpec<IntOffset>() }
     val itemFadeOut = remember(motion) { motion.fastEffectsSpec<Float>() }
@@ -164,65 +220,75 @@ fun InboxScreen(
                 scrollBehavior = scrollBehavior,
             )
         },
-        snackbarHost = { SnackbarHost(snackbar) },
         containerColor = scheme.surface,
         contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
     ) { padding ->
-        KeyboardAwareBox(
-            Modifier
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
                 .padding(padding)
                 .fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                if (approvals.isEmpty() && inbox.isEmpty()) {
-                    item(key = "empty", contentType = "state") {
-                        InboxEmptyState(Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut))
-                    }
+            if (approvals.isEmpty() && rows.isEmpty()) {
+                item(key = "empty", contentType = "state") {
+                    InboxEmptyState(Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut))
                 }
-                if (approvals.isNotEmpty()) {
-                    item(key = "h:approvals", contentType = "header") {
-                        SectionHeader(
-                            title = "Waiting for you",
-                            count = approvals.size,
-                            modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
-                        )
-                    }
-                    items(approvals, key = { "a:" + it.key }, contentType = { "approval" }) { entry ->
-                        ApprovalCard(
-                            entry = entry,
-                            onDecision = { decision, message, answers -> responder.respond(entry, decision, message, answers) },
+            }
+            if (approvals.isNotEmpty()) {
+                item(key = "waiting", contentType = "waiting") {
+                    WaitingCard(
+                        shown = preview,
+                        more = more,
+                        total = approvals.size,
+                        now = now,
+                        onOpen = { entry ->
+                            haptics.play(HapticSignature.Tick)
+                            onOpenSession(entry.machineId, entry.approval.sessionId)
+                        },
+                        onReviewAll = onReviewApprovals?.let { review ->
+                            {
+                                haptics.play(HapticSignature.Tick)
+                                review()
+                            }
+                        },
+                        modifier = Modifier
+                            .animateItem(itemFadeIn, itemPlacement, itemFadeOut)
+                            .padding(top = 8.dp, bottom = 4.dp),
+                    )
+                }
+                if (rows.isEmpty()) {
+                    item(key = "history-hint", contentType = "hint") {
+                        Text(
+                            "Finished turns, errors and your answers will show up below.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
                             modifier = Modifier
                                 .animateItem(itemFadeIn, itemPlacement, itemFadeOut)
-                                .padding(bottom = 8.dp),
-                            swipeable = true,
-                            onOpen = { onOpenSession(entry.machineId, entry.approval.sessionId) },
-                            inFlight = responder.isInFlight(entry.key),
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 24.dp),
                         )
                     }
                 }
-                listOf("Today" to today, "Earlier" to earlier).forEach { (title, group) ->
-                    if (group.isNotEmpty()) {
-                        item(key = "h:$title", contentType = "header") {
-                            SectionHeader(
-                                title = title,
-                                modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
-                            )
-                        }
-                        itemsIndexed(group, key = { _, e -> "n:" + noticeKey(e) }, contentType = { _, _ -> "notice" }) { i, e ->
-                            NoticeRow(
-                                entry = e,
-                                emphasized = !e.read || freshThisVisit[noticeKey(e)] == true,
-                                now = now,
-                                shape = groupedItemShape(i, group.size),
-                                onOpen = e.notice.sessionId?.let { sid -> { onOpenSession(e.machineId, sid) } },
-                                modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
-                            )
-                        }
+            }
+            days.forEach { day ->
+                item(key = day.key, contentType = "header") {
+                    SectionHeader(
+                        title = day.title,
+                        modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
+                    )
+                }
+                itemsIndexed(day.rows, key = { _, row -> row.key }, contentType = { _, row -> row::class.simpleName }) { i, row ->
+                    val shape = groupedItemShape(i, day.rows.size)
+                    val rowModifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut)
+                    val onRowClick: (() -> Unit)? = if (row.sessionId != null || onOpenMachine != null) {
+                        { open(row) }
+                    } else null
+                    when (row) {
+                        is InboxRow.Notice -> NoticeRow(row, now, timeLabel(row.at), shape, onRowClick, rowModifier)
+                        is InboxRow.Decision -> DecisionRow(row, now, timeLabel(row.at), shape, onRowClick, rowModifier)
                     }
                 }
             }
@@ -230,91 +296,365 @@ fun InboxScreen(
     }
 }
 
+// ------------------------------------------------------------------------------- waiting
+
+/** The pending requests in brief: Home has the full, swipeable cards. */
 @Composable
-private fun NoticeRow(
-    entry: InboxEntry,
-    emphasized: Boolean,
+private fun WaitingCard(
+    shown: List<ApprovalEntry>,
+    more: Int,
+    total: Int,
     now: Long,
-    shape: Shape,
-    onOpen: (() -> Unit)?,
+    onOpen: (ApprovalEntry) -> Unit,
+    onReviewAll: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    val notice = entry.notice
     val scheme = MaterialTheme.colorScheme
-    val accent = noticeColor(notice.level)
-    val container = if (emphasized) lerp(scheme.surfaceContainer, accent, 0.07f) else scheme.surfaceContainerLow
-    val spoken = buildString {
-        append(notice.title.ifBlank { noticeFallbackTitle(notice.kind) })
-        notice.body?.takeIf { it.isNotBlank() }?.let { append(". ").append(it.take(160)) }
-        append(". ").append(entry.machineName).append(", ").append(relativeTimeLong(notice.ts, now))
-        if (emphasized) append(". New")
-    }
-    Row(
-        modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(container)
-            .then(
-                if (onOpen != null) Modifier.clickable(onClickLabel = "Open session", onClick = onOpen) else Modifier,
-            )
-            .clearAndSetSemantics {
-                contentDescription = spoken
-                if (onOpen != null) {
-                    onClick(label = "Open session") {
-                        onOpen()
-                        true
-                    }
+    val baton = LocalBatonColors.current
+    Surface(
+        shape = RoundedCornerShape(28.dp),
+        color = lerp(scheme.surfaceContainer, baton.waiting, 0.07f),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 8.dp)) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, end = 8.dp, bottom = 10.dp)
+                    .semantics(mergeDescendants = true) { heading() },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(32.dp)
+                        .background(baton.waiting.copy(alpha = 0.18f), MaterialShapes.Cookie7Sided.toShape()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.FrontHand, contentDescription = null, tint = baton.waiting, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Text("Waiting for you", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f, fill = false))
+                Spacer(Modifier.width(8.dp))
+                CountBubble(total)
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                val count = shown.size + if (onReviewAll != null || more > 0) 1 else 0
+                shown.forEachIndexed { i, entry ->
+                    WaitingRow(entry, now, groupedItemShape(i, count), onClick = { onOpen(entry) })
+                }
+                if (onReviewAll != null || more > 0) {
+                    ReviewAllRow(more = more, shape = groupedItemShape(count - 1, count), onClick = onReviewAll)
                 }
             }
-            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 14.dp),
+        }
+    }
+}
+
+@Composable
+private fun WaitingRow(entry: ApprovalEntry, now: Long, shape: Shape, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val a = entry.approval
+    val title = NotificationText.approvalTitle(a)
+    val project = entry.session?.let(::projectNameOf)
+    val line = NotificationText.approvalText(a)
+    val code = a.kind == ApprovalKind.Command
+    val showRisk = a.kind != ApprovalKind.Question && a.kind != ApprovalKind.Plan
+    val spoken = buildString {
+        append(title).append(". ")
+        append(listOfNotNull(entry.machineName.ifBlank { null }, project).joinToString(", ")).append(". ")
+        append(line.take(160))
+        if (showRisk) append(". ").append(NotificationText.riskLabel(a.risk))
+        append(". ").append(relativeTimeLong(a.createdAt, now))
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(scheme.surfaceContainerHigh)
+            .clickable(onClickLabel = "Open to answer", role = Role.Button, onClick = onClick)
+            .clearAndSetSemantics {
+                contentDescription = spoken
+                role = Role.Button
+                onClick(label = "Open to answer") {
+                    onClick()
+                    true
+                }
+            }
+            .heightIn(min = 64.dp)
+            .padding(start = 12.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        NoticeGlyph(notice.kind, accent)
-        Spacer(Modifier.width(14.dp))
+        AgentAvatar(a.agent, status = SessionStatus.Waiting, size = 36.dp)
+        Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.Top) {
                 Text(
-                    text = notice.title.ifBlank { noticeFallbackTitle(notice.kind) },
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontWeight = if (emphasized) FontWeight.Bold else FontWeight.Medium,
-                    ),
+                    title,
+                    style = MaterialTheme.typography.titleSmall,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
+                Text(relativeTime(a.createdAt, now), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = relativeTime(notice.ts, now),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (emphasized) accent else scheme.onSurfaceVariant,
+                    whereText(entry.machineName, project),
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
-                if (emphasized) {
-                    Spacer(Modifier.width(6.dp))
-                    Box(Modifier.size(8.dp).background(accent, CircleShape))
+                if (showRisk) {
+                    Spacer(Modifier.width(8.dp))
+                    RiskTag(a.risk)
                 }
             }
-            notice.body?.takeIf { it.isNotBlank() }?.let { body ->
+            if (line.isNotBlank()) {
                 Text(
-                    text = body,
-                    style = MaterialTheme.typography.bodyMedium,
+                    if (code) "$ $line" else line,
+                    style = if (code) BatonCode.small else MaterialTheme.typography.bodyMedium,
                     color = scheme.onSurfaceVariant,
-                    maxLines = 2,
+                    maxLines = if (code) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ReviewAllRow(more: Int, shape: Shape, onClick: (() -> Unit)?) {
+    val scheme = MaterialTheme.colorScheme
+    val label = when {
+        onClick == null -> "And $more more"
+        more > 0 -> "Review all on Home · $more more"
+        else -> "Review them on Home"
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(scheme.surfaceContainerHigh)
+            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (onClick != null) scheme.primary else scheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+        if (onClick != null) {
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = scheme.primary)
+        }
+    }
+}
+
+/** Risk in words and shape, never colour alone. */
+@Composable
+private fun RiskTag(risk: Risk, modifier: Modifier = Modifier) {
+    val color = LocalBatonColors.current.risk(risk)
+    val glyph = when (risk) {
+        Risk.Low -> MaterialShapes.Circle
+        Risk.Medium -> MaterialShapes.Diamond
+        Risk.High -> MaterialShapes.Burst
+    }.toShape()
+    Row(
+        modifier
+            .background(color.copy(alpha = 0.14f), CircleShape)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(9.dp).background(color, glyph))
+        Spacer(Modifier.width(5.dp))
+        Text(NotificationText.riskLabel(risk), style = MaterialTheme.typography.labelSmall, color = color, maxLines = 1)
+    }
+}
+
+// ------------------------------------------------------------------------------- history rows
+
+@Composable
+private fun NoticeRow(
+    row: InboxRow.Notice,
+    now: Long,
+    time: String,
+    shape: Shape,
+    onOpen: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val notice = row.entry.notice
+    val scheme = MaterialTheme.colorScheme
+    val accent = noticeColor(notice.level)
+    val emphasized = row.unread
+    val headline = row.headline.ifBlank { noticeFallbackTitle(notice.kind) }
+    val container = if (emphasized) lerp(scheme.surfaceContainer, accent, 0.07f) else scheme.surfaceContainerLow
+    val openLabel = if (notice.sessionId != null) "Open session" else "Open computer"
+    val spoken = buildString {
+        append(headline)
+        append(". ").append(listOfNotNull(row.entry.machineName.ifBlank { null }, row.project).joinToString(", "))
+        notice.body?.takeIf { it.isNotBlank() }?.let { append(". ").append(it.take(160)) }
+        append(". ").append(relativeTimeLong(notice.ts, now))
+        if (emphasized) append(". New")
+    }
+    HistoryRow(
+        shape = shape,
+        container = container,
+        spoken = spoken,
+        openLabel = openLabel,
+        onOpen = onOpen,
+        modifier = modifier,
+        glyph = { RowGlyph(noticeGlyph(notice.kind), accent) },
+    ) {
+        Row(verticalAlignment = Alignment.Top) {
             Text(
-                text = entry.machineName,
+                text = headline,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = if (emphasized) FontWeight.Bold else FontWeight.Medium),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = time,
                 style = MaterialTheme.typography.labelSmall,
+                color = if (emphasized) accent else scheme.onSurfaceVariant,
+            )
+            if (emphasized) {
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    Modifier
+                        .padding(top = 4.dp)
+                        .size(8.dp)
+                        .background(accent, CircleShape),
+                )
+            }
+        }
+        Text(
+            whereText(row.entry.machineName, row.project),
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        notice.body?.takeIf { it.isNotBlank() }?.let { body ->
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodyMedium,
                 color = scheme.onSurfaceVariant,
-                maxLines = 1,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
 }
 
 @Composable
-private fun NoticeGlyph(kind: NoticeKind, accent: Color) {
-    val (polygon, icon) = noticeGlyph(kind)
+private fun DecisionRow(
+    row: InboxRow.Decision,
+    now: Long,
+    time: String,
+    shape: Shape,
+    onOpen: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val record = row.record
+    val (icon, accent) = decisionGlyph(row.outcome)
+    val source = decisionSource(record, row.outcome)
+    val code = record.kind == ApprovalKind.Command
+    val summary = record.summary.ifBlank { record.title }.replace(Regex("\\s+"), " ").trim()
+    val spoken = buildString {
+        append(row.headline)
+        append(". ").append(listOfNotNull(record.machineName.ifBlank { null }, row.project).joinToString(", "))
+        if (summary.isNotBlank()) append(". ").append(summary.take(160))
+        source?.let { append(". ").append(it) }
+        append(". ").append(relativeTimeLong(record.at, now))
+    }
+    HistoryRow(
+        shape = shape,
+        container = scheme.surfaceContainerLow,
+        spoken = spoken,
+        openLabel = "Open session",
+        onOpen = onOpen,
+        modifier = modifier,
+        glyph = { RowGlyph(MaterialShapes.Cookie6Sided to icon, accent) },
+    ) {
+        Row(verticalAlignment = Alignment.Top) {
+            Text(
+                text = row.headline,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(time, style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+        }
+        Text(
+            whereText(record.machineName, row.project),
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (summary.isNotBlank()) {
+            Text(
+                if (code) "$ $summary" else summary,
+                style = if (code) BatonCode.small else MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        source?.let {
+            Text(it, style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** One history row: glyph, then text; one accessibility node that opens the session or computer. */
+@Composable
+private fun HistoryRow(
+    shape: Shape,
+    container: Color,
+    spoken: String,
+    openLabel: String,
+    onOpen: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    glyph: @Composable () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Row(
+        modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(container)
+            .then(if (onOpen != null) Modifier.clickable(onClickLabel = openLabel, role = Role.Button, onClick = onOpen) else Modifier)
+            .clearAndSetSemantics {
+                contentDescription = spoken
+                if (onOpen != null) {
+                    role = Role.Button
+                    onClick(label = openLabel) {
+                        onOpen()
+                        true
+                    }
+                }
+            }
+            .heightIn(min = 64.dp)
+            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 14.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        glyph()
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) { content() }
+    }
+}
+
+@Composable
+private fun RowGlyph(glyph: Pair<RoundedPolygon, ImageVector>, accent: Color) {
+    val (polygon, icon) = glyph
     Box(
         Modifier
             .size(40.dp)
@@ -322,6 +662,21 @@ private fun NoticeGlyph(kind: NoticeKind, accent: Color) {
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = accent)
+    }
+}
+
+@Composable
+private fun decisionGlyph(outcome: DecisionOutcome): Pair<ImageVector, Color> {
+    val baton = LocalBatonColors.current
+    val neutral = MaterialTheme.colorScheme.onSurfaceVariant
+    return when (outcome) {
+        DecisionOutcome.Allowed, DecisionOutcome.Approved, DecisionOutcome.Answered -> Icons.Rounded.Check to baton.idle
+        DecisionOutcome.AllowedAlways, DecisionOutcome.ApprovedAutoEdit -> Icons.Rounded.DoneAll to baton.idle
+        DecisionOutcome.Denied -> Icons.Rounded.Close to baton.error
+        DecisionOutcome.KeptPlanning, DecisionOutcome.Dismissed -> Icons.AutoMirrored.Rounded.Undo to neutral
+        DecisionOutcome.AnsweredElsewhere -> Icons.Rounded.Computer to MaterialTheme.colorScheme.primary
+        DecisionOutcome.TimedOut -> Icons.Rounded.HourglassEmpty to neutral
+        DecisionOutcome.Withdrawn -> Icons.AutoMirrored.Rounded.Undo to neutral
     }
 }
 
@@ -344,10 +699,15 @@ private fun InboxEmptyState(modifier: Modifier = Modifier) {
             Icon(Icons.Rounded.MarkEmailRead, contentDescription = null, modifier = Modifier.size(44.dp), tint = colors.idle)
         }
         Spacer(Modifier.height(20.dp))
-        Text("You're all caught up", style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+        Text(
+            "You're all caught up",
+            style = MaterialTheme.typography.titleLarge,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.semantics { heading() },
+        )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Approvals, finished turns and errors from your agents show up here.",
+            text = "Requests, finished turns, errors and your answers show up here.",
             style = MaterialTheme.typography.bodyMedium,
             color = scheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -385,14 +745,5 @@ private fun noticeFallbackTitle(kind: NoticeKind): String = when (kind) {
     NoticeKind.Info -> "Update"
 }
 
-private fun noticeKey(entry: InboxEntry): String = "${entry.machineId}/${entry.notice.id}"
-
-private fun startOfDay(now: Long): Long = Calendar.getInstance().apply {
-    timeInMillis = now
-    set(Calendar.HOUR_OF_DAY, 0)
-    set(Calendar.MINUTE, 0)
-    set(Calendar.SECOND, 0)
-    set(Calendar.MILLISECOND, 0)
-}.timeInMillis
-
-private const val MarkReadDelayMs = 700L
+private const val SeenAfterMs = 600L
+private const val MarkReadDelayMs = 400L

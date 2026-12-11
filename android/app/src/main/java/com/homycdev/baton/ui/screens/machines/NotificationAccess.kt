@@ -1,6 +1,7 @@
 package com.homycdev.baton.ui.screens.machines
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -24,6 +25,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.homycdev.baton.system.NotificationChannels
 
 /** What Android currently lets Baton do with notifications. */
 internal data class NotificationStatus(
@@ -33,8 +35,13 @@ internal data class NotificationStatus(
     val enabled: Boolean,
     /** Android 16+: Live Updates (promoted ongoing notifications) are allowed. */
     val canPromote: Boolean,
+    /** Baton's notification channels the user turned off in Android's settings. */
+    val blockedChannels: Set<String> = emptySet(),
 ) {
     val allowed: Boolean get() = permitted && enabled
+
+    /** Notifications of [channel] can't appear: all of Baton's are off, or that channel is. */
+    fun blocked(channel: String): Boolean = !allowed || channel in blockedChannels
 }
 
 /**
@@ -89,6 +96,11 @@ internal class NotificationAccess(private val context: Context) {
 
     fun openSettings() = openAppNotificationSettings(context)
 
+    /** One channel's page in Android's settings (all of Baton's notifications when they are off as a whole). */
+    fun openChannelSettings(channel: String) {
+        if (!status.allowed) openAppNotificationSettings(context) else openChannelNotificationSettings(context, channel)
+    }
+
     fun openPromotionSettings() = openLiveUpdateSettings(context)
 }
 
@@ -122,7 +134,18 @@ internal fun readNotificationStatus(context: Context): NotificationStatus {
     val enabled = runCatching { manager.areNotificationsEnabled() }.getOrDefault(true)
     val canPromote = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
         runCatching { manager.canPostPromotedNotifications() }.getOrDefault(false)
-    return NotificationStatus(permitted = permitted, enabled = enabled, canPromote = canPromote)
+    val platform = context.getSystemService(NotificationManager::class.java)
+    val blocked = NotificationChannels.USER_FACING.filterTo(HashSet()) { id ->
+        runCatching { platform?.getNotificationChannel(id)?.importance == NotificationManager.IMPORTANCE_NONE }.getOrDefault(false)
+    }
+    return NotificationStatus(permitted = permitted, enabled = enabled, canPromote = canPromote, blockedChannels = blocked)
+}
+
+internal fun openChannelNotificationSettings(context: Context, channel: String) {
+    val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        .putExtra(Settings.EXTRA_CHANNEL_ID, channel)
+    runCatching { context.startActivity(intent) }.onFailure { openAppNotificationSettings(context) }
 }
 
 internal fun openAppNotificationSettings(context: Context) {

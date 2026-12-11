@@ -117,4 +117,20 @@ class DiffParserTest {
     fun emptyDiff() {
         assertTrue(DiffParser.parse("").files.isEmpty())
     }
+
+    @Test
+    fun gutterUsesNewFileNumbersOnly() {
+        val diff = """
+            @@ -4,4 +4,5 @@
+             four
+             five
+            -six
+            +SIX
+            +six and a half
+             seven
+        """.trimIndent()
+        val lines = DiffParser.parse(diff).files.single().lines
+        // Hunk header, then 4 5 _ 6 7 8: removed lines get no number instead of their old one.
+        assertEquals(listOf(null, 4, 5, null, 6, 7, 8), lines.map { diffGutterNumber(it) })
+    }
 }

@@ -16,7 +16,7 @@ data class AppSettings(
     val amoled: Boolean = false,
     val hapticsEnabled: Boolean = true,
     /** 0.2–1.0 */
-    val hapticIntensity: Float = 1f,
+    val hapticIntensity: Float = 0.7f,
     /** Feather-light ticks while an agent streams text into the open session. */
     val streamingTexture: Boolean = true,
     /** Keep connections alive in the background with a foreground service (needed for pushes). */

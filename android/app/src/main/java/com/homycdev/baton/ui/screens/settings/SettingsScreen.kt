@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -42,9 +44,11 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Science
+import androidx.compose.material.icons.rounded.SpaceDashboard
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Timelapse
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material.icons.rounded.Waves
@@ -57,10 +61,13 @@ import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.produceState
@@ -70,12 +77,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -85,6 +98,11 @@ import com.homycdev.baton.data.settings.ThemeMode
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
 import com.homycdev.baton.security.SecureConfirm
+import com.homycdev.baton.system.NotificationChannels
+import com.homycdev.baton.system.QuickSettingsTile
+import com.homycdev.baton.system.TileAddResult
+import com.homycdev.baton.system.tileAddMessage
+import com.homycdev.baton.ui.screens.machines.BridgeSetup
 import com.homycdev.baton.ui.screens.machines.ClickRow
 import com.homycdev.baton.ui.screens.machines.SegmentedGroup
 import com.homycdev.baton.ui.screens.machines.SegmentedRow
@@ -92,6 +110,7 @@ import com.homycdev.baton.ui.screens.machines.SetupSteps
 import com.homycdev.baton.ui.screens.machines.SwitchRow
 import com.homycdev.baton.ui.screens.machines.rememberNotificationAccess
 import com.homycdev.baton.ui.screens.machines.segmentedToggleColors
+import com.homycdev.baton.ui.theme.LocalBatonColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -130,6 +149,7 @@ fun SettingsScreen(
 
     var intensity by remember(s.hapticIntensity) { mutableFloatStateOf(s.hapticIntensity) }
     var showSetup by rememberSaveable { mutableStateOf(false) }
+    var showLicences by rememberSaveable { mutableStateOf(false) }
 
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -337,6 +357,12 @@ fun SettingsScreen(
             // ---------------------------------------------------------------- Notifications
             item(key = "notifications") {
                 val status = notifications.status
+                // All of Baton's notifications off: ask again (or open settings). One channel off: open its page.
+                val fix: (String) -> Unit = { channel ->
+                    haptics.play(HapticSignature.Press)
+                    if (!status.allowed) notifications.request(openSettingsIfBlocked = true)
+                    else notifications.openChannelSettings(channel)
+                }
                 SegmentedGroup(title = "Notifications") {
                     if (!status.allowed) {
                         item { shape ->
@@ -357,44 +383,53 @@ fun SettingsScreen(
                         }
                     }
                     item { shape ->
-                        SwitchRow(
+                        ChannelSwitchRow(
                             shape = shape,
                             title = "Approval requests",
-                            summary = "When an agent needs your permission",
+                            summary = "When an agent needs your permission. Allowing from a notification asks you to unlock first.",
                             icon = Icons.Rounded.NotificationsActive,
+                            blocked = status.blocked(NotificationChannels.APPROVALS),
                             checked = s.notifyApprovals,
                             onCheckedChange = { on -> update { it.copy(notifyApprovals = on) } },
+                            onFix = { fix(NotificationChannels.APPROVALS) },
                         )
                     }
                     item { shape ->
-                        SwitchRow(
+                        ChannelSwitchRow(
                             shape = shape,
                             title = "Finished turns",
                             summary = "When an agent is done and waiting for you",
                             icon = Icons.Rounded.CheckCircle,
+                            blocked = status.blocked(NotificationChannels.COMPLETIONS),
                             checked = s.notifyCompletions,
                             onCheckedChange = { on -> update { it.copy(notifyCompletions = on) } },
+                            onFix = { fix(NotificationChannels.COMPLETIONS) },
                         )
                     }
                     item { shape ->
-                        SwitchRow(
+                        ChannelSwitchRow(
                             shape = shape,
                             title = "Errors",
                             summary = "When a session fails or a computer has a problem",
                             icon = Icons.Rounded.Error,
+                            blocked = status.blocked(NotificationChannels.ERRORS),
                             checked = s.notifyErrors,
                             onCheckedChange = { on -> update { it.copy(notifyErrors = on) } },
+                            onFix = { fix(NotificationChannels.ERRORS) },
                         )
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
                         item { shape ->
-                            SwitchRow(
+                            ChannelSwitchRow(
                                 shape = shape,
                                 title = "Live Updates",
-                                summary = "Working agents as a chip in the status bar",
+                                summary = "Agents at work as a chip in the status bar, with their progress. Unpin it from " +
+                                    "the notification. Requests stay regular notifications.",
                                 icon = Icons.Rounded.Timelapse,
+                                blocked = status.blocked(NotificationChannels.STATUS),
                                 checked = s.liveUpdates,
                                 onCheckedChange = { on -> update { it.copy(liveUpdates = on) } },
+                                onFix = { fix(NotificationChannels.STATUS) },
                             )
                         }
                         if (s.liveUpdates && status.allowed && !status.canPromote) {
@@ -402,7 +437,7 @@ fun SettingsScreen(
                                 ClickRow(
                                     shape = shape,
                                     title = "Live Updates are off for Baton",
-                                    summary = "Allow them in system settings to see progress in the status bar",
+                                    summary = "Allow them in Android's settings to see progress in the status bar",
                                     icon = Icons.Rounded.Info,
                                     accent = MaterialTheme.colorScheme.tertiary,
                                     trailingIcon = Icons.AutoMirrored.Rounded.OpenInNew,
@@ -415,17 +450,22 @@ fun SettingsScreen(
                         SwitchRow(
                             shape = shape,
                             title = "Stay connected in the background",
-                            summary = "Keeps a quiet notification so alerts arrive right away. Uses a little battery.",
+                            summary = "A quiet notification keeps your computers connected, so alerts arrive right away. " +
+                                "Its Pause alerts button stops this until you next open Baton.",
                             icon = Icons.Rounded.Sync,
                             checked = s.backgroundConnection,
                             onCheckedChange = { on -> update { it.copy(backgroundConnection = on) } },
                         )
                     }
+                    if (QuickSettingsTile.canRequest) {
+                        item { shape -> QuickSettingsTileRow(shape) }
+                    }
                     item { shape ->
                         ClickRow(
                             shape = shape,
-                            title = "System notification settings",
+                            title = "Android notification settings",
                             summary = "Sounds, channels and lock screen privacy",
+                            icon = Icons.Rounded.Tune,
                             trailingIcon = Icons.AutoMirrored.Rounded.OpenInNew,
                             onClick = { notifications.openSettings() },
                         )
@@ -508,19 +548,21 @@ fun SettingsScreen(
                             SegmentedRow(
                                 shape = shape,
                                 title = "On each computer",
-                                summary = "Needs Node.js 20 or newer, and Claude Code or Codex signed in as usual",
+                                summary = BridgeSetup.REQUIREMENTS,
                                 below = { SetupSteps(Modifier.padding(top = 8.dp)) },
                             )
                         }
                     }
                     item { shape ->
-                        SegmentedRow(
+                        ClickRow(
                             shape = shape,
                             title = "Open-source licences",
-                            summary = "Built with open-source software under the Apache License 2.0: AndroidX, " +
-                                "Jetpack Compose and Material 3, Material Icons, Kotlin, kotlinx.coroutines, " +
-                                "kotlinx.serialization and OkHttp. QR scanning uses the Google Play services code scanner.",
+                            summary = "The software Baton is built with",
                             icon = Icons.AutoMirrored.Rounded.MenuBook,
+                            onClick = {
+                                haptics.play(HapticSignature.Tick)
+                                showLicences = true
+                            },
                         )
                     }
                 }
@@ -536,6 +578,101 @@ fun SettingsScreen(
             }
         }
     }
+
+    if (showLicences) {
+        LicencesSheet(onDismiss = { showLicences = false })
+    }
+}
+
+/**
+ * A notification category's switch. When Android blocks its channel (or all of Baton's notifications), the switch
+ * shows off and disabled, says so, and the row opens Android's settings to fix it: flipping the switch would do
+ * nothing then.
+ */
+@Composable
+private fun ChannelSwitchRow(
+    shape: Shape,
+    title: String,
+    summary: String,
+    icon: ImageVector,
+    blocked: Boolean,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    onFix: () -> Unit,
+) {
+    if (!blocked) {
+        SwitchRow(shape = shape, title = title, summary = summary, icon = icon, checked = checked, onCheckedChange = onCheckedChange)
+        return
+    }
+    val spoken = "$title. Blocked in Android settings"
+    SegmentedRow(
+        shape = shape,
+        title = title,
+        summary = "Blocked in Android settings. Tap to allow.",
+        icon = icon,
+        accent = MaterialTheme.colorScheme.error,
+        interaction = Modifier
+            .clickable(onClickLabel = "Open Android settings", role = Role.Button, onClick = onFix)
+            .clearAndSetSemantics {
+                contentDescription = spoken
+                role = Role.Button
+                onClick(label = "Open Android settings") {
+                    onFix()
+                    true
+                }
+            },
+        trailing = { Switch(checked = false, onCheckedChange = null, enabled = false) },
+    )
+}
+
+/** Offers Android's "Add tile" dialog (Android 13+), and says when the tile is already there. */
+@Composable
+private fun QuickSettingsTileRow(shape: Shape) {
+    val context = LocalContext.current
+    val haptics = LocalHaptics.current
+    val added by QuickSettingsTile.added.collectAsStateWithLifecycle()
+    var message by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) { QuickSettingsTile.load(context) }
+    val isAdded = added == true
+    val request = {
+        haptics.play(HapticSignature.Press)
+        QuickSettingsTile.request(context) { result ->
+            message = tileAddMessage(result)
+            if (result == TileAddResult.Added) haptics.play(HapticSignature.Approve)
+        }
+    }
+    val summary = message ?: if (isAdded) {
+        "In your Quick Settings: see at a glance whether an agent needs you"
+    } else {
+        "See from the notification shade whether an agent needs you, and jump straight to it"
+    }
+    SegmentedRow(
+        shape = shape,
+        title = "Quick Settings tile",
+        summary = summary,
+        icon = Icons.Rounded.SpaceDashboard,
+        interaction = if (isAdded) {
+            Modifier.semantics(mergeDescendants = true) { }
+        } else {
+            Modifier
+                .clickable(onClickLabel = "Add the Baton tile", role = Role.Button, onClick = request)
+                .semantics(mergeDescendants = true) { }
+        },
+        trailing = {
+            if (isAdded) {
+                Icon(Icons.Rounded.CheckCircle, contentDescription = "Added", tint = LocalBatonColors.current.idle)
+            } else {
+                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Text(
+                        "Add",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        },
+    )
 }
 
 private fun strengthLabel(intensity: Float): String {

@@ -12,12 +12,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -54,7 +57,10 @@ import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
 import com.homycdev.baton.ui.components.AgentAvatar
 
-/** Back · avatar + title + "<machine> › <project> · <model>" · overflow. */
+/**
+ * Back · avatar + title + "<machine> › <project> · <model label>" · Changes (with how many files
+ * changed) · overflow.
+ */
 @Composable
 internal fun SessionTopBar(
     entry: SessionEntry?,
@@ -66,6 +72,9 @@ internal fun SessionTopBar(
     onTakeOver: () -> Unit,
     onResume: () -> Unit,
     onStop: () -> Unit,
+    modelLabel: String? = null,
+    changedFiles: Int = 0,
+    onChanges: () -> Unit = {},
 ) {
     val haptics = LocalHaptics.current
     val scheme = MaterialTheme.colorScheme
@@ -91,7 +100,7 @@ internal fun SessionTopBar(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val subtitle = sessionSubtitle(entry.machineName, session)
+                        val subtitle = sessionSubtitle(entry.machineName, session, modelLabel ?: session.model)
                         if (subtitle.isNotBlank()) {
                             Text(
                                 text = subtitle,
@@ -109,6 +118,19 @@ internal fun SessionTopBar(
             if (entry != null) {
                 val session = entry.session
                 val caps = session.capabilities
+                if (changedFiles > 0) {
+                    IconButton(onClick = {
+                        haptics.play(HapticSignature.Tick)
+                        onChanges()
+                    }) {
+                        BadgedBox(badge = { Badge { Text(if (changedFiles > 99) "99+" else changedFiles.toString()) } }) {
+                            Icon(
+                                Icons.Rounded.Difference,
+                                contentDescription = if (changedFiles == 1) "Changes, 1 file" else "Changes, $changedFiles files",
+                            )
+                        }
+                    }
+                }
                 IconButton(onClick = {
                     haptics.play(HapticSignature.Tick)
                     menuOpen = true

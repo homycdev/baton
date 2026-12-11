@@ -40,6 +40,15 @@ sealed interface Route {
         override val key get() = "machine/$machineId/settings"
     }
 
+    /**
+     * One fan-out (docs/PROTOCOL.md §6): the runs that share [groupId] on every computer, compared side by side,
+     * where the user keeps the best one.
+     */
+    @Serializable @SerialName("fanout")
+    data class FanOut(val groupId: String) : Route {
+        override val key get() = "fanout/$groupId"
+    }
+
     @Serializable @SerialName("settings")
     data object Settings : Route { override val key get() = "settings" }
 
@@ -55,6 +64,34 @@ sealed interface Route {
 }
 
 val Route.isTab: Boolean get() = this is Route.Home || this is Route.Inbox || this is Route.Machines
+
+/** Which way the app moves between two screens; picks the screen transition. */
+enum class NavDirection {
+    /** A screen opens on top. */
+    Forward,
+
+    /** Back to the screen below (also while a predictive back gesture previews it). */
+    Back,
+
+    /** Between two tabs. */
+    Switch,
+}
+
+/**
+ * The direction of a change from [from] to [to], judged on [backStack]: the stack after the change, or the
+ * unchanged stack while a back gesture previews the screen below. A screen that left the stack was popped.
+ */
+fun navDirection(backStack: List<Route>, from: Route, to: Route): NavDirection {
+    if (from.isTab && to.isTab) return NavDirection.Switch
+    val fromIndex = backStack.indexOf(from)
+    val toIndex = backStack.indexOf(to)
+    return when {
+        fromIndex < 0 -> NavDirection.Back
+        toIndex < 0 -> NavDirection.Forward
+        toIndex > fromIndex -> NavDirection.Forward
+        else -> NavDirection.Back
+    }
+}
 
 /** Minimal back-stack navigator. Tabs are roots; everything else is pushed on top. */
 @Stable
@@ -83,6 +120,13 @@ class Navigator(initial: List<Route>) {
             return true
         }
         return false
+    }
+
+    /** The screen [pop] would show, or null when back leaves the app (predictive back previews it). */
+    fun peekBack(): Route? = when {
+        backStack.size > 1 -> backStack[backStack.lastIndex - 1]
+        current != Route.Home && current.isTab -> Route.Home
+        else -> null
     }
 
     fun selectTab(tab: Route) {

@@ -38,6 +38,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallExtendedFloatingActionButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
@@ -78,6 +79,10 @@ import com.homycdev.baton.haptics.LocalHaptics
 import com.homycdev.baton.ui.components.ApprovalCard
 import com.homycdev.baton.ui.screens.computer.BooleanMapSaver
 import com.homycdev.baton.ui.screens.computer.rememberComputerRenamer
+import com.homycdev.baton.ui.screens.fanout.FanOutBoard
+import com.homycdev.baton.ui.screens.fanout.buildFanOutBoards
+import com.homycdev.baton.ui.screens.fanout.homeFanOuts
+import com.homycdev.baton.ui.screens.fanout.rememberFanOutStore
 import com.homycdev.baton.ui.theme.groupedItemShape
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -94,10 +99,13 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   approval, then unread failed and finished turns, each naming "Computer › project".
  * - "Computers": a card per computer (online first) with live counts. Its "Recent chats" dropdown
  *   lists the latest chats; the card opens the computer's own screen with every chat by project.
+ * - "Fan-outs": a compact card per running fan-out (one task on several agents) with a dot per
+ *   run; once every run finished it moves to "Needs you" until the user keeps one.
  * - Pull to refresh reconnects every computer; the FAB starts a new session.
  *
  * [onOpenMachine] opens a computer's screen and [onOpenMachineSettings] its settings; without
- * them the cards fall back to [onOpenMachines] (the Computers tab).
+ * them the cards fall back to [onOpenMachines] (the Computers tab). [onOpenFanOut] opens a
+ * fan-out; without it fan-out cards open their first run.
  */
 @Composable
 fun HomeScreen(
@@ -109,6 +117,7 @@ fun HomeScreen(
     onOpenMachines: (() -> Unit)? = null,
     onOpenMachine: ((machineId: String) -> Unit)? = null,
     onOpenMachineSettings: ((machineId: String) -> Unit)? = null,
+    onOpenFanOut: ((groupId: String) -> Unit)? = null,
 ) {
     val container = LocalAppContainer.current
     val repo = container.repository
@@ -118,9 +127,28 @@ fun HomeScreen(
     val machines by repo.machines.collectAsStateWithLifecycle()
     val sessions by repo.sessions.collectAsStateWithLifecycle()
     val approvals by repo.approvals.collectAsStateWithLifecycle()
+    val fanOutStore = rememberFanOutStore()
+    val fanOutMemory by fanOutStore.memory.collectAsStateWithLifecycle()
     val now = rememberScreenClock()
 
-    val model = remember(machines, sessions, approvals, now) { buildHomeModel(machines, sessions, approvals, now) }
+    val fanOuts = remember(sessions, approvals, fanOutMemory, now) {
+        val memory = fanOutMemory
+        homeFanOuts(
+            boards = buildFanOutBoards(sessions, approvals, memory?.launches.orEmpty(), memory?.choices.orEmpty()),
+            now = now,
+            choicesKnown = memory != null,
+        )
+    }
+    val model = remember(machines, sessions, approvals, now, fanOuts) {
+        buildHomeModel(
+            machines = machines,
+            sessions = sessions,
+            approvals = approvals,
+            now = now,
+            fanOutsAwaiting = fanOuts.awaiting.size,
+            fanOutSessionKeys = fanOuts.representedSessionKeys,
+        )
+    }
     val subtitle = homeSubtitle(model)
     // Which computer cards the user opened or closed (machine id → open); others follow their default.
     var expandChoices by rememberSaveable(stateSaver = BooleanMapSaver) { mutableStateOf(emptyMap<String, Boolean>()) }
@@ -129,13 +157,28 @@ fun HomeScreen(
     val responder = rememberApprovalResponder(snackbar)
     val uiScope = rememberCoroutineScope()
     val renamer = rememberComputerRenamer(snackbar)
-    val onSessionAction = rememberSessionQuickActions(sessions, snackbar, onOpenSession)
+    val onSessionAction = rememberSessionQuickActions(sessions, snackbar, onOpenSession, onOpenFanOut)
     val openComputer: (String) -> Unit = { id ->
         haptics.play(HapticSignature.Tick)
         if (onOpenMachine != null) onOpenMachine(id) else onOpenMachines?.invoke()
     }
     val openComputerSettings: (String) -> Unit = { id ->
         if (onOpenMachineSettings != null) onOpenMachineSettings(id) else openComputer(id)
+    }
+    val openFanOut: (FanOutBoard) -> Unit = { board ->
+        haptics.play(HapticSignature.Tick)
+        if (onOpenFanOut != null) {
+            onOpenFanOut(board.groupId)
+        } else {
+            board.started.firstOrNull()?.let { onOpenSession(it.machineId, it.entry.session.id) }
+        }
+    }
+    val dismissFanOut: (FanOutBoard) -> Unit = { board ->
+        fanOutStore.dismiss(board.groupId)
+        uiScope.launch {
+            val result = snackbar.showSnackbar("Taken off Home", actionLabel = "Undo", withDismissAction = true)
+            if (result == SnackbarResult.ActionPerformed) fanOutStore.reopen(board.groupId)
+        }
     }
 
     LaunchedEffect(approvals) { responder.retain(approvals.mapTo(HashSet()) { it.key }) }
@@ -227,7 +270,8 @@ fun HomeScreen(
             ) {
                 SmallExtendedFloatingActionButton(
                     text = { Text("New session") },
-                    icon = { Icon(Icons.Rounded.Add, contentDescription = if (fabExpanded) null else "New session") },
+                    // The expanded label is hidden from TalkBack by the FAB itself: the icon carries the name.
+                    icon = { Icon(Icons.Rounded.Add, contentDescription = "New session") },
                     onClick = {
                         haptics.play(HapticSignature.Press)
                         onNewSession(onlineMachines.singleOrNull()?.id)
@@ -322,6 +366,19 @@ fun HomeScreen(
                                     inFlight = responder.isInFlight(entry.key),
                                 )
                             }
+                            items(fanOuts.awaiting, key = { "f:" + it.groupId }, contentType = { "fanout" }) { board ->
+                                FanOutCard(
+                                    board = board,
+                                    awaiting = true,
+                                    now = now,
+                                    shape = FanOutCardShape,
+                                    onOpen = { openFanOut(board) },
+                                    onDismiss = { dismissFanOut(board) },
+                                    modifier = Modifier
+                                        .animateItem(itemFadeIn, itemPlacement, itemFadeOut)
+                                        .padding(bottom = 8.dp),
+                                )
+                            }
                             val attention = model.waiting + model.unread
                             itemsIndexed(attention, key = { _, e -> "s:" + e.key }, contentType = { _, _ -> "session" }) { i, e ->
                                 SessionCard(
@@ -332,6 +389,28 @@ fun HomeScreen(
                                     onAction = { onSessionAction(e, it) },
                                     emphasis = triageOf(e, emptyList()),
                                     context = CardContext.Triage,
+                                    modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
+                                )
+                            }
+                        }
+
+                        // ---------------------------------------------------------------- Fan-outs
+                        if (fanOuts.running.isNotEmpty()) {
+                            item(key = "h:fanouts", contentType = "header") {
+                                SectionHeader(
+                                    title = "Fan-outs",
+                                    count = fanOuts.running.size,
+                                    modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
+                                )
+                            }
+                            itemsIndexed(fanOuts.running, key = { _, b -> "f:" + b.groupId }, contentType = { _, _ -> "fanout" }) { i, board ->
+                                FanOutCard(
+                                    board = board,
+                                    awaiting = false,
+                                    now = now,
+                                    shape = groupedItemShape(i, fanOuts.running.size),
+                                    onOpen = { openFanOut(board) },
+                                    onDismiss = { dismissFanOut(board) },
                                     modifier = Modifier.animateItem(itemFadeIn, itemPlacement, itemFadeOut),
                                 )
                             }

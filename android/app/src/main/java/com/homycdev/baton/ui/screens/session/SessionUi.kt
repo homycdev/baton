@@ -12,20 +12,29 @@ import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Terminal
+import android.content.Context
+import android.provider.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.homycdev.baton.data.protocol.Agent
 import com.homycdev.baton.data.protocol.AgentInfo
 import com.homycdev.baton.data.protocol.ErrorCodes
+import com.homycdev.baton.data.protocol.ModelOption
 import com.homycdev.baton.data.protocol.Origin
 import com.homycdev.baton.data.protocol.Session
 import com.homycdev.baton.data.protocol.ToolKind
 import com.homycdev.baton.data.repo.BatonException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -151,11 +160,11 @@ internal fun originLabel(origin: Origin): String = when (origin) {
 internal fun sessionTitle(session: Session): String =
     session.title.trim().ifEmpty { session.projectName.trim() }.ifEmpty { "${session.agent.displayName} session" }
 
-/** "MacBook Pro › baton · opus-5.5" */
-internal fun sessionSubtitle(machineName: String, session: Session): String {
+/** "MacBook Pro › baton · Opus 5.5" ([model] = the model's label when known, audit m7). */
+internal fun sessionSubtitle(machineName: String, session: Session, model: String? = session.model): String {
     val project = session.projectName.ifBlank { session.cwd.substringAfterLast('/') }
     val left = listOf(machineName, project).filter { it.isNotBlank() }.joinToString(" › ")
-    return listOfNotNull(left.takeIf { it.isNotBlank() }, session.model?.takeIf { it.isNotBlank() }).joinToString(" · ")
+    return listOfNotNull(left.takeIf { it.isNotBlank() }, model?.takeIf { it.isNotBlank() }).joinToString(" · ")
 }
 
 /** A permission mode the composer offers. */
@@ -199,6 +208,8 @@ internal fun defaultModeLabel(agent: Agent, id: String): String? = when (agent) 
         "default" -> "Ask"
         "acceptEdits" -> "Auto-edit"
         "plan" -> "Plan"
+        "auto" -> "Auto"
+        "dontAsk" -> "Don't ask"
         "bypassPermissions" -> "Full auto"
         else -> null
     }
@@ -215,9 +226,16 @@ internal fun modeLabel(agent: Agent, modeId: String?, choices: List<ModeChoice>)
     return choices.firstOrNull { it.id == modeId }?.label ?: defaultModeLabel(agent, modeId) ?: modeId
 }
 
-/** "Today · 14:07", "Yesterday · 09:12", "Tue, Mar 4 · 18:30". */
-internal fun transcriptTimeLabel(ts: Long, now: Long = System.currentTimeMillis()): String {
-    val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ts))
+/**
+ * "Today · 14:07", "Yesterday · 9:12 AM", "Tue, Mar 4 · 18:30". [timeFormat] follows the phone's
+ * 12/24-hour setting (audit m5; see [LocalTimeFormat]).
+ */
+internal fun transcriptTimeLabel(
+    ts: Long,
+    now: Long = System.currentTimeMillis(),
+    timeFormat: java.text.DateFormat = SimpleDateFormat("HH:mm", Locale.getDefault()),
+): String {
+    val time = timeFormat.format(Date(ts))
     val day = Calendar.getInstance().apply { timeInMillis = ts }
     val today = Calendar.getInstance().apply { timeInMillis = now }
     val sameYear = day.get(Calendar.YEAR) == today.get(Calendar.YEAR)
@@ -246,4 +264,38 @@ internal fun rememberNow(enabled: Boolean): Long {
         }
     }
     return now
+}
+
+/** The phone's time format (12 or 24 hour), provided once by the Session screen. */
+internal val LocalTimeFormat = staticCompositionLocalOf<java.text.DateFormat> { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+@Composable
+internal fun rememberTimeFormat(): java.text.DateFormat {
+    val context = LocalContext.current
+    return remember(context) { android.text.format.DateFormat.getTimeFormat(context) }
+}
+
+/** The system "Remove animations" setting is on: no looping motion on the Session screen (audit m16). */
+internal val LocalReducedMotion = staticCompositionLocalOf { false }
+
+@Composable
+internal fun rememberReducedMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) { reducedMotion(context) }
+}
+
+private fun reducedMotion(context: Context): Boolean =
+    Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+
+/**
+ * Where requests to the computer run: they finish even when the user leaves the screen right after
+ * tapping (results that update the UI go back through the screen's own scope).
+ */
+internal val sessionRequestScope: CoroutineScope
+    get() = ProcessLifecycleOwner.get().lifecycleScope
+
+/** The model's label from the agent's list ("Opus 5.5"), else its id. */
+internal fun modelLabel(models: List<ModelOption>, id: String?): String? {
+    if (id.isNullOrBlank()) return models.firstOrNull { it.isDefault == true }?.let { it.label.ifBlank { it.id } }
+    return models.firstOrNull { it.id == id }?.label?.takeIf { it.isNotBlank() } ?: id
 }

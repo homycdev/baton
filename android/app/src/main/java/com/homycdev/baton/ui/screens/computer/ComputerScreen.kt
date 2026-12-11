@@ -146,6 +146,7 @@ private val KeySetSaver: Saver<Set<String>, Any> = listSaver(
  * One computer: every chat on it, grouped by project (the folder it runs in), newest activity
  * first. Search, filter chips, collapsible project sections with "Show older" and a "+" that starts
  * a session in that project. The title's pencil renames the computer; the gear opens its settings.
+ * Fan-out runs offer "Compare fan-out runs" ([onOpenFanOut]) in their long-press menu.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -157,6 +158,7 @@ fun ComputerScreen(
     onOpenSettings: () -> Unit,
     onPair: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenFanOut: ((groupId: String) -> Unit)? = null,
 ) {
     val repo = LocalAppContainer.current.repository
     val haptics = LocalHaptics.current
@@ -202,7 +204,7 @@ fun ComputerScreen(
     val snackbar = remember { SnackbarHostState() }
     val uiScope = rememberCoroutineScope()
     val renamer = rememberComputerRenamer(snackbar)
-    val onSessionAction = rememberSessionQuickActions(mine, snackbar, onOpenSession)
+    val onSessionAction = rememberSessionQuickActions(mine, snackbar, onOpenSession, onOpenFanOut)
     val name = machine?.displayName ?: "Computer"
     val online = machine?.online == true
 
@@ -303,7 +305,8 @@ fun ComputerScreen(
             ) {
                 SmallExtendedFloatingActionButton(
                     text = { Text("New session") },
-                    icon = { Icon(Icons.Rounded.Add, contentDescription = if (fabExpanded) null else "New session on $name") },
+                    // The expanded label is hidden from TalkBack by the FAB itself: the icon carries the name.
+                    icon = { Icon(Icons.Rounded.Add, contentDescription = "New session on $name") },
                     onClick = { newSession(null) },
                     expanded = fabExpanded,
                     containerColor = scheme.primaryContainer,

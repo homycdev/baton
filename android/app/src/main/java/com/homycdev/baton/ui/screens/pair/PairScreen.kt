@@ -36,10 +36,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.GppMaybe
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Link
@@ -80,11 +83,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.platform.LocalAccessibilityManager
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
@@ -109,24 +113,27 @@ import com.homycdev.baton.data.protocol.DEFAULT_PORT
 import com.homycdev.baton.data.protocol.PairingLink
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
+import com.homycdev.baton.ui.screens.machines.BridgeSetup
 import com.homycdev.baton.ui.screens.machines.CommandChip
 import com.homycdev.baton.ui.screens.machines.MorphingShape
 import com.homycdev.baton.ui.screens.machines.SetupSteps
 import com.homycdev.baton.ui.screens.machines.drawMorph
 import com.homycdev.baton.ui.screens.machines.rememberReducedMotion
 import com.homycdev.baton.ui.screens.machines.routeLabel
+import com.homycdev.baton.ui.screens.offline.PhoneConnectivity
 import com.homycdev.baton.ui.theme.BatonCode
 import com.homycdev.baton.ui.theme.LocalBatonColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
 
-private enum class PairStep { Intro, Manual, Progress, Success, Failed }
+private enum class PairStep { Intro, Manual, Review, Progress, Success, Failed }
 
 private data class PairView(val phase: PairPhase, val manual: Boolean) {
     val step: PairStep
         get() = when (phase) {
             PairPhase.Idle, is PairPhase.Confirm -> if (manual) PairStep.Manual else PairStep.Intro
+            is PairPhase.ReviewLink -> PairStep.Review
             is PairPhase.Probing, is PairPhase.Pairing -> PairStep.Progress
             is PairPhase.Success -> PairStep.Success
             is PairPhase.Failed -> PairStep.Failed
@@ -135,7 +142,11 @@ private data class PairView(val phase: PairPhase, val manual: Boolean) {
 
 /**
  * Pair a computer: scan the bridge's QR code (Google code scanner, no camera permission), or enter
- * address + code and confirm the certificate fingerprint. Opened with [initialLink] it pairs at once.
+ * address + code and confirm the certificate fingerprint. Opened with [initialLink] (a link from
+ * another app, a web page or the system camera) it first shows what the link would pair with, and
+ * pairs only after the user checked it. Demo mode stays on until a pairing succeeds.
+ *
+ * After a success, [onStartSession] (when given) offers "Start a session on <computer>".
  */
 @Composable
 fun PairScreen(
@@ -143,6 +154,7 @@ fun PairScreen(
     initialLink: String?,
     onDone: () -> Unit,
     onBack: () -> Unit,
+    onStartSession: ((machineId: String) -> Unit)? = null,
 ) {
     val container = LocalAppContainer.current
     val haptics = LocalHaptics.current
@@ -153,7 +165,10 @@ fun PairScreen(
 
     val instanceId = rememberSaveable { UUID.randomUUID().toString() }
     val flows: PairFlows = viewModel(key = "baton.pair.flows") { PairFlows() }
-    val flow = remember(instanceId) { flows.get(instanceId, container.repository, container.settings) }
+    val appContext = context.applicationContext
+    val flow = remember(instanceId) {
+        flows.get(instanceId, container.repository, container.settings) { PhoneConnectivity.isOnlineNow(appContext) }
+    }
     DisposableEffect(flows, instanceId) {
         onDispose { if (activity?.isChangingConfigurations != true) flows.release(instanceId) }
     }
@@ -176,7 +191,8 @@ fun PairScreen(
         if (initialLink != null && !flow.initialLinkHandled) {
             flow.initialLinkHandled = true
             val link = PairingLink.parse(initialLink)
-            if (link != null) flow.pairLink(link) else flow.fail(invalidLinkProblem(), manual = false)
+            // Anything can open a baton:// link: show what it would pair with before sending the code.
+            if (link != null) flow.review(link, external = true) else flow.fail(invalidLinkProblem(), manual = false)
         }
     }
     LaunchedEffect(phase) {
@@ -246,7 +262,7 @@ fun PairScreen(
     fun goBack() {
         when (phase) {
             is PairPhase.Success -> finish()
-            is PairPhase.Probing, is PairPhase.Pairing, is PairPhase.Failed, is PairPhase.Confirm -> flow.reset()
+            is PairPhase.Probing, is PairPhase.Pairing, is PairPhase.Failed, is PairPhase.Confirm, is PairPhase.ReviewLink -> flow.reset()
             PairPhase.Idle -> if (manual) manual = false else onBack()
         }
     }
@@ -303,13 +319,46 @@ fun PairScreen(
                     },
                     onPairLink = { link ->
                         haptics.play(HapticSignature.Press)
-                        flow.pairLink(link)
+                        // A pasted link came from somewhere else: check it like a link from another app.
+                        flow.review(link, external = false)
                     },
                     onScan = ::startScan,
                 )
+                PairStep.Review -> (view.phase as? PairPhase.ReviewLink)?.let { review ->
+                    ReviewStep(
+                        review = review,
+                        demoMode = settings.demoMode,
+                        onPair = {
+                            haptics.play(HapticSignature.Press)
+                            flow.confirmLink()
+                        },
+                        onCancel = {
+                            haptics.play(HapticSignature.Tick)
+                            flow.reset()
+                        },
+                    )
+                }
                 PairStep.Progress -> ProgressStep(view.phase, onCancel = { flow.reset() })
                 PairStep.Success -> (view.phase as? PairPhase.Success)?.let { success ->
-                    SuccessStep(name = success.machine.name, onDone = ::finish)
+                    SuccessStep(
+                        name = success.machine.name,
+                        onDone = ::finish,
+                        onStartSession = onStartSession?.let { start ->
+                            {
+                                if (!flow.finished) {
+                                    flow.finished = true
+                                    haptics.play(HapticSignature.Press)
+                                    start(success.machine.id)
+                                }
+                            }
+                        },
+                        onPairAnother = {
+                            haptics.play(HapticSignature.Tick)
+                            manual = false
+                            code = TextFieldValue("")
+                            flow.reset()
+                        },
+                    )
                 }
                 PairStep.Failed -> (view.phase as? PairPhase.Failed)?.let { failed ->
                     FailedStep(
@@ -473,7 +522,7 @@ private fun ManualStep(
     StepLayout(
         actions = {
             PrimaryAction(
-                text = if (pastedLink != null) "Pair with link" else "Continue",
+                text = if (pastedLink != null) "Check this link" else "Continue",
                 onClick = submit,
                 enabled = ready,
                 icon = { Icon(if (pastedLink != null) Icons.Rounded.Link else Icons.Rounded.Fingerprint, contentDescription = null) },
@@ -607,52 +656,180 @@ private fun ProgressStep(phase: PairPhase, onCancel: () -> Unit) {
 }
 
 @Composable
-private fun SuccessStep(name: String, onDone: () -> Unit) {
+private fun SuccessStep(
+    name: String,
+    onDone: () -> Unit,
+    onStartSession: (() -> Unit)?,
+    onPairAnother: () -> Unit,
+) {
     val cs = MaterialTheme.colorScheme
-    val accessibility = LocalAccessibilityManager.current
-    LaunchedEffect(Unit) {
-        val wait = accessibility?.calculateRecommendedTimeoutMillis(
-            originalTimeoutMillis = 3_500,
-            containsIcons = true,
-            containsText = true,
-            containsControls = true,
-        ) ?: 3_500L
-        delay(wait)
-        onDone()
-    }
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+    StepLayout(
+        actions = {
+            if (onStartSession != null) {
+                PrimaryAction(
+                    text = "Start a session on $name",
+                    onClick = onStartSession,
+                    icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onPairAnother, shapes = ButtonDefaults.shapes(), modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Pair another")
+                    }
+                    TextButton(onClick = onDone, shapes = ButtonDefaults.shapes(), modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Done")
+                    }
+                }
+            } else {
+                PrimaryAction("Done", onDone, icon = { Icon(Icons.Rounded.Check, contentDescription = null) })
+                TextButton(onClick = onPairAnother, shapes = ButtonDefaults.shapes(), modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Pair another computer")
+                }
+            }
+        },
     ) {
-        SuccessBurst(Modifier.size(200.dp))
-        Spacer(Modifier.height(24.dp))
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            SuccessBurst(Modifier.size(200.dp))
+            Spacer(Modifier.height(24.dp))
+            Text(
+                "Paired with $name",
+                style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.semantics {
+                    heading()
+                    liveRegion = LiveRegionMode.Polite
+                },
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Its sessions now show up on the Sessions tab. Start a new one there any time, or right here.",
+                style = MaterialTheme.typography.bodyLarge,
+                color = cs.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.widthIn(max = 420.dp),
+            )
+        }
+    }
+}
+
+/**
+ * What a pairing link from outside Baton would pair with: the computer's name, its address and its certificate
+ * fingerprint, to compare with the computer before anything is sent.
+ */
+@Composable
+private fun ReviewStep(review: PairPhase.ReviewLink, demoMode: Boolean, onPair: () -> Unit, onCancel: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val link = review.link
+    val addresses = remember(link.hosts) { linkAddresses(link.hosts) }
+    StepLayout(
+        actions = {
+            PrimaryAction(
+                text = "Pair with ${link.name}",
+                onClick = onPair,
+                icon = { Icon(Icons.Rounded.Link, contentDescription = null) },
+            )
+            TextButton(onClick = onCancel, shapes = ButtonDefaults.shapes(), modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("Cancel")
+            }
+        },
+    ) {
+        Box(
+            Modifier
+                .size(96.dp)
+                .align(Alignment.CenterHorizontally)
+                .clearAndSetSemantics { },
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(shape = MaterialShapes.Cookie9Sided.toShape(), color = cs.tertiaryContainer, modifier = Modifier.fillMaxSize()) {}
+            Icon(Icons.Rounded.GppMaybe, contentDescription = null, tint = cs.onTertiaryContainer, modifier = Modifier.size(40.dp))
+        }
+        Spacer(Modifier.height(20.dp))
         Text(
-            "Paired with $name",
+            "Pair with ${link.name}?",
             style = MaterialTheme.typography.headlineSmall,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            modifier = Modifier.semantics { heading() },
         )
         Spacer(Modifier.height(8.dp))
+        Text(linkSourceNote(review.external), style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant)
+        Spacer(Modifier.height(20.dp))
+        Surface(shape = MaterialTheme.shapes.large, color = cs.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                ReviewRow(Icons.Rounded.Computer, "Computer") {
+                    Text(link.name, style = MaterialTheme.typography.bodyLarge)
+                }
+                ReviewRow(Icons.Rounded.Dns, if (addresses.size > 1) "Addresses" else "Address") {
+                    addresses.forEachIndexed { i, address ->
+                        Text(
+                            address,
+                            style = if (i == 0) BatonCode.body else BatonCode.small,
+                            color = if (i == 0) cs.onSurface else cs.onSurfaceVariant,
+                        )
+                    }
+                    Text("Port ${link.port}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                }
+                ReviewRow(Icons.Rounded.Fingerprint, "Fingerprint") {
+                    FingerprintBlocks(link.fingerprint, Modifier.padding(top = 4.dp))
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
         Text(
-            "Its sessions now show up on the Sessions tab, and you can start new ones from there.",
-            style = MaterialTheme.typography.bodyLarge,
+            "Your computer prints its fingerprint under the pairing QR code (run ${BridgeSetup.NEW_CODE} to show it " +
+                "again). Pair only if every block matches.",
+            style = MaterialTheme.typography.bodyMedium,
             color = cs.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.widthIn(max = 420.dp),
         )
-        Spacer(Modifier.height(28.dp))
-        Button(
-            onClick = onDone,
-            shapes = ButtonDefaults.shapes(),
-            modifier = Modifier.heightIn(min = 48.dp),
-        ) {
-            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Done")
+        if (demoMode) {
+            Spacer(Modifier.height(16.dp))
+            Surface(shape = MaterialTheme.shapes.medium, color = cs.secondaryContainer, contentColor = cs.onSecondaryContainer) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Info, contentDescription = null)
+                    Spacer(Modifier.width(12.dp))
+                    Text("Demo mode turns off once this computer is paired.", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun ReviewRow(icon: ImageVector, label: String, content: @Composable ColumnScope.() -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Row(verticalAlignment = Alignment.Top) {
+        Icon(icon, contentDescription = null, tint = cs.primary, modifier = Modifier.padding(top = 2.dp).size(20.dp))
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f).semantics(mergeDescendants = true) { }, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
+            content()
+        }
+    }
+}
+
+/** A SHA-256 fingerprint in 4-hex blocks, two halves like the two lines the terminal prints. */
+@Composable
+private fun FingerprintBlocks(fingerprint: String, modifier: Modifier = Modifier) {
+    val cs = MaterialTheme.colorScheme
+    val blocks = remember(fingerprint) { fingerprintBlocks(fingerprint) }
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = LocalBatonColors.current.codeBg,
+        modifier = modifier
+            .fillMaxWidth()
+            .clearAndSetSemantics { contentDescription = "Fingerprint: " + fingerprintSpoken(fingerprint) },
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+            blocks.chunked(8).forEachIndexed { index, half ->
+                if (index > 0) Spacer(Modifier.height(10.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    maxItemsInEachRow = 4,
+                ) {
+                    half.forEach { block ->
+                        Text(block, style = BatonCode.body.copy(fontSize = 15.sp, letterSpacing = 1.sp), color = cs.onSurface)
+                    }
+                }
+            }
         }
     }
 }
@@ -721,7 +898,9 @@ private fun FailedStep(
 ) {
     val cs = MaterialTheme.colorScheme
     val problem = failed.problem
-    val network = problem.kind in setOf(PairProblemKind.Unreachable, PairProblemKind.UnknownHost, PairProblemKind.Timeout)
+    val network = problem.kind in setOf(
+        PairProblemKind.Unreachable, PairProblemKind.UnknownHost, PairProblemKind.Timeout, PairProblemKind.PhoneOffline,
+    )
     StepLayout(
         actions = {
             when {
@@ -794,7 +973,6 @@ private fun FailedStep(
 @Composable
 private fun FingerprintDialog(confirm: PairPhase.Confirm, onConfirm: () -> Unit, onCancel: () -> Unit) {
     val cs = MaterialTheme.colorScheme
-    val blocks = remember(confirm.fingerprint) { fingerprintBlocks(confirm.fingerprint) }
     AlertDialog(
         onDismissRequest = onCancel,
         icon = { Icon(Icons.Rounded.Fingerprint, contentDescription = null) },
@@ -802,29 +980,7 @@ private fun FingerprintDialog(confirm: PairPhase.Confirm, onConfirm: () -> Unit,
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Compare this fingerprint with the one the bridge shows on the computer. Pair only if they match.")
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = LocalBatonColors.current.codeBg,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .semantics { contentDescription = "Fingerprint: " + fingerprintSpoken(confirm.fingerprint) },
-                ) {
-                    Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                        // Two halves, matching the two lines the terminal prints.
-                        blocks.chunked(8).forEachIndexed { index, half ->
-                            if (index > 0) Spacer(Modifier.height(10.dp))
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                maxItemsInEachRow = 4,
-                            ) {
-                                half.forEach { block ->
-                                    Text(block, style = BatonCode.body.copy(fontSize = 15.sp, letterSpacing = 1.sp), color = cs.onSurface)
-                                }
-                            }
-                        }
-                    }
-                }
+                FingerprintBlocks(confirm.fingerprint)
                 Text("${confirm.host}:${confirm.port}", style = BatonCode.small, color = cs.onSurfaceVariant)
             }
         },

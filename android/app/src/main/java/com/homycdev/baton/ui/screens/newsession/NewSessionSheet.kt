@@ -19,7 +19,6 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -40,8 +39,8 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallSplit
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -50,19 +49,14 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.UnfoldMore
-import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -89,6 +83,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -124,6 +119,8 @@ import com.homycdev.baton.ui.components.AgentAvatar
 import com.homycdev.baton.ui.components.plural
 import com.homycdev.baton.ui.components.relativeTime
 import com.homycdev.baton.ui.components.shortPath
+import com.homycdev.baton.ui.screens.fanout.rememberFanOutStore
+import com.homycdev.baton.ui.screens.fanout.savedLaunch
 import com.homycdev.baton.ui.screens.machines.CommandChip
 import com.homycdev.baton.ui.screens.machines.SegmentedRow
 import com.homycdev.baton.ui.screens.machines.ShapeCluster
@@ -133,8 +130,10 @@ import com.homycdev.baton.ui.theme.LocalBatonColors
 import com.homycdev.baton.ui.theme.groupedItemShape
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.json.Json
 
-private sealed interface ProjectsLoad {
+internal sealed interface ProjectsLoad {
     data object Loading : ProjectsLoad
     data object Offline : ProjectsLoad
     data class Loaded(val projects: List<Project>) : ProjectsLoad
@@ -143,18 +142,34 @@ private sealed interface ProjectsLoad {
 
 private enum class StartPhase { Idle, Starting, Started }
 
-/** One entry of a model / mode / effort menu. [id] null = the agent's default. */
-private data class Choice(val id: String?, val label: String, val description: String? = null)
-
 private const val ProjectsShown = 5
 private const val SearchThreshold = 6
 
+private val SheetJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+    explicitNulls = false
+}
+
+/** Saves a nullable @Serializable value as JSON (rotation, process death). */
+private fun <T : Any> jsonSaver(serializer: KSerializer<T>): Saver<T?, String> = Saver(
+    save = { value -> value?.let { SheetJson.encodeToString(serializer, it) } },
+    restore = { saved -> runCatching { SheetJson.decodeFromString(serializer, saved) }.getOrNull() },
+)
+
+private val OptionsSaver = jsonSaver(RunOptions.serializer())
+private val DraftSaver = jsonSaver(FanOutDraft.serializer())
+
 /**
- * Start a new Claude Code or Codex session: computer, agent, project folder (recent projects or a
- * folder browser), model / mode / effort, and the first prompt (typed or dictated).
+ * Start work on your computers: one agent (computer, agent, its model / effort / permissions / Ultracode, project
+ * folder and the first prompt), or a fan-out ("Fan out": the same prompt on several agents and computers at once,
+ * each run in its own git worktree, then compared side by side).
+ *
+ * The last computer, agent, folders and settings are remembered across restarts ("Full auto" never is). An
+ * untrusted folder gets a warning: Claude Code won't load its settings and hooks.
  *
  * [preselectCwd] (with [preselectMachineId]) opens the sheet on that project folder, e.g. from a
- * project's "+" on the computer screen.
+ * project's "+" on the computer screen. [onStartedFanOut] opens the fan-out once at least one run started.
  */
 @Composable
 fun NewSessionSheet(
@@ -162,41 +177,43 @@ fun NewSessionSheet(
     onDismiss: () -> Unit,
     onStarted: (machineId: String, sessionId: String) -> Unit,
     preselectCwd: String? = null,
+    onStartedFanOut: ((groupId: String) -> Unit)? = null,
 ) {
     val repo = LocalAppContainer.current.repository
     val haptics = LocalHaptics.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val machines by repo.machines.collectAsStateWithLifecycle()
+    val prefsStore = rememberNewSessionPrefsStore()
+    val prefs by prefsStore.prefs.collectAsStateWithLifecycle()
+    val fanOutStore = rememberFanOutStore()
+
+    var fanOut by rememberSaveable { mutableStateOf(false) }
 
     // ---------------------------------------------------------------- computer + agent
-    var machineId by rememberSaveable { mutableStateOf(defaultMachineId(machines, preselectMachineId)) }
+    var machineId by rememberSaveable { mutableStateOf(defaultMachineId(machines, preselectMachineId, prefs?.machineId)) }
+    var agent by rememberSaveable { mutableStateOf(prefs?.agent ?: Agent.Claude) }
+    // The remembered choices arrive from disk; apply them once, unless the sheet already had them.
+    var rememberedApplied by rememberSaveable { mutableStateOf(prefs != null) }
+    LaunchedEffect(prefs) {
+        val p = prefs ?: return@LaunchedEffect
+        if (rememberedApplied) return@LaunchedEffect
+        rememberedApplied = true
+        if (preselectMachineId == null) defaultMachineId(machines, null, p.machineId)?.let { machineId = it }
+        p.agent?.let { agent = it }
+    }
     val machineIds = machines.map { it.id }
     LaunchedEffect(machineIds) {
-        if (machineId == null || machineId !in machineIds) machineId = defaultMachineId(machines, preselectMachineId)
+        if (machineId == null || machineId !in machineIds) machineId = defaultMachineId(machines, preselectMachineId, prefs?.machineId)
     }
     val machine = machines.firstOrNull { it.id == machineId }
     val online = machine?.online == true
     val agents = machine?.info?.agents
-
-    var agent by rememberSaveable { mutableStateOf(NewSessionMemory.agent ?: Agent.Claude) }
     LaunchedEffect(machineId, agents) {
         val known = agents ?: return@LaunchedEffect
         if (!known[agent].available) Agent.entries.firstOrNull { known[it].available }?.let { agent = it }
     }
-
-    // ---------------------------------------------------------------- options (validated on read)
-    val remembered = remember(machineId, agent) { machineId?.let { NewSessionMemory.options(it, agent) } }
-    var model by rememberSaveable(machineId, agent) { mutableStateOf(remembered?.model) }
-    var mode by rememberSaveable(machineId, agent) { mutableStateOf(remembered?.mode) }
-    var effort by rememberSaveable(machineId, agent) { mutableStateOf(remembered?.effort) }
     val agentInfo = agents?.get(agent)
-    val models = agentInfo?.models.orEmpty()
-    val modes = agentInfo?.modes.orEmpty()
-    val efforts = agentInfo?.efforts.orEmpty()
-    val chosenModel = model?.takeIf { id -> models.any { it.id == id } }
-    val chosenMode = mode?.takeIf { id -> modes.any { it.id == id } }
-    val chosenEffort = effort?.takeIf { it in efforts }
 
     // ---------------------------------------------------------------- projects + folder
     var projectsReload by remember { mutableIntStateOf(0) }
@@ -217,24 +234,108 @@ fun NewSessionSheet(
     var cwd by rememberSaveable(machineId) {
         mutableStateOf(
             machineId?.let { id ->
-                preselectCwd?.takeIf { it.isNotBlank() && id == preselectMachineId } ?: NewSessionMemory.folders[id]
+                preselectCwd?.takeIf { it.isNotBlank() && id == preselectMachineId } ?: prefs?.folders?.get(id)
             },
         )
     }
+    // Trust of a folder picked in the folder browser (listed projects carry their own).
+    var browsedTrust by rememberSaveable(machineId) { mutableStateOf<Boolean?>(null) }
     val projects = (projectsLoad as? ProjectsLoad.Loaded)?.projects
     LaunchedEffect(projects) {
         if (cwd == null) projects?.maxByOrNull { it.lastUsed }?.let { cwd = it.path }
     }
+    val cwdTrusted = projects?.firstOrNull { samePath(it.path, cwd) }?.trusted ?: browsedTrust
+
+    // ---------------------------------------------------------------- settings (one agent)
+    // Null until the user changes a setting here: until then the remembered ones for this project apply.
+    var chosenOptions by rememberSaveable(machineId, agent, stateSaver = OptionsSaver) { mutableStateOf<RunOptions?>(null) }
+    val options = (chosenOptions ?: machineId?.let { prefs?.optionsFor(it, agent, cwd) } ?: RunOptions()).validFor(agentInfo)
+
+    // ---------------------------------------------------------------- fan-out
+    val hosts = machines.map { m ->
+        FanOutHost(
+            machineId = m.id,
+            name = m.displayName,
+            online = m.online,
+            agents = Agent.entries.filter { a -> m.info?.agents?.get(a)?.available == true }.toSet(),
+        )
+    }
+    var draft by rememberSaveable(stateSaver = DraftSaver) { mutableStateOf<FanOutDraft?>(null) }
+    var fanProjects by remember { mutableStateOf<Map<String, ProjectsLoad>>(emptyMap()) }
+    var fanReload by remember { mutableIntStateOf(0) }
+    val onlineIds = machines.filter { it.online }.map { it.id }
+    // Online computers join the list; computers that went offline stay while they have runs (the start is blocked).
+    LaunchedEffect(onlineIds) {
+        val d = draft ?: return@LaunchedEffect
+        val keep = d.computers.filter { it.machineId in onlineIds || it.total > 0 }.map { it.machineId }
+        val ids = keep + onlineIds.filter { it !in keep }
+        if (ids != d.computers.map { it.machineId }) draft = d.withComputers(ids)
+    }
+    val fanIds = draft?.computers?.map { it.machineId }.orEmpty()
+    LaunchedEffect(fanOut, fanIds, onlineIds, fanReload) {
+        if (!fanOut) return@LaunchedEffect
+        fanIds.filter { it in onlineIds && fanProjects[it] !is ProjectsLoad.Loaded }.forEach { id ->
+            launch {
+                fanProjects = fanProjects + (id to ProjectsLoad.Loading)
+                val load = repo.projects(id).fold(
+                    onSuccess = { ProjectsLoad.Loaded(it) },
+                    onFailure = { ProjectsLoad.Failed(it.message?.takeIf(String::isNotBlank) ?: "Couldn't load the projects") },
+                )
+                fanProjects = fanProjects + (id to load)
+            }
+        }
+    }
+    // Computers whose folder the user didn't pick follow the first one's project; trust comes from the lists.
+    val primaryCwd = draft?.computers?.firstOrNull { it.folderChosen && it.cwd != null }?.cwd ?: cwd
+    LaunchedEffect(fanProjects, primaryCwd) {
+        val d = draft ?: return@LaunchedEffect
+        var next: FanOutDraft = d
+        for (c in d.computers) {
+            val loaded = (fanProjects[c.machineId] as? ProjectsLoad.Loaded)?.projects ?: continue
+            if (!c.folderChosen) {
+                val match = matchingFolder(primaryCwd, loaded, prefs?.folders?.get(c.machineId))
+                if (match != null && (!samePath(match.path, c.cwd) || match.trusted != c.trusted)) {
+                    next = next.withFolder(c.machineId, match.path, match.trusted, chosen = false)
+                }
+            } else {
+                val listed = loaded.firstOrNull { samePath(it.path, c.cwd) }
+                if (listed != null && listed.trusted != c.trusted) next = next.withFolder(c.machineId, c.cwd, listed.trusted, chosen = true)
+            }
+        }
+        if (next != d) draft = next
+    }
+
+    fun enterFanOut(on: Boolean) {
+        if (on == fanOut) return
+        haptics.play(HapticSignature.Tick)
+        if (on && draft == null) {
+            val saved = prefs?.fanOut?.let { restoredFanOut(it, hosts, prefs?.folders.orEmpty()) }
+            draft = saved ?: defaultFanOut(hosts, machineId, agent, cwd).copy(
+                shared = machineId?.let { id ->
+                    mapOf(agent.wire to (chosenOptions ?: prefs?.optionsFor(id, agent, cwd) ?: RunOptions()))
+                }.orEmpty(),
+            )
+        }
+        fanOut = on
+    }
 
     // ---------------------------------------------------------------- sheet state
-    var browsing by rememberSaveable { mutableStateOf(false) }
+    var browseFor by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     var showAllProjects by rememberSaveable { mutableStateOf(false) }
     var prompt by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
     var phase by remember { mutableStateOf(StartPhase.Idle) }
     var problem by remember { mutableStateOf<StartProblem?>(null) }
     val listState = rememberLazyListState()
-    LaunchedEffect(machineId, agent, cwd) { problem = null }
+    LaunchedEffect(machineId, agent, cwd, fanOut) { problem = null }
+    // Each mode starts at its top.
+    var shownMode by rememberSaveable { mutableStateOf(fanOut) }
+    LaunchedEffect(fanOut) {
+        if (shownMode != fanOut) {
+            shownMode = fanOut
+            listState.scrollToItem(0)
+        }
+    }
 
     val starting = phase == StartPhase.Starting
     val startingState = rememberUpdatedState(starting)
@@ -256,7 +357,7 @@ fun NewSessionSheet(
         haptics.play(HapticSignature.Tick)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            .putExtra(RecognizerIntent.EXTRA_PROMPT, "What should ${agent.displayName} do?")
+            .putExtra(RecognizerIntent.EXTRA_PROMPT, if (fanOut) "What should the agents do?" else "What should ${agent.displayName} do?")
         try {
             speech.launch(intent)
         } catch (e: ActivityNotFoundException) {
@@ -264,18 +365,42 @@ fun NewSessionSheet(
         }
     }
 
+    /** "Full auto" asks for the device credential first. */
+    fun confirmFullAuto(forAgent: Agent, apply: () -> Unit) {
+        scope.launch {
+            val confirmed = SecureConfirm.confirm(
+                context,
+                "Turn on Full auto?",
+                "${forAgent.displayName} will edit files and run commands without asking you first",
+            )
+            if (confirmed) {
+                apply()
+                haptics.play(HapticSignature.Armed)
+            }
+        }
+    }
+
+    fun changeOptions(next: RunOptions) {
+        haptics.play(HapticSignature.Tick)
+        chosenOptions = next
+    }
+
     val promptText = prompt.text.trim()
     val agentAvailable = agentInfo?.available ?: online
-    val blocker: String? = when {
+    val singleBlocker: String? = when {
         machine == null -> null
         !online -> "${machine.displayName} is offline"
         !agentAvailable -> "${agentProductName(agent)} isn't available on ${machine.displayName}"
         cwd == null -> "Choose a project folder"
         else -> null
     }
-    val canStart = machine != null && blocker == null && promptText.isNotEmpty() && phase == StartPhase.Idle
+    val currentDraft = draft
+    val fanBlocker = if (currentDraft == null) "Add at least two runs" else fanOutBlocker(currentDraft, hosts)
+    val blocker = if (fanOut) fanBlocker else singleBlocker
+    val canStart = (if (fanOut) currentDraft != null else machine != null) && blocker == null &&
+        promptText.isNotEmpty() && phase == StartPhase.Idle
 
-    fun start() {
+    fun startOne() {
         val target = machine ?: return
         val dir = cwd ?: return
         if (!canStart) return
@@ -283,18 +408,20 @@ fun NewSessionSheet(
         phase = StartPhase.Starting
         problem = null
         val chosenAgent = agent
+        val chosen = options
         val params = StartParams(
             agent = chosenAgent,
             cwd = dir,
             prompt = promptText,
-            model = chosenModel,
-            mode = chosenMode,
-            effort = chosenEffort,
+            model = chosen.model,
+            mode = chosen.mode,
+            effort = chosen.effort,
+            ultracode = if (chosen.ultracode) true else null,
         )
         scope.launch {
             repo.startSession(target.id, params).fold(
                 onSuccess = { session ->
-                    NewSessionMemory.remember(target.id, chosenAgent, dir, chosenModel, chosenMode, chosenEffort)
+                    prefsStore.update { it.withSingleStart(target.id, chosenAgent, dir, chosen) }
                     phase = StartPhase.Started
                     try {
                         sheetState.hide()
@@ -313,37 +440,79 @@ fun NewSessionSheet(
         }
     }
 
-    fun pickMode(choice: Choice) {
-        val id = choice.id
-        if (isFullAuto(id, choice.label) && !isFullAuto(chosenMode)) {
-            scope.launch {
-                val confirmed = SecureConfirm.confirm(
-                    context,
-                    "Turn on Full auto?",
-                    "${agent.displayName} will edit files and run commands without asking you first",
-                )
-                if (confirmed) {
-                    mode = id
-                    haptics.play(HapticSignature.Armed)
-                }
-            }
-        } else {
-            haptics.play(HapticSignature.Tick)
-            mode = id
+    fun startFanOut() {
+        val d = draft ?: return
+        if (!canStart) return
+        haptics.play(HapticSignature.Press)
+        phase = StartPhase.Starting
+        problem = null
+        val text = promptText
+        val targets = d.targets { id, a -> machines.firstOrNull { it.id == id }?.info?.agents?.get(a) }
+        val names = machines.associate { it.id to it.displayName }
+        scope.launch {
+            repo.startFanOut(text, targets, d.isolate).fold(
+                onSuccess = { result ->
+                    val sharing = targets.groupingBy { it.machineId to it.cwd.trim().trimEnd('/') }.eachCount()
+                    fanOutStore.recordLaunch(
+                        savedLaunch(
+                            prompt = text,
+                            result = result,
+                            machineName = { names[it] ?: "Computer" },
+                            worktree = { i ->
+                                val t = targets.getOrNull(i)
+                                t != null && d.isolate && (sharing[t.machineId to t.cwd.trim().trimEnd('/')] ?: 0) > 1
+                            },
+                            now = System.currentTimeMillis(),
+                        ),
+                    )
+                    prefsStore.update {
+                        it.withFanOutStart(
+                            runs = d.computers.flatMap { c -> Agent.entries.map { a -> SavedRunCount(c.machineId, a, c.count(a)) } },
+                            folders = d.computers.mapNotNull { c -> c.cwd?.let { c.machineId to it } }.toMap(),
+                            isolate = d.isolate,
+                            sameSettings = d.sameSettings,
+                            shared = d.shared,
+                        )
+                    }
+                    val first = result.started.firstOrNull()
+                    if (first == null) {
+                        phase = StartPhase.Idle
+                        problem = StartProblem(noneStartedMessage(result.runs.map { r -> RunFailure(r.target.agent, names[r.target.machineId] ?: "Computer", r.error) }))
+                        haptics.play(HapticSignature.Alarm)
+                    } else {
+                        phase = StartPhase.Started
+                        try {
+                            sheetState.hide()
+                        } catch (e: CancellationException) {
+                            // The runs exist: open them anyway.
+                        }
+                        if (onStartedFanOut != null) onStartedFanOut(result.groupId)
+                        else first.session?.let { onStarted(first.target.machineId, it.id) }
+                    }
+                },
+                onFailure = { error ->
+                    if (error is CancellationException) throw error
+                    phase = StartPhase.Idle
+                    problem = StartProblem(error.message?.takeIf { it.isNotBlank() } ?: "Couldn't start the fan-out.")
+                    haptics.play(HapticSignature.Alarm)
+                },
+            )
         }
     }
+
+    val browsing = browseFor?.let { id -> machines.firstOrNull { it.id == id } }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         sheetGesturesEnabled = !starting,
         properties = ModalBottomSheetProperties(
-            shouldDismissOnBackPress = !browsing && !starting,
+            shouldDismissOnBackPress = browsing == null && !starting,
             shouldDismissOnClickOutside = true,
         ),
     ) {
         AnimatedContent(
-            targetState = browsing && machine != null,
+            targetState = browsing != null,
             transitionSpec = {
                 val forward = targetState
                 (slideInHorizontally { w -> if (forward) w / 5 else -w / 5 } + fadeIn()) togetherWith
@@ -352,41 +521,82 @@ fun NewSessionSheet(
             },
             label = "new session page",
         ) { showBrowser ->
-            if (showBrowser && machine != null) {
+            val browsed = browsing
+            if (showBrowser && browsed != null) {
+                val start = if (fanOut) draft?.computer(browsed.id)?.cwd else cwd
                 FolderBrowser(
-                    machineId = machine.id,
-                    machineName = machine.displayName,
-                    startPath = cwd?.let(::parentPath),
-                    onPick = { path ->
-                        cwd = path
-                        browsing = false
+                    machineId = browsed.id,
+                    machineName = browsed.displayName,
+                    startPath = start?.let(::parentPath),
+                    onPick = { path, trusted ->
+                        if (fanOut) {
+                            draft = draft?.withFolder(browsed.id, path, trusted, chosen = true)
+                        } else {
+                            cwd = path
+                            browsedTrust = trusted
+                        }
+                        browseFor = null
                     },
-                    onClose = { browsing = false },
+                    onClose = { browseFor = null },
                 )
             } else if (machines.isEmpty()) {
                 NoComputers(onClose = onDismiss)
             } else {
                 Column(Modifier.fillMaxWidth()) {
                     Text(
-                        "New session",
+                        if (fanOut) "Fan out" else "New session",
                         style = MaterialTheme.typography.headlineSmall,
                         modifier = Modifier
                             .padding(horizontal = 24.dp)
-                            .padding(bottom = 4.dp)
+                            .padding(bottom = 8.dp)
                             .semantics { heading() },
+                    )
+                    ModeSwitch(
+                        fanOut = fanOut,
+                        enabled = !starting,
+                        onSelect = ::enterFanOut,
+                        modifier = Modifier.padding(horizontal = 16.dp),
                     )
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
                         contentPadding = PaddingValues(bottom = 12.dp),
                     ) {
-                        item(key = "computer-label") { FieldLabel("Computer") }
-                        item(key = "computers") {
-                            MachineChips(
+                        val d = draft
+                        if (fanOut && d != null) {
+                            fanOutItems(
+                                draft = d,
                                 machines = machines,
-                                selectedId = machineId,
+                                projects = fanProjects,
                                 enabled = !starting,
-                                onSelect = { id ->
+                                actions = FanOutSetupActions(
+                                    onDraft = { draft = it },
+                                    onBrowse = { id ->
+                                        haptics.play(HapticSignature.Tick)
+                                        browseFor = id
+                                    },
+                                    onReloadProjects = { id ->
+                                        fanProjects = fanProjects - id
+                                        fanReload++
+                                    },
+                                    confirmFullAuto = ::confirmFullAuto,
+                                ),
+                            )
+                        } else {
+                            singleItems(
+                                machines = machines,
+                                machineId = machineId,
+                                machine = machine,
+                                agent = agent,
+                                agents = agents,
+                                options = options,
+                                starting = starting,
+                                projectsLoad = projectsLoad,
+                                cwd = cwd,
+                                cwdTrusted = cwdTrusted,
+                                query = query,
+                                showAllProjects = showAllProjects,
+                                onMachine = { id ->
                                     if (id != machineId) {
                                         haptics.play(HapticSignature.Tick)
                                         machineId = id
@@ -394,66 +604,34 @@ fun NewSessionSheet(
                                         showAllProjects = false
                                     }
                                 },
-                            )
-                        }
-                        item(key = "agent-label") { FieldLabel("Agent") }
-                        item(key = "agent") {
-                            AgentPicker(
-                                selected = agent,
-                                agents = agents,
-                                machineName = machine?.displayName ?: "this computer",
-                                enabled = !starting,
-                                onSelect = { picked ->
+                                onAgent = { picked ->
                                     haptics.play(HapticSignature.Tick)
                                     agent = picked
                                 },
+                                onOptions = ::changeOptions,
+                                onMode = { choice ->
+                                    if (isFullAuto(choice.id, choice.label) && !isFullAuto(options.mode)) {
+                                        confirmFullAuto(agent) { chosenOptions = options.copy(mode = choice.id) }
+                                    } else {
+                                        changeOptions(options.copy(mode = choice.id))
+                                    }
+                                },
+                                onQuery = { query = it },
+                                onShowAll = {
+                                    haptics.play(HapticSignature.Tick)
+                                    showAllProjects = true
+                                },
+                                onFolder = { path ->
+                                    if (path != cwd) haptics.play(HapticSignature.Tick)
+                                    cwd = path
+                                    browsedTrust = null
+                                },
+                                onBrowse = {
+                                    haptics.play(HapticSignature.Tick)
+                                    browseFor = machineId
+                                },
+                                onRetryProjects = { projectsReload++ },
                             )
-                        }
-                        item(key = "project-label") { FieldLabel("Project") }
-                        projectItems(
-                            load = projectsLoad,
-                            machineName = machine?.displayName ?: "this computer",
-                            cwd = cwd,
-                            query = query,
-                            onQuery = { query = it },
-                            showAll = showAllProjects,
-                            onShowAll = {
-                                haptics.play(HapticSignature.Tick)
-                                showAllProjects = true
-                            },
-                            onSelect = { path ->
-                                if (path != cwd) haptics.play(HapticSignature.Tick)
-                                cwd = path
-                            },
-                            onBrowse = {
-                                haptics.play(HapticSignature.Tick)
-                                browsing = true
-                            },
-                            onRetry = { projectsReload++ },
-                            canBrowse = online,
-                        )
-                        if (models.isNotEmpty() || modes.isNotEmpty() || efforts.isNotEmpty()) {
-                            item(key = "options-label") { FieldLabel("Options") }
-                            item(key = "options") {
-                                OptionsGroup(
-                                    models = withDefault(models.map { Choice(if (it.isDefault == true) null else it.id, it.label.ifBlank { it.id }, it.description) }),
-                                    modes = withDefault(modes.map { Choice(if (it.isDefault == true) null else it.id, it.label.ifBlank { it.id }, it.description) }),
-                                    efforts = if (efforts.isEmpty()) emptyList() else withDefault(efforts.map { Choice(it, effortLabel(it)) }),
-                                    model = chosenModel,
-                                    mode = chosenMode,
-                                    effort = chosenEffort,
-                                    enabled = !starting,
-                                    onModel = { choice ->
-                                        haptics.play(HapticSignature.Tick)
-                                        model = choice.id
-                                    },
-                                    onMode = ::pickMode,
-                                    onEffort = { choice ->
-                                        haptics.play(HapticSignature.Tick)
-                                        effort = choice.id
-                                    },
-                                )
-                            }
                         }
                     }
                     Composer(
@@ -462,18 +640,25 @@ fun NewSessionSheet(
                             if (problem != null && value.text != prompt.text) problem = null
                             prompt = value
                         },
-                        agent = agent,
-                        summary = listOfNotNull(
-                            agentProductName(agent),
-                            cwd?.let(::folderName),
-                            machine?.displayName,
-                        ).joinToString(" · "),
+                        placeholder = if (fanOut) "What should the agents do?" else "What should ${agent.displayName} do?",
+                        summary = if (fanOut) {
+                            currentDraft?.let { d -> fanOutSummary(d) { id -> machines.firstOrNull { it.id == id }?.displayName ?: "a computer" } }.orEmpty()
+                        } else {
+                            listOfNotNull(
+                                agentProductName(agent),
+                                options.effort?.let(::effortPhrase) ?: effectiveEffort(null, agentInfo)?.let(::effortPhrase),
+                                if (options.ultracode) "Ultracode" else null,
+                                cwd?.let(::folderName),
+                                machine?.displayName,
+                            ).joinToString(" · ")
+                        },
                         blocker = blocker,
                         problem = problem,
                         canStart = canStart,
                         busy = phase != StartPhase.Idle,
+                        startLabel = if (fanOut) currentDraft?.totalRuns?.takeIf { it >= 2 }?.let { "Start $it runs" } ?: "Start runs" else "Start",
                         onMic = ::dictate,
-                        onStart = ::start,
+                        onStart = { if (fanOut) startFanOut() else startOne() },
                     )
                 }
             }
@@ -481,29 +666,134 @@ fun NewSessionSheet(
     }
 }
 
-/** Adds a "Default" entry (send nothing, the agent decides) unless one of the choices is the default. */
-private fun withDefault(choices: List<Choice>): List<Choice> =
-    if (choices.isEmpty() || choices.any { it.id == null }) choices
-    else listOf(Choice(null, "Default", "The agent's own setting")) + choices
-
-private fun defaultMachineId(machines: List<MachineState>, preselect: String?): String? {
+private fun defaultMachineId(machines: List<MachineState>, preselect: String?, remembered: String?): String? {
     machines.firstOrNull { it.id == preselect }?.let { return it.id }
-    machines.firstOrNull { it.id == NewSessionMemory.machineId && it.online }?.let { return it.id }
+    machines.firstOrNull { it.id == remembered && it.online }?.let { return it.id }
     return (machines.firstOrNull { it.online } ?: machines.firstOrNull())?.id
 }
 
-// ------------------------------------------------------------------------------- sections
+// ------------------------------------------------------------------------------- one agent
 
-@Composable
-private fun FieldLabel(text: String) {
-    Text(
-        text,
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier
-            .padding(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 8.dp)
-            .semantics { heading() },
+private fun LazyListScope.singleItems(
+    machines: List<MachineState>,
+    machineId: String?,
+    machine: MachineState?,
+    agent: Agent,
+    agents: MachineAgents?,
+    options: RunOptions,
+    starting: Boolean,
+    projectsLoad: ProjectsLoad,
+    cwd: String?,
+    cwdTrusted: Boolean?,
+    query: String,
+    showAllProjects: Boolean,
+    onMachine: (String) -> Unit,
+    onAgent: (Agent) -> Unit,
+    onOptions: (RunOptions) -> Unit,
+    onMode: (MenuChoice) -> Unit,
+    onQuery: (String) -> Unit,
+    onShowAll: () -> Unit,
+    onFolder: (String) -> Unit,
+    onBrowse: () -> Unit,
+    onRetryProjects: () -> Unit,
+) {
+    val machineName = machine?.displayName ?: "this computer"
+    item(key = "computer-label") { FieldLabel("Computer") }
+    item(key = "computers") {
+        MachineChips(machines = machines, selectedId = machineId, enabled = !starting, onSelect = onMachine)
+    }
+    item(key = "agent-label") { FieldLabel("Agent") }
+    item(key = "agent") {
+        AgentPicker(
+            selected = agent,
+            agents = agents,
+            machineName = machineName,
+            enabled = !starting,
+            onSelect = onAgent,
+        )
+    }
+    val info = agents?.get(agent)
+    if (info != null && info.available) {
+        item(key = "agent-options:${agent.wire}") {
+            AgentOptions(
+                info = info,
+                options = options,
+                enabled = !starting,
+                onModel = { onOptions(options.copy(model = it)) },
+                onEffort = { onOptions(options.copy(effort = it)) },
+                onMode = onMode,
+                onUltracode = { onOptions(options.copy(ultracode = it)) },
+                ultracodeShape = RoundedCornerShape(20.dp),
+                // Chips line up with the agent buttons above; the Ultracode card with the project cards below.
+                chipsPadding = PaddingValues(horizontal = 8.dp),
+                modifier = Modifier.padding(horizontal = 16.dp).padding(top = 12.dp).animateItem(),
+            )
+        }
+    }
+    item(key = "project-label") { FieldLabel("Project") }
+    projectItems(
+        load = projectsLoad,
+        machineName = machineName,
+        cwd = cwd,
+        query = query,
+        onQuery = onQuery,
+        showAll = showAllProjects,
+        onShowAll = onShowAll,
+        onSelect = onFolder,
+        onBrowse = onBrowse,
+        onRetry = onRetryProjects,
+        canBrowse = machine?.online == true,
     )
+    if (agent == Agent.Claude && cwdTrusted == false && cwd != null) {
+        item(key = "trust:$cwd") {
+            TrustWarning(cwd, Modifier.padding(horizontal = 16.dp).padding(top = 10.dp).animateItem())
+        }
+    }
+}
+
+/** One agent or a fan-out, as a connected pair of toggle buttons. */
+@Composable
+private fun ModeSwitch(fanOut: Boolean, enabled: Boolean, onSelect: (Boolean) -> Unit, modifier: Modifier = Modifier) {
+    data class Mode(val fanOut: Boolean, val label: String, val icon: ImageVector)
+    val modes = listOf(Mode(false, "One agent", Icons.Rounded.Person), Mode(true, "Fan out", Icons.AutoMirrored.Rounded.CallSplit))
+    ButtonGroup(
+        overflowIndicator = { menuState -> ButtonGroupDefaults.OverflowIndicator(menuState) },
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+    ) {
+        modes.forEachIndexed { index, mode ->
+            customItem(
+                buttonGroupContent = {
+                    val interaction = remember { MutableInteractionSource() }
+                    ToggleButton(
+                        checked = fanOut == mode.fanOut,
+                        onCheckedChange = { onSelect(mode.fanOut) },
+                        enabled = enabled,
+                        shapes = if (index == 0) ButtonGroupDefaults.connectedLeadingButtonShapes()
+                        else ButtonGroupDefaults.connectedTrailingButtonShapes(),
+                        interactionSource = interaction,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .animateWidth(interaction),
+                    ) {
+                        Icon(if (fanOut == mode.fanOut) Icons.Rounded.Check else mode.icon, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(mode.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                },
+                menuContent = { menuState ->
+                    DropdownMenuItem(
+                        text = { Text(mode.label) },
+                        onClick = {
+                            onSelect(mode.fanOut)
+                            menuState.dismiss()
+                        },
+                    )
+                },
+            )
+        }
+    }
 }
 
 @Composable
@@ -722,6 +1012,7 @@ private fun LazyListScope.projectItems(
             meta = listOfNotNull(
                 p.sessionCount.takeIf { it > 0 }?.let { plural(it, "chat") },
                 relativeTime(p.lastUsed).takeIf { it.isNotEmpty() },
+                if (p.trusted == false) "not trusted" else null,
             ).joinToString(" · ").ifEmpty { null },
             selected = samePath(p.path, cwd),
             shape = groupedItemShape(offset + i, count),
@@ -799,102 +1090,16 @@ private fun ProjectRow(
 }
 
 @Composable
-private fun OptionsGroup(
-    models: List<Choice>,
-    modes: List<Choice>,
-    efforts: List<Choice>,
-    model: String?,
-    mode: String?,
-    effort: String?,
-    enabled: Boolean,
-    onModel: (Choice) -> Unit,
-    onMode: (Choice) -> Unit,
-    onEffort: (Choice) -> Unit,
-) {
-    val rows = buildList<@Composable (Shape) -> Unit> {
-        if (models.isNotEmpty()) add { shape ->
-            OptionRow(shape, "Model", Icons.Rounded.Memory, models, model, enabled, onModel)
-        }
-        if (modes.isNotEmpty()) add { shape ->
-            OptionRow(shape, "Permissions", Icons.Rounded.Shield, modes, mode, enabled, onMode, warn = isFullAuto(mode))
-        }
-        if (efforts.isNotEmpty()) add { shape ->
-            OptionRow(shape, "Reasoning effort", Icons.Rounded.Psychology, efforts, effort, enabled, onEffort)
-        }
-    }
-    Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        rows.forEachIndexed { index, row -> row(groupedItemShape(index, rows.size)) }
-    }
-}
-
-@Composable
-private fun OptionRow(
-    shape: Shape,
-    title: String,
-    icon: ImageVector,
-    choices: List<Choice>,
-    selectedId: String?,
-    enabled: Boolean,
-    onPick: (Choice) -> Unit,
-    warn: Boolean = false,
-) {
-    val cs = MaterialTheme.colorScheme
-    var expanded by remember { mutableStateOf(false) }
-    val current = choices.firstOrNull { it.id == selectedId } ?: choices.firstOrNull { it.id == null }
-    val currentLabel = current?.label ?: "Default"
-    Box {
-        SegmentedRow(
-            shape = shape,
-            title = title,
-            summary = if (warn) "$currentLabel · runs everything without asking" else currentLabel,
-            icon = if (warn) Icons.Rounded.Warning else icon,
-            accent = if (warn) cs.error else null,
-            enabled = enabled,
-            containerColor = if (warn) cs.errorContainer.copy(alpha = 0.45f) else cs.surfaceContainerHigh,
-            interaction = Modifier.clickable(enabled = enabled, role = Role.DropdownList, onClick = { expanded = true }),
-            trailing = { Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = cs.onSurfaceVariant) },
-        )
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-        ) {
-            choices.forEach { choice ->
-                val isCurrent = choice == current
-                val danger = isFullAuto(choice.id, choice.label)
-                DropdownMenuItem(
-                    text = {
-                        Column(Modifier.padding(vertical = 4.dp)) {
-                            Text(choice.label, color = if (danger) cs.error else Color.Unspecified)
-                            choice.description?.let {
-                                Text(it, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                            }
-                        }
-                    },
-                    leadingIcon = when {
-                        isCurrent -> { { Icon(Icons.Rounded.Check, contentDescription = "Selected") } }
-                        danger -> { { Icon(Icons.Rounded.Bolt, contentDescription = null, tint = cs.error) } }
-                        else -> { { Spacer(Modifier.size(24.dp)) } }
-                    },
-                    onClick = {
-                        expanded = false
-                        if (!isCurrent) onPick(choice)
-                    },
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun Composer(
     prompt: TextFieldValue,
     onPromptChange: (TextFieldValue) -> Unit,
-    agent: Agent,
+    placeholder: String,
     summary: String,
     blocker: String?,
     problem: StartProblem?,
     canStart: Boolean,
     busy: Boolean,
+    startLabel: String,
     onMic: () -> Unit,
     onStart: () -> Unit,
 ) {
@@ -908,7 +1113,7 @@ private fun Composer(
         OutlinedTextField(
             value = prompt,
             onValueChange = onPromptChange,
-            placeholder = { Text("What should ${agent.displayName} do?") },
+            placeholder = { Text(placeholder) },
             trailingIcon = {
                 IconButton(onClick = onMic, enabled = !busy) {
                     Icon(Icons.Rounded.Mic, contentDescription = "Dictate the task")
@@ -967,7 +1172,7 @@ private fun Composer(
                 } else {
                     Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(ButtonDefaults.iconSizeFor(height)))
                     Spacer(Modifier.width(10.dp))
-                    Text("Start", style = ButtonDefaults.textStyleFor(height))
+                    Text(startLabel, style = ButtonDefaults.textStyleFor(height), maxLines = 1)
                 }
             }
         }

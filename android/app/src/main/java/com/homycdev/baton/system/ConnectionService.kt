@@ -31,9 +31,12 @@ import kotlinx.coroutines.launch
 /**
  * Foreground service (type connectedDevice) that keeps the bridge connections alive while Baton is
  * in the background, and owns the ongoing status notification. On Android 16+ that notification
- * is a promoted Live Update while agents are working or waiting (status-bar chip "Allow?", "3/7",
- * "2 busy"; a segmented ProgressStyle for a single plan). Updates are throttled, a user dismissal
- * is respected until something new happens, and the service stops itself when it isn't wanted.
+ * is a promoted Live Update while agents are working (status-bar chip "3/7", "2 busy" or a timer;
+ * a segmented ProgressStyle for a single plan). Requests waiting for the user are never promoted:
+ * they have their own notifications, and the status notification stays quiet then. "Unpin" on the
+ * Live Update demotes it until another session starts working. Updates are throttled, a user
+ * dismissal is respected until something new happens, and the service stops itself when it isn't
+ * wanted.
  */
 class ConnectionService : Service() {
 
@@ -43,6 +46,10 @@ class ConnectionService : Service() {
     private var latest: Notification? = null
     private var shown: StatusPresentation? = null
     private var dismissedAt: StatusPresentation? = null
+
+    /** The running sessions whose Live Update the user unpinned; null when nothing is unpinned. */
+    private var unpinned: Set<SessionRef>? = null
+    private var lastInput: Pair<StatusPresentation, StatusOptions>? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -56,6 +63,12 @@ class ConnectionService : Service() {
         }
         scope.launch { renderStatus(container) }
         scope.launch { dismissals.collect { dismissedAt = shown } }
+        scope.launch {
+            unpins.collect {
+                unpinned = (lastInput?.first ?: shown)?.running ?: emptySet()
+                lastInput?.let { (p, opts) -> render(p, opts) }
+            }
+        }
         scope.launch {
             SystemIntegration.serviceWanted.collectLatest { wanted ->
                 // Debounced: right after a cold start (sticky restart) settings and machines are still loading.
@@ -126,7 +139,12 @@ class ConnectionService : Service() {
     }
 
     private fun render(p: StatusPresentation, opts: StatusOptions) {
-        val promote = opts.liveUpdates && p.active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA
+        lastInput = p to opts
+        // Nothing running any more: the next session that starts gets its Live Update again.
+        if (p.running.isEmpty()) unpinned = null
+        val promote = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+            StatusSummary.shouldPromote(p, opts.liveUpdates, unpinned)
+        if (promote) unpinned = null
         val notification = BatonNotifications.status(this, p, promote, opts.demo)
         latest = notification
         dismissedAt?.let { before ->
@@ -177,6 +195,7 @@ class ConnectionService : Service() {
         internal val running: StateFlow<Boolean> = _running.asStateFlow()
 
         private val dismissals = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        private val unpins = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
         /** Only succeeds while Baton is visible (or otherwise exempt from background-start limits). */
         internal fun start(context: Context): Boolean = try {
@@ -192,6 +211,11 @@ class ConnectionService : Service() {
 
         internal fun onStatusDismissed() {
             dismissals.tryEmit(Unit)
+        }
+
+        /** "Unpin" on the Live Update: keep the status notification, without the status-bar chip, for these sessions. */
+        internal fun onUnpin() {
+            unpins.tryEmit(Unit)
         }
     }
 }

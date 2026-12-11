@@ -1,5 +1,9 @@
 package com.homycdev.baton.ui.screens.lab
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -11,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Gesture
@@ -30,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -129,19 +135,30 @@ fun HapticsLabScreen(onBack: () -> Unit) {
     }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val listState = rememberLazyListState()
+    // The section in view moves into the collapsed bar, so the headers themselves can scroll away (no sticky band).
+    val section by remember(listState, noun) {
+        derivedStateOf { labSectionOf(listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key, noun) }
+    }
+    val motion = MaterialTheme.motionScheme
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
             LargeFlexibleTopAppBar(
                 title = { Text("Haptics Lab") },
-                subtitle = { Text("Feel every vibration Baton makes", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                subtitle = {
+                    AnimatedContent(
+                        targetState = section ?: "Feel every vibration Baton makes",
+                        transitionSpec = { fadeIn(motion.defaultEffectsSpec()) togetherWith fadeOut(motion.fastEffectsSpec()) },
+                        label = "lab section",
+                    ) { text -> Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
                     }
                 },
-                // Flat, so the sticky section headers below read as part of the bar.
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = scheme.surface, scrolledContainerColor = scheme.surface),
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = scheme.surface, scrolledContainerColor = scheme.surfaceContainer),
                 scrollBehavior = scrollBehavior,
             )
         },
@@ -149,7 +166,7 @@ fun HapticsLabScreen(onBack: () -> Unit) {
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { padding ->
         LazyColumn(
-            // Top padding as a modifier: sticky headers pin to the viewport edge, which must sit below the bar.
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(top = padding.calculateTopPadding()),
@@ -181,14 +198,14 @@ fun HapticsLabScreen(onBack: () -> Unit) {
                 }
             }
 
-            stickyHeader(key = "phone-header", contentType = "header") { _ ->
+            item(key = "phone-header", contentType = "header") {
                 SectionHeader("This $noun", Icons.Rounded.Smartphone, subtitle = "What the vibrator reports to Android")
             }
             item(key = "phone", contentType = "phone") {
                 PhoneSection(lab, player, Modifier.padding(horizontal = 16.dp))
             }
 
-            stickyHeader(key = "gallery-header", contentType = "header") { _ ->
+            item(key = "gallery-header", contentType = "header") {
                 SectionHeader("Signatures", Icons.Rounded.Vibration, subtitle = "Render with") {
                     TierChips(
                         selected = forcedTier,
@@ -215,7 +232,7 @@ fun HapticsLabScreen(onBack: () -> Unit) {
                 }
             }
 
-            stickyHeader(key = "playground-header", contentType = "header") { _ ->
+            item(key = "playground-header", contentType = "header") {
                 SectionHeader("Envelope playground", Icons.Rounded.Gesture, subtitle = "Draw a vibration, then feel it")
             }
             item(key = "playground", contentType = "playground") {
@@ -232,7 +249,7 @@ fun HapticsLabScreen(onBack: () -> Unit) {
                 )
             }
 
-            stickyHeader(key = "system-header", contentType = "header") { _ ->
+            item(key = "system-header", contentType = "header") {
                 SectionHeader("System feel", Icons.Rounded.TouchApp, subtitle = "Android's haptics next to Baton's")
             }
             item(key = "system", contentType = "system") {
@@ -248,7 +265,7 @@ fun HapticsLabScreen(onBack: () -> Unit) {
                 )
             }
 
-            stickyHeader(key = "texture-header", contentType = "header") { _ ->
+            item(key = "texture-header", contentType = "header") {
                 SectionHeader("Streaming texture", Icons.Rounded.Grain, subtitle = "What an agent typing feels like")
             }
             item(key = "texture", contentType = "texture") {
@@ -263,7 +280,7 @@ fun HapticsLabScreen(onBack: () -> Unit) {
                 )
             }
 
-            stickyHeader(key = "adb-header", contentType = "header") { _ ->
+            item(key = "adb-header", contentType = "header") {
                 SectionHeader("From a computer", Icons.Rounded.Terminal, subtitle = "Audition vibrations over adb")
             }
             item(key = "adb", contentType = "adb") {

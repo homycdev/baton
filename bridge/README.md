@@ -42,7 +42,7 @@ This runs the bridge in the foreground. The banner shows the computer name, the 
 can use, the certificate fingerprint, which agents were found, and, while no phone is paired, a
 pairing QR code:
 
-1. In the app, open **Machines › Pair a computer › Scan QR** and scan the code.
+1. In the app, open **Computers › Pair a computer › Scan QR** and scan the code.
 2. Or type the 8-character code (`XXXX-XXXX`) shown under the QR code, and check that the
    fingerprint the app shows matches the one in the banner.
 

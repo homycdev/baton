@@ -101,4 +101,26 @@ class MachineTextTest {
         assertEquals("Not installed", agentStatusText(AgentInfo(available = false, error = "codex: command not found")))
         assertEquals("Not signed in", agentStatusText(AgentInfo(available = false, error = "Not signed in")))
     }
+
+    @Test
+    fun setupCommandsFollowTheReadme() {
+        assertEquals(
+            listOf("git clone https://github.com/homycdev/baton.git", "cd baton/bridge", "npm install && npm run build && npm install -g ."),
+            BridgeSetup.install,
+        )
+        assertEquals("baton start", BridgeSetup.START)
+        assertEquals("baton service install", BridgeSetup.SERVICE)
+        assertEquals("baton pair", BridgeSetup.NEW_CODE)
+        val all = BridgeSetup.install + listOf(BridgeSetup.START, BridgeSetup.SERVICE, BridgeSetup.NEW_CODE, BridgeSetup.STATUS)
+        assertTrue("never the unrelated npm package", all.none { "npx" in it })
+        assertTrue(BridgeSetup.REQUIREMENTS.contains("Node.js 22"))
+    }
+
+    @Test
+    fun theComputersSubtitleSaysWhenThePhoneIsOffline() {
+        val links = listOf(LinkState.Offline, LinkState.Offline)
+        assertEquals("This phone is offline", computersSubtitle(links, phoneOnline = false))
+        assertEquals("2 offline", computersSubtitle(links, phoneOnline = true))
+        assertEquals("No computers yet", computersSubtitle(emptyList(), phoneOnline = false))
+    }
 }

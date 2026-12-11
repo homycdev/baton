@@ -25,16 +25,18 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FrontHand
+import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.Pending
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,6 +54,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -116,6 +119,11 @@ private fun ToolCall.hasDetails(latestPlan: Boolean): Boolean = when (kind) {
     else -> !input.isNullOrBlank() || !output.isNullOrBlank() || !diff.isNullOrBlank()
 }
 
+/**
+ * One tool call. [awaitingApproval]: the session has a request waiting for the user, so a pending
+ * call is waiting for them (not running). Multi-agent runs (workflow/task with an orchestration)
+ * render as an [OrchestrationCard]; [onOpenOrchestration] opens their agents sheet.
+ */
 @Composable
 internal fun ToolCard(
     item: TranscriptItem,
@@ -123,11 +131,34 @@ internal fun ToolCard(
     modifier: Modifier = Modifier,
     nested: Boolean = false,
     latestPlan: Boolean = true,
+    awaitingApproval: Boolean = false,
+    onOpenOrchestration: ((itemId: String) -> Unit)? = null,
 ) {
+    val orchestration = tool.orchestration
+    if (orchestration != null && !nested && (tool.kind == ToolKind.Workflow || tool.kind == ToolKind.Task)) {
+        OrchestrationCard(
+            item = item,
+            tool = tool,
+            orchestration = orchestration,
+            onOpen = { onOpenOrchestration?.invoke(item.id) },
+            modifier = modifier,
+        )
+        return
+    }
     val haptics = LocalHaptics.current
     val scheme = MaterialTheme.colorScheme
+    val resize = LocalRowResize.current
     val expandable = tool.hasDetails(latestPlan)
     var expanded by rememberSaveable { mutableStateOf(tool.status == ToolStatus.Error && !tool.output.isNullOrBlank()) }
+    // A command that fails while you watch opens its output (audit p1).
+    var lastStatus by remember { mutableStateOf(tool.status) }
+    LaunchedEffect(tool.status) {
+        if (tool.status == ToolStatus.Error && lastStatus != ToolStatus.Error && !tool.output.isNullOrBlank() && !expanded) {
+            resize?.beforeResize(collapsing = false)
+            expanded = true
+        }
+        lastStatus = tool.status
+    }
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(if (nested) 12.dp else 18.dp),
@@ -141,7 +172,9 @@ internal fun ToolCard(
                 expandable = expandable,
                 expanded = expanded,
                 nested = nested,
+                awaitingApproval = awaitingApproval,
                 onToggle = {
+                    resize?.beforeResize(collapsing = expanded)
                     expanded = !expanded
                     haptics.play(HapticSignature.Tick)
                 },
@@ -168,15 +201,20 @@ private fun ToolHeader(
     expandable: Boolean,
     expanded: Boolean,
     nested: Boolean,
+    awaitingApproval: Boolean,
     onToggle: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val baton = LocalBatonColors.current
-    val active = tool.isActive()
-    val now = rememberNow(active && item.ts > 0)
+    val clock = LocalToolClock.current
+    val pending = tool.status == ToolStatus.Pending
+    val running = tool.status == ToolStatus.Running
+    val now = rememberNow(running)
+    val runStart = if (running || pending) clock.runStart(item.id, pending, item.ts, now) else null
+    // No timer while a call waits (it hasn't run yet), none under a second (audit M4, p1).
     val duration: String? = when {
-        active && item.ts > 0 -> formatDuration((now - item.ts).coerceAtLeast(0))
-        tool.durationMs != null && tool.durationMs > 0 -> formatDuration(tool.durationMs)
+        running && runStart != null -> (now - runStart).takeIf { it >= 1_000 }?.let(::formatDuration)
+        !running && !pending && tool.durationMs != null && tool.durationMs >= 1_000 -> formatDuration(tool.durationMs)
         else -> null
     }
     val stats = remember(tool.diff) { tool.diff?.takeIf { it.isNotBlank() }?.let(::quickDiffStats) }
@@ -209,10 +247,10 @@ private fun ToolHeader(
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             ToolTitle(tool)
-            ToolSubtitle(tool, stats)
+            ToolSubtitle(tool, stats, awaitingApproval)
         }
         Spacer(Modifier.width(8.dp))
-        if (tool.kind == ToolKind.Shell && tool.exitCode != null && !active) {
+        if (tool.kind == ToolKind.Shell && tool.exitCode != null && !tool.isActive()) {
             ExitBadge(tool.exitCode)
             Spacer(Modifier.width(6.dp))
         }
@@ -224,7 +262,7 @@ private fun ToolHeader(
             )
             Spacer(Modifier.width(6.dp))
         }
-        ToolStatusGlyph(tool.status)
+        ToolStatusGlyph(tool.status, awaitingApproval = awaitingApproval)
         if (expandable) {
             Icon(
                 imageVector = Icons.Rounded.ExpandMore,
@@ -256,10 +294,11 @@ private fun ToolTitle(tool: ToolCall) {
             val command = tool.command()
             Text(
                 text = buildAnnotatedString {
-                    withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append("$ ") }
+                    // No break after the prompt, and greedy breaking: "$ ./" never sits alone on a line (audit p1).
+                    withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append("$\u00A0") }
                     append(command)
                 },
-                style = BatonCode.small,
+                style = BatonCode.small.copy(lineBreak = LineBreak.Simple),
                 color = scheme.onSurface,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -297,12 +336,14 @@ private fun ToolTitle(tool: ToolCall) {
 }
 
 @Composable
-private fun ToolSubtitle(tool: ToolCall, stats: DiffStats?) {
+private fun ToolSubtitle(tool: ToolCall, stats: DiffStats?, awaitingApproval: Boolean) {
     val scheme = MaterialTheme.colorScheme
     val baton = LocalBatonColors.current
     val style = MaterialTheme.typography.labelMedium
     when {
         tool.status == ToolStatus.Denied -> Text("Denied", style = style, color = scheme.onSurfaceVariant)
+        tool.status == ToolStatus.Pending && awaitingApproval -> Text("Waiting for your approval", style = style, color = baton.waiting)
+        tool.status == ToolStatus.Pending -> Text("Not started yet", style = style, color = scheme.onSurfaceVariant)
         tool.kind == ToolKind.Shell && tool.isActive() -> {
             val last = remember(tool.output) {
                 tool.output?.lineSequence()?.lastOrNull { it.isNotBlank() }?.trim()?.take(200)
@@ -347,13 +388,15 @@ private fun ToolSubtitle(tool: ToolCall, stats: DiffStats?) {
                 }
             }
         }
-        tool.kind == ToolKind.Mcp && tool.name.isNotBlank() && tool.title.isNotBlank() && tool.name != tool.title -> Text(
-            text = tool.name,
-            style = style,
-            color = scheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        tool.kind == ToolKind.Mcp -> {
+            // "mcp__github__list_pull_requests" → "github" (audit p1); only when the title doesn't say it already.
+            val server = mcpServer(tool.name)
+            if (server != null && !tool.title.contains(server, ignoreCase = true)) {
+                Text("MCP · $server", style = style, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            } else if (server == null && tool.title.isNotBlank() && tool.name.isNotBlank() && tool.name != tool.title) {
+                Text(tool.name, style = style, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
         tool.kind == ToolKind.Task -> Text("Subagent", style = style, color = scheme.onSurfaceVariant)
         else -> Unit
     }
@@ -374,13 +417,17 @@ private fun ExitBadge(code: Int) {
     )
 }
 
+/** Status glyph of a tool call; a pending call waits (a hand while an approval is open), it doesn't spin (audit M4). */
 @Composable
-internal fun ToolStatusGlyph(status: ToolStatus, modifier: Modifier = Modifier) {
+internal fun ToolStatusGlyph(status: ToolStatus, modifier: Modifier = Modifier, awaitingApproval: Boolean = false) {
     val baton = LocalBatonColors.current
     when (status) {
-        ToolStatus.Pending, ToolStatus.Running -> LoadingIndicator(
-            modifier = modifier.size(24.dp).semantics { contentDescription = "Running" },
-        )
+        ToolStatus.Pending -> if (awaitingApproval) {
+            Icon(Icons.Rounded.FrontHand, contentDescription = "Waiting for your approval", tint = baton.waiting, modifier = modifier.size(20.dp))
+        } else {
+            Icon(Icons.Rounded.HourglassTop, contentDescription = "Not started yet", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = modifier.size(20.dp))
+        }
+        ToolStatus.Running -> BusyGlyph(modifier = modifier.size(24.dp), label = "Running")
         ToolStatus.Ok -> Icon(Icons.Rounded.CheckCircle, contentDescription = "Succeeded", tint = baton.idle, modifier = modifier.size(20.dp))
         ToolStatus.Error -> Icon(Icons.Rounded.Cancel, contentDescription = "Failed", tint = baton.error, modifier = modifier.size(20.dp))
         ToolStatus.Denied -> Icon(Icons.Rounded.Block, contentDescription = "Denied", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = modifier.size(20.dp))
@@ -537,10 +584,11 @@ internal fun TodoChecklist(todos: List<TodoEntry>, modifier: Modifier = Modifier
 }
 
 @Composable
-internal fun ExploreGroup(row: TranscriptRow.Explore, modifier: Modifier = Modifier) {
+internal fun ExploreGroup(row: TranscriptRow.Explore, modifier: Modifier = Modifier, awaitingApproval: Boolean = false) {
     val haptics = LocalHaptics.current
     val scheme = MaterialTheme.colorScheme
     val baton = LocalBatonColors.current
+    val resize = LocalRowResize.current
     var expanded by rememberSaveable { mutableStateOf(false) }
     val chevron by animateFloatAsState(if (expanded) 180f else 0f, MaterialTheme.motionScheme.defaultSpatialSpec(), label = "chevron")
     val running = row.running
@@ -556,6 +604,7 @@ internal fun ExploreGroup(row: TranscriptRow.Explore, modifier: Modifier = Modif
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(role = Role.Button, onClickLabel = if (expanded) "Collapse" else "Show files") {
+                        resize?.beforeResize(collapsing = expanded)
                         expanded = !expanded
                         haptics.play(HapticSignature.Tick)
                     }
@@ -589,7 +638,8 @@ internal fun ExploreGroup(row: TranscriptRow.Explore, modifier: Modifier = Modif
                 }
                 Spacer(Modifier.width(8.dp))
                 when {
-                    running -> ToolStatusGlyph(ToolStatus.Running)
+                    row.items.any { it.tool?.status == ToolStatus.Running } -> ToolStatusGlyph(ToolStatus.Running)
+                    running -> ToolStatusGlyph(ToolStatus.Pending, awaitingApproval = awaitingApproval)
                     failed > 0 -> {
                         Text("$failed failed", style = MaterialTheme.typography.labelSmall, color = baton.error)
                         Spacer(Modifier.width(4.dp))
@@ -612,10 +662,16 @@ internal fun ExploreGroup(row: TranscriptRow.Explore, modifier: Modifier = Modif
                 Column(Modifier.padding(start = 8.dp, end = 4.dp, bottom = 6.dp)) {
                     row.items.forEach { item ->
                         val tool = item.tool
-                        if (tool != null) ToolCard(item = item, tool = tool, nested = true)
+                        if (tool != null) ToolCard(item = item, tool = tool, nested = true, awaitingApproval = awaitingApproval)
                     }
                 }
             }
         }
     }
+}
+
+/** "mcp__github__list_pull_requests" → "github"; null when [name] isn't an MCP tool name. */
+internal fun mcpServer(name: String): String? {
+    if (!name.startsWith("mcp__")) return null
+    return name.removePrefix("mcp__").substringBefore("__").takeIf { it.isNotBlank() }
 }

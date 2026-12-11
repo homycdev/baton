@@ -9,6 +9,26 @@ import com.homycdev.baton.data.repo.LinkState
  */
 
 /**
+ * How to set up the bridge on a computer: the one source of truth for every screen that explains it (README.md
+ * "Set up a computer"). The npm package is `baton-bridge` and its command is `baton`; it isn't published yet, so it is
+ * built from the repository (never `npx baton`, which is an unrelated package).
+ */
+internal object BridgeSetup {
+    const val NODE = "Node.js 22 or newer"
+    const val REQUIREMENTS = "Needs $NODE, and Claude Code or Codex installed and signed in"
+    const val CLONE = "git clone https://github.com/homycdev/baton.git"
+    const val ENTER = "cd baton/bridge"
+    const val INSTALL = "npm install && npm run build && npm install -g ."
+    const val START = "baton start"
+    const val SERVICE = "baton service install"
+    const val NEW_CODE = "baton pair"
+    const val STATUS = "baton status"
+
+    /** The install commands, in order. */
+    val install: List<String> = listOf(CLONE, ENTER, INSTALL)
+}
+
+/**
  * How the phone reaches a computer, from the address in use: "Tailscale", "LAN" or null when the
  * address doesn't say (a plain DNS name).
  */
@@ -107,6 +127,13 @@ internal fun linkCountsSummary(links: List<LinkState>): String {
         if (offline > 0) add("$offline offline")
     }.joinToString(" · ")
 }
+
+/**
+ * The Computers tab subtitle. When this phone has no network, that is the news: the computers aren't the problem,
+ * so their link states (all offline by then) aren't counted.
+ */
+internal fun computersSubtitle(links: List<LinkState>, phoneOnline: Boolean): String =
+    if (!phoneOnline && links.isNotEmpty()) "This phone is offline" else linkCountsSummary(links)
 
 /** "Online · 12 ms · LAN". */
 internal fun onlineText(latencyMs: Long?, route: String?): String = buildList {

@@ -5,6 +5,8 @@ import com.homycdev.baton.data.protocol.ToolCall
 import com.homycdev.baton.data.protocol.ToolKind
 import com.homycdev.baton.data.protocol.ToolStatus
 import com.homycdev.baton.data.protocol.TranscriptItem
+import com.homycdev.baton.data.repo.DiffStat
+import com.homycdev.baton.data.repo.DiffStats
 
 /*
  * Transcript items → display rows (pure Kotlin, unit tested). Rows are chronological; the list
@@ -55,6 +57,21 @@ internal sealed interface TranscriptRow {
     data class Error(override val key: String, val item: TranscriptItem) : TranscriptRow {
         override val type get() = 7
     }
+
+    /**
+     * End of a finished turn that changed files: "Done in 4m 12s · 3 files changed · View changes"
+     * ([editIds] are the turn's change items, for the Changes sheet).
+     */
+    data class TurnEnd(
+        override val key: String,
+        val editIds: List<String>,
+        val files: Int,
+        val added: Int,
+        val removed: Int,
+        val durationMs: Long?,
+    ) : TranscriptRow {
+        override val type get() = 8
+    }
 }
 
 internal object TranscriptRows {
@@ -68,14 +85,73 @@ internal object TranscriptRows {
         return kind == ToolKind.Read || kind == ToolKind.Search
     }
 
-    fun build(items: List<TranscriptItem>): List<TranscriptRow> {
+    /** A message that starts a turn (not a note or a message queued while the agent worked). */
+    private fun isPrompt(item: TranscriptItem): Boolean = item.kind == ItemKind.User && item.via == null
+
+    /**
+     * Rows for [items] (oldest first).
+     *
+     * - [sessionStart]: when the transcript starts at the beginning of the session, its start time
+     *   (shown by the list's "Start of session" footer), so the first time header doesn't repeat it.
+     * - [lastTurnOpen]: the agent may still add to the last turn, so it gets no end-of-turn summary yet.
+     * - [diffStat] counts a diff's lines (callers cache it; diffs can be large).
+     */
+    fun build(
+        items: List<TranscriptItem>,
+        sessionStart: Long? = null,
+        lastTurnOpen: Boolean = true,
+        diffStat: (String) -> DiffStat = DiffStats::of,
+    ): List<TranscriptRow> {
         val rows = ArrayList<TranscriptRow>(items.size + 4)
         var previousTs = 0L
         var i = 0
+
+        var turnStartTs = 0L
+        var turnLastTs = 0L
+        var turnLastId: String? = null
+        val turnEdits = ArrayList<TranscriptItem>()
+        fun flushTurn() {
+            val lastId = turnLastId
+            if (turnEdits.isNotEmpty() && lastId != null) {
+                var added = 0
+                var removed = 0
+                val paths = HashSet<String>()
+                for (edit in turnEdits) {
+                    val tool = edit.tool ?: continue
+                    paths += ChangesModel.pathOf(tool)
+                    val diff = tool.diff
+                    if (!diff.isNullOrBlank()) {
+                        val stat = diffStat(diff)
+                        added += stat.added
+                        removed += stat.removed
+                    } else {
+                        added += tool.input.orEmpty().trimEnd('\n').lines().size
+                    }
+                }
+                val duration = if (turnStartTs > 0 && turnLastTs > turnStartTs) turnLastTs - turnStartTs else null
+                rows += TranscriptRow.TurnEnd("turn:$lastId", turnEdits.map { it.id }, paths.size, added, removed, duration)
+            }
+            turnEdits.clear()
+            turnLastId = null
+            turnStartTs = 0L
+            turnLastTs = 0L
+        }
+        fun track(item: TranscriptItem) {
+            if (item.ts > 0) {
+                if (turnStartTs == 0L) turnStartTs = item.ts
+                turnLastTs = item.ts
+            }
+            turnLastId = item.id
+            if (ChangesModel.isChange(item)) turnEdits += item
+        }
+
         while (i < items.size) {
             val item = items[i]
+            if (isPrompt(item)) flushTurn()
             if (item.ts > 0 && (previousTs == 0L || item.ts - previousTs > TIME_GAP_MS)) {
-                rows += TranscriptRow.Time("time:${item.id}", item.ts)
+                val repeatsStart = rows.isEmpty() && sessionStart != null && sessionStart > 0 &&
+                    kotlin.math.abs(item.ts - sessionStart) <= TIME_GAP_MS
+                if (!repeatsStart) rows += TranscriptRow.Time("time:${item.id}", item.ts)
             }
             if (item.ts > 0) previousTs = item.ts
 
@@ -84,8 +160,10 @@ internal object TranscriptRows {
                 while (j < items.size && isExploration(items[j])) j++
                 if (j - i >= 2) {
                     val group = items.subList(i, j).toList()
-                    rows += TranscriptRow.Explore("explore:${item.id}", group)
+                    // Same key as the first call's own row, so the row doesn't flicker when a second call joins it.
+                    rows += TranscriptRow.Explore(item.id, group)
                     group.lastOrNull { it.ts > 0 }?.let { previousTs = it.ts }
+                    group.forEach(::track)
                     i = j
                     continue
                 }
@@ -110,9 +188,31 @@ internal object TranscriptRows {
                 ItemKind.System -> TranscriptRow.System(item.id, item)
                 ItemKind.Error -> TranscriptRow.Error(item.id, item)
             }
+            track(item)
             i++
         }
+        if (!lastTurnOpen) flushTurn()
         return withUniqueKeys(rows)
+    }
+
+    /**
+     * [items] with local notes inserted: each note goes right after the item it follows ([Pair.first],
+     * the id of the newest item when it was made), or at the end when that item isn't loaded.
+     */
+    fun withNotes(items: List<TranscriptItem>, notes: List<Pair<String?, TranscriptItem>>): List<TranscriptItem> {
+        if (notes.isEmpty()) return items
+        val after = notes.groupBy({ it.first }, { it.second })
+        val out = ArrayList<TranscriptItem>(items.size + notes.size)
+        val placed = HashSet<String?>()
+        for (item in items) {
+            out += item
+            after[item.id]?.let {
+                out += it
+                placed += item.id
+            }
+        }
+        for ((anchor, group) in after) if (anchor !in placed) out += group
+        return out
     }
 
     /** LazyColumn crashes on duplicate keys; a repeated item id (bridge hiccup) gets a suffix. */
@@ -142,6 +242,7 @@ internal object TranscriptRows {
         is TranscriptRow.Explore -> copy(key = key)
         is TranscriptRow.System -> copy(key = key)
         is TranscriptRow.Error -> copy(key = key)
+        is TranscriptRow.TurnEnd -> copy(key = key)
     }
 
     /**

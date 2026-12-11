@@ -18,20 +18,21 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,13 +41,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
@@ -60,6 +69,8 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Policy
 import androidx.compose.material.icons.rounded.QuestionAnswer
+import androidx.compose.material.icons.rounded.RateReview
+import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
@@ -67,18 +78,19 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularWavyProgressIndicator
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -117,16 +129,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -144,6 +161,8 @@ import com.homycdev.baton.data.repo.ApprovalEntry
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
 import com.homycdev.baton.security.SecureConfirm
+import com.homycdev.baton.ui.screens.session.RuleScope
+import com.homycdev.baton.ui.screens.session.SessionText
 import com.homycdev.baton.ui.theme.BatonCode
 import com.homycdev.baton.ui.theme.LocalBatonColors
 import kotlinx.coroutines.Job
@@ -156,21 +175,31 @@ import kotlin.math.tanh
 
 /**
  * Approval request card (command / edit / tool / question / plan). Shows risk, summary, reason,
- * diff preview and a ButtonGroup of the allowed decisions; questions render selectable options.
+ * diff preview and the allowed decisions; questions render selectable options.
  * When [swipeable], swipe right = allow, left = deny with Detent/Armed haptics.
  * [onDecision] receives a Decision constant, an optional message and optional question answers;
  * callers normally pass it to respondToApproval(...).
  *
  * Details:
  * - High-risk requests can't be swiped to allow; their Allow button must be held (with a ring that
- *   fills), or confirmed in a dialog when TalkBack is on.
+ *   fills), or confirmed in a dialog when TalkBack is on. They never offer "Always": a lasting rule
+ *   for a risky command isn't made from a phone.
  * - "Always" (and a plan's "Approve + auto-edit") asks for device unlock first, as PROTOCOL §5.2
- *   requires, unless respondToApproval will already ask (high risk with the setting on).
+ *   requires, unless respondToApproval will already ask (high risk with the setting on). Its label
+ *   says whether the rule lasts for the session or for good.
+ * - Deny has a menu: deny with a note to the agent (the protocol's deny `message`), or deny and
+ *   stop the agent (deny, then interrupt the session once the denial went through).
  * - [onOpen] makes the card body open the session.
  * - [inFlight]: when the caller tracks requests, pass true while this approval's decision is being
  *   sent (and after it succeeded), false otherwise; when it drops back to false the card comes back
  *   (the request failed or was cancelled). When null, the card restores itself after a timeout if
  *   it is still shown.
+ * - [compact]: inside the session it belongs to (no computer, project or session title lines).
+ * - [formState]: typed answers, selections and notes, owned by the caller so they survive the card
+ *   leaving composition (the session dock collapses); by default the card keeps them itself.
+ * - [maxHeight]: the body scrolls inside this height while the decision buttons stay in view.
+ * - Decision buttons never cut their labels: when they don't fit in a row (large fonts, narrow
+ *   screens) they stack, full width.
  */
 @Composable
 fun ApprovalCard(
@@ -180,6 +209,9 @@ fun ApprovalCard(
     swipeable: Boolean = true,
     onOpen: (() -> Unit)? = null,
     inFlight: Boolean? = null,
+    compact: Boolean = false,
+    formState: ApprovalFormState? = null,
+    maxHeight: Dp = Dp.Unspecified,
 ) {
     val approval = entry.approval
     val container = LocalAppContainer.current
@@ -196,9 +228,13 @@ fun ApprovalCard(
     val kind = approval.kind
     val asksInput = kind == ApprovalKind.Question || kind == ApprovalKind.Plan
     val canAllow = Decision.ALLOW in approval.decisions
-    val canAlways = Decision.ALLOW_ALWAYS in approval.decisions
     val canDeny = Decision.DENY in approval.decisions
     val highRisk = approval.risk == Risk.High && !asksInput
+    // No lasting rules for high-risk requests from the phone (audit m3).
+    val canAlways = Decision.ALLOW_ALWAYS in approval.decisions && (asksInput || !highRisk)
+    val ruleScope = SessionText.ruleScope(approval.alwaysLabel)
+    val canStop = entry.session?.capabilities?.interrupt == true && !asksInput
+    val agentName = approval.agent.displayName
     val swipeEnabled = swipeable && !asksInput
     val allowBySwipe = swipeEnabled && canAllow && !highRisk
     val denyBySwipe = swipeEnabled && canDeny
@@ -212,9 +248,8 @@ fun ApprovalCard(
     val shownAt = remember(entry.key) { SystemClock.uptimeMillis() }
     val busy = sending != null || inFlight == true
 
-    val form = rememberSaveable(entry.key, saver = QuestionFormState.Saver) { QuestionFormState(emptyMap()) }
-    var planFeedbackOpen by rememberSaveable(entry.key) { mutableStateOf(false) }
-    var planFeedback by rememberSaveable(entry.key) { mutableStateOf("") }
+    val ownForm = rememberApprovalFormState(entry.key)
+    val form = formState ?: ownForm
 
     fun commit(decision: String, message: String? = null, answers: Map<String, String>? = null) {
         if (sending != null || inFlight == true) return
@@ -238,13 +273,22 @@ fun ApprovalCard(
             if (!askedLater) {
                 val ok = SecureConfirm.confirm(
                     context,
-                    title = alwaysConfirmTitle(approval),
+                    title = alwaysConfirmTitle(approval, ruleScope),
                     subtitle = (approval.alwaysLabel ?: approval.summary).take(140),
                 )
                 if (!ok) return@launch
             }
             commit(Decision.ALLOW_ALWAYS)
         }
+    }
+
+    /** Deny; with [stop], interrupt the agent once the denial went through. */
+    fun deny(message: String?, stop: Boolean) {
+        if (SystemClock.uptimeMillis() - shownAt < ApprovalInputGuardMs) return
+        if (sending != null || inFlight == true) return
+        haptics.play(HapticSignature.Press)
+        commit(Decision.DENY, message?.trim()?.ifEmpty { null })
+        if (stop) stopAfterDeny(container, entry)
     }
 
     fun restore() {
@@ -346,14 +390,18 @@ fun ApprovalCard(
         buildList {
             if (canAllow) {
                 add(
-                    CustomAccessibilityAction(if (highRisk) "Allow (asks to confirm)" else "Allow") {
+                    CustomAccessibilityAction(if (highRisk) "Allow (asks to confirm)" else "Allow once") {
                         if (highRisk) showHighRiskConfirm = true else commit(Decision.ALLOW)
                         true
                     },
                 )
             }
-            if (canAlways) add(CustomAccessibilityAction("Always allow") { requestAlways(); true })
-            if (canDeny) add(CustomAccessibilityAction("Deny") { commit(Decision.DENY); true })
+            if (canAlways) add(CustomAccessibilityAction(SessionText.alwaysActionLabel(ruleScope)) { requestAlways(); true })
+            if (canDeny) {
+                add(CustomAccessibilityAction("Deny") { commit(Decision.DENY); true })
+                add(CustomAccessibilityAction("Deny and tell $agentName why") { form.denyNoteOpen = true; true })
+                if (canStop) add(CustomAccessibilityAction("Deny and stop $agentName") { deny(null, stop = true); true })
+            }
         }
     }
 
@@ -403,23 +451,32 @@ fun ApprovalCard(
                     }
                     .semantics { customActions = a11yActions },
             ) {
+                val bounded = maxHeight != Dp.Unspecified
                 Column(
-                    Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    Modifier
+                        .then(if (bounded) Modifier.heightIn(max = maxHeight) else Modifier)
+                        .padding(start = 16.dp, end = 16.dp, top = if (compact) 12.dp else 16.dp, bottom = 12.dp),
                 ) {
-                    ApprovalHeader(entry, now, asksInput)
-                    when (kind) {
-                        ApprovalKind.Command -> CommandBody(approval)
-                        ApprovalKind.Edit -> EditBody(approval)
-                        ApprovalKind.Tool, ApprovalKind.Permissions -> ToolBody(approval)
-                        ApprovalKind.Question -> QuestionBody(approval, form, enabled = !busy)
-                        ApprovalKind.Plan -> PlanBody(approval, containerColor)
+                    // The body scrolls inside [maxHeight]; the decision buttons below it stay in view (audit M5).
+                    Column(
+                        modifier = (if (bounded) Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()) else Modifier)
+                            .padding(bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        if (compact) CompactHeader(approval, now, asksInput) else ApprovalHeader(entry, now, asksInput)
+                        when (kind) {
+                            ApprovalKind.Command -> CommandBody(approval)
+                            ApprovalKind.Edit -> EditBody(approval)
+                            ApprovalKind.Tool, ApprovalKind.Permissions -> ToolBody(approval)
+                            ApprovalKind.Question -> QuestionBody(approval, form, enabled = !busy)
+                            ApprovalKind.Plan -> PlanBody(approval, containerColor)
+                        }
+                        approval.reason?.takeIf { it.isNotBlank() }?.let { ReasonLine(it) }
+                        if (canAlways && !asksInput) {
+                            approval.alwaysLabel?.takeIf { it.isNotBlank() }?.let { AlwaysLine(SessionText.alwaysRuleLine(it)) }
+                        }
+                        if (approval.source == ApprovalSource.Hook) HookNote()
                     }
-                    approval.reason?.takeIf { it.isNotBlank() }?.let { ReasonLine(it) }
-                    if (canAlways && !asksInput) {
-                        approval.alwaysLabel?.takeIf { it.isNotBlank() }?.let { AlwaysLine(it) }
-                    }
-                    if (approval.source == ApprovalSource.Hook) HookNote()
 
                     val pending = sending ?: if (inFlight == true) "" else null
                     AnimatedContent(
@@ -436,14 +493,20 @@ fun ApprovalCard(
                             when (kind) {
                                 ApprovalKind.Question -> QuestionActions(
                                     canDismiss = canDeny,
-                                    ready = form.answers(approval.questions.orEmpty()) != null,
                                     onDismiss = { tap(Decision.DENY) },
                                     onSend = {
                                         val questions = approval.questions.orEmpty()
                                         if (questions.isEmpty()) {
-                                            tap(Decision.ALLOW, message = form.text(FreeTextQuestionId).trim())
+                                            val text = form.text(FreeTextQuestionId).trim()
+                                            if (text.isEmpty()) form.showMissing = true else tap(Decision.ALLOW, message = text)
                                         } else {
-                                            form.answers(questions)?.let { tap(Decision.ALLOW, answers = it) }
+                                            val answers = form.answers(questions)
+                                            if (answers != null) {
+                                                tap(Decision.ALLOW, answers = answers)
+                                            } else {
+                                                haptics.play(HapticSignature.Tick)
+                                                form.showMissing = true
+                                            }
                                         }
                                     },
                                 )
@@ -451,29 +514,49 @@ fun ApprovalCard(
                                     canApprove = canAllow,
                                     canAutoEdit = canAlways,
                                     canKeepPlanning = canDeny,
-                                    feedbackOpen = planFeedbackOpen,
-                                    feedback = planFeedback,
-                                    onFeedbackChange = { planFeedback = it },
+                                    feedbackOpen = form.planFeedbackOpen,
+                                    feedback = form.planFeedback,
+                                    onFeedbackChange = { form.planFeedback = it },
                                     onOpenFeedback = {
                                         haptics.play(HapticSignature.Tick)
-                                        planFeedbackOpen = true
+                                        form.planFeedbackOpen = true
                                     },
-                                    onCloseFeedback = { planFeedbackOpen = false },
-                                    onSendFeedback = { tap(Decision.DENY, message = planFeedback.trim().ifEmpty { null }) },
+                                    onCloseFeedback = { form.planFeedbackOpen = false },
+                                    onSendFeedback = { tap(Decision.DENY, message = form.planFeedback.trim().ifEmpty { null }) },
                                     onApprove = { tap(Decision.ALLOW) },
                                     onAutoEdit = { requestAlways() },
                                 )
-                                else -> DecisionActions(
-                                    canDeny = canDeny,
-                                    canAlways = canAlways,
-                                    canAllow = canAllow,
-                                    highRisk = highRisk,
-                                    onDeny = { tap(Decision.DENY) },
-                                    onAlways = { requestAlways() },
-                                    onAllow = { tap(Decision.ALLOW) },
-                                    onHoldComplete = { commit(Decision.ALLOW) },
-                                    onRequestConfirm = { showHighRiskConfirm = true },
-                                )
+                                else -> if (form.denyNoteOpen && canDeny) {
+                                    DenyNote(
+                                        agentName = agentName,
+                                        note = form.denyNote,
+                                        canStop = canStop,
+                                        onNoteChange = { form.denyNote = it },
+                                        onCancel = { form.denyNoteOpen = false },
+                                        onSend = { stop -> deny(form.denyNote, stop) },
+                                    )
+                                } else {
+                                    DecisionActions(
+                                        canDeny = canDeny,
+                                        canAlways = canAlways,
+                                        canAllow = canAllow,
+                                        highRisk = highRisk,
+                                        alwaysLabel = SessionText.alwaysButtonLabel(ruleScope),
+                                        alwaysAction = SessionText.alwaysActionLabel(ruleScope),
+                                        agentName = agentName,
+                                        canStop = canStop,
+                                        onDeny = { tap(Decision.DENY) },
+                                        onDenyWithNote = {
+                                            haptics.play(HapticSignature.Tick)
+                                            form.denyNoteOpen = true
+                                        },
+                                        onDenyAndStop = { deny(null, stop = true) },
+                                        onAlways = { requestAlways() },
+                                        onAllow = { tap(Decision.ALLOW) },
+                                        onHoldComplete = { commit(Decision.ALLOW) },
+                                        onRequestConfirm = { showHighRiskConfirm = true },
+                                    )
+                                }
                             }
                         }
                     }
@@ -642,11 +725,12 @@ private fun ApprovalHeader(entry: ApprovalEntry, now: Long, asksInput: Boolean) 
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            // Context lines wrap to two lines rather than cut the project name (audit M5).
             Text(
                 text = line,
                 style = MaterialTheme.typography.bodySmall,
                 color = scheme.onSurfaceVariant,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             if (sessionTitle != null) {
@@ -654,7 +738,7 @@ private fun ApprovalHeader(entry: ApprovalEntry, now: Long, asksInput: Boolean) 
                     text = sessionTitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = scheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -662,6 +746,49 @@ private fun ApprovalHeader(entry: ApprovalEntry, now: Long, asksInput: Boolean) 
         Spacer(Modifier.width(8.dp))
         if (asksInput) KindBadge(approval.kind) else RiskBadge(approval.risk)
     }
+}
+
+/** In the session it belongs to: what is asked and how long ago, without repeating the top bar (audit m13). */
+@Composable
+private fun CompactHeader(approval: Approval, now: Long, asksInput: Boolean) {
+    val scheme = MaterialTheme.colorScheme
+    val age = relativeTime(approval.createdAt, now).takeIf { it.isNotEmpty() }
+    val expiry = approval.expiresAt?.let { expiryText(it, now) }
+    val line = listOfNotNull(age?.let { if (it == "now") "just now" else "$it ago" }, expiry).joinToString(" · ")
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier.size(36.dp).background(scheme.secondaryContainer, RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(kindIcon(approval.kind), contentDescription = null, tint = scheme.onSecondaryContainer, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = approvalTitle(approval),
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (line.isNotEmpty()) {
+                Text(line, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1)
+            }
+        }
+        // A question's or plan's title already says what it is; only risk needs a badge here.
+        if (!asksInput) {
+            Spacer(Modifier.width(8.dp))
+            RiskBadge(approval.risk)
+        }
+    }
+}
+
+private fun kindIcon(kind: ApprovalKind): ImageVector = when (kind) {
+    ApprovalKind.Command -> Icons.Rounded.Terminal
+    ApprovalKind.Edit -> Icons.Rounded.Edit
+    ApprovalKind.Tool -> Icons.Rounded.Extension
+    ApprovalKind.Permissions -> Icons.Rounded.Policy
+    ApprovalKind.Question -> Icons.Rounded.QuestionAnswer
+    ApprovalKind.Plan -> Icons.Rounded.Checklist
 }
 
 @Composable
@@ -729,7 +856,7 @@ private fun CommandBody(approval: Approval) {
     val prompt = scheme.primary
     val text = remember(approval.summary, prompt) {
         buildAnnotatedString {
-            withStyle(SpanStyle(color = prompt, fontWeight = FontWeight.Bold)) { append("$ ") }
+            withStyle(SpanStyle(color = prompt, fontWeight = FontWeight.Bold)) { append("$\u00A0") }
             append(approval.summary)
         }
     }
@@ -743,7 +870,7 @@ private fun CommandBody(approval: Approval) {
         ) {
             Text(
                 text = text,
-                style = BatonCode.body,
+                style = BatonCode.body.copy(lineBreak = androidx.compose.ui.text.style.LineBreak.Simple),
                 color = scheme.onSurface,
                 maxLines = if (expanded) Int.MAX_VALUE else CommandPreviewLines,
                 overflow = TextOverflow.Ellipsis,
@@ -781,11 +908,12 @@ private fun CommandBody(approval: Approval) {
 
 @Composable
 private fun EditBody(approval: Approval) {
-    val colors = LocalBatonColors.current
     val scheme = MaterialTheme.colorScheme
     val diff = approval.diff?.takeIf { it.isNotBlank() }
     val stats = remember(diff) { diff?.let(::diffStats) }
     val lineCount = remember(diff) { diff?.lineSequence()?.count() ?: 0 }
+    // One file: the path row above already names it, so the diff shows no file header (audit m6).
+    val multiFile = remember(diff) { diff != null && touchesSeveralFiles(diff) }
     var full by rememberSaveable(approval.id, "diff") { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -809,18 +937,14 @@ private fun EditBody(approval: Approval) {
             }
         }
         if (diff != null) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.medium)
-                    .background(colors.codeBg),
-            ) {
-                DiffView(
-                    diff = diff,
-                    modifier = Modifier.fillMaxWidth(),
-                    maxLines = if (full) Int.MAX_VALUE else DiffPreviewLines,
-                )
-            }
+            DiffView(
+                diff = diff,
+                lineNumbers = true,
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = if (full) Int.MAX_VALUE else DiffPreviewLines,
+                showFileHeaders = multiFile,
+                expandable = false,
+            )
             if (lineCount > DiffPreviewLines) {
                 ExpandToggle(full, onToggle = { full = !full }, more = "Show full diff ($lineCount lines)", less = "Show less")
             }
@@ -828,6 +952,16 @@ private fun EditBody(approval: Approval) {
             DetailBlock(detail = approval.detail, key = approval.id)
         }
     }
+}
+
+private fun touchesSeveralFiles(diff: String): Boolean {
+    var gitHeaders = 0
+    var newFileHeaders = 0
+    for (line in diff.lineSequence()) {
+        if (line.startsWith("diff --git ")) gitHeaders++ else if (line.startsWith("+++ ")) newFileHeaders++
+        if (gitHeaders > 1 || newFileHeaders > 1) return true
+    }
+    return false
 }
 
 @Composable
@@ -925,10 +1059,16 @@ private fun PlanBody(approval: Approval, containerColor: Color) {
     }
 }
 
+/**
+ * Questions as option rows (radio buttons, or checkboxes for multi-select) with each option's
+ * description always visible, a "Pick one" hint until answered, and "Other…" for free text
+ * (audit m4). After a Send with missing answers, the first unanswered question scrolls into view.
+ */
 @Composable
-private fun QuestionBody(approval: Approval, form: QuestionFormState, enabled: Boolean) {
+private fun QuestionBody(approval: Approval, form: ApprovalFormState, enabled: Boolean) {
     val haptics = LocalHaptics.current
     val scheme = MaterialTheme.colorScheme
+    val colors = LocalBatonColors.current
     val questions = approval.questions.orEmpty()
     if (questions.isEmpty()) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -940,6 +1080,7 @@ private fun QuestionBody(approval: Approval, form: QuestionFormState, enabled: B
                 onValueChange = { form.setText(FreeTextQuestionId, it) },
                 enabled = enabled,
                 placeholder = { Text("Type your answer") },
+                isError = form.showMissing && form.text(FreeTextQuestionId).isBlank(),
                 minLines = 1,
                 maxLines = 5,
                 shape = RoundedCornerShape(16.dp),
@@ -948,84 +1089,137 @@ private fun QuestionBody(approval: Approval, form: QuestionFormState, enabled: B
         }
         return
     }
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        questions.forEach { q ->
+    val requesters = remember(approval.id, questions.size) { List(questions.size) { BringIntoViewRequester() } }
+    val firstMissing = if (form.showMissing) questions.indexOfFirst { !form.answered(it) } else -1
+    LaunchedEffect(firstMissing, form.showMissing) {
+        if (firstMissing >= 0) requesters[firstMissing].bringIntoView()
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        questions.forEachIndexed { qi, q ->
             val selected = form.selected(q.id)
             val otherOn = form.otherOn(q.id)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!q.header.isNullOrBlank() || q.multiSelect) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        q.header?.takeIf { it.isNotBlank() }?.let { header ->
+            val answered = form.answered(q)
+            val missing = form.showMissing && !answered
+            Column(
+                modifier = Modifier.bringIntoViewRequester(requesters[qi]),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    q.header?.takeIf { it.isNotBlank() }?.let { header ->
+                        Text(
+                            text = header,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = scheme.onSecondaryContainer,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .background(scheme.secondaryContainer, CircleShape)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Row(
+                        modifier = Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (answered) {
+                            Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = colors.idle, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Answered", style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                        } else {
                             Text(
-                                text = header,
+                                text = if (q.multiSelect) "Pick any" else "Pick one",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = scheme.onSecondaryContainer,
-                                maxLines = 1,
-                                modifier = Modifier
-                                    .background(scheme.secondaryContainer, CircleShape)
-                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                fontWeight = if (missing) FontWeight.SemiBold else null,
+                                color = if (missing) scheme.error else scheme.onSurfaceVariant,
                             )
-                            Spacer(Modifier.width(8.dp))
-                        }
-                        if (q.multiSelect) {
-                            Text("Choose any", style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
                         }
                     }
                 }
-                Text(q.question, style = MaterialTheme.typography.bodyLarge)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    q.options.forEach { option ->
-                        val isOn = option.label in selected
-                        FilterChip(
-                            selected = isOn,
-                            onClick = {
-                                haptics.play(HapticSignature.Tick)
-                                form.toggle(q, option.label)
-                            },
-                            enabled = enabled,
-                            label = { Text(option.label, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                            leadingIcon = if (isOn) {
-                                { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(FilterChipDefaults.IconSize)) }
-                            } else {
-                                null
-                            },
-                        )
-                    }
-                    FilterChip(
-                        selected = otherOn,
+                Text(q.question, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.semantics { heading() })
+                q.options.forEach { option ->
+                    OptionRow(
+                        label = option.label,
+                        description = option.description,
+                        selected = option.label in selected,
+                        multi = q.multiSelect,
+                        enabled = enabled,
                         onClick = {
                             haptics.play(HapticSignature.Tick)
-                            form.toggleOther(q)
-                        },
-                        enabled = enabled,
-                        label = { Text("Other…") },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(FilterChipDefaults.IconSize))
+                            form.toggle(q, option.label)
                         },
                     )
                 }
-                q.options.filter { it.label in selected && !it.description.isNullOrBlank() }.forEach { option ->
-                    Text(
-                        text = "${option.label} — ${option.description}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant,
-                    )
-                }
+                OptionRow(
+                    label = "Other…",
+                    description = "Answer in your own words",
+                    selected = otherOn,
+                    multi = q.multiSelect,
+                    enabled = enabled,
+                    onClick = {
+                        haptics.play(HapticSignature.Tick)
+                        form.toggleOther(q)
+                    },
+                )
                 AnimatedVisibility(visible = otherOn, label = "otherAnswer") {
                     OutlinedTextField(
                         value = form.text(q.id),
                         onValueChange = { form.setText(q.id, it) },
                         enabled = enabled,
                         placeholder = { Text("Type your answer") },
+                        isError = missing && otherOn,
                         minLines = 1,
                         maxLines = 5,
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
+            }
+        }
+    }
+}
+
+/** One answer: a radio button (or checkbox) row with the option's description under its label. */
+@Composable
+private fun OptionRow(
+    label: String,
+    description: String?,
+    selected: Boolean,
+    multi: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val container by animateColorAsState(
+        targetValue = if (selected) scheme.secondaryContainer else scheme.surfaceContainerHighest,
+        animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+        label = "optionContainer",
+    )
+    val shape = RoundedCornerShape(14.dp)
+    val interaction = if (multi) {
+        Modifier.toggleable(value = selected, enabled = enabled, role = Role.Checkbox, onValueChange = { onClick() })
+    } else {
+        Modifier.selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(container)
+            .border(1.dp, if (selected) scheme.primary else scheme.outline.copy(alpha = 0.7f), shape)
+            .then(interaction)
+            .heightIn(min = 48.dp)
+            .padding(start = 4.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (multi) {
+            Checkbox(checked = selected, onCheckedChange = null, enabled = enabled, modifier = Modifier.padding(horizontal = 8.dp))
+        } else {
+            RadioButton(selected = selected, onClick = null, enabled = enabled, modifier = Modifier.padding(horizontal = 8.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge, fontWeight = if (selected) FontWeight.Medium else null)
+            if (!description.isNullOrBlank()) {
+                Text(description, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             }
         }
     }
@@ -1052,14 +1246,16 @@ private fun ReasonLine(reason: String) {
     }
 }
 
+/** What the "Always" / "This session" button would allow, in the bridge's words (audit m2). */
 @Composable
-private fun AlwaysLine(label: String) {
+private fun AlwaysLine(text: String) {
+    if (text.isBlank()) return
     val scheme = MaterialTheme.colorScheme
     Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.Rounded.Autorenew, contentDescription = null, modifier = Modifier.size(16.dp), tint = scheme.onSurfaceVariant)
         Spacer(Modifier.width(8.dp))
         Text(
-            text = "Always: $label",
+            text = text,
             style = MaterialTheme.typography.bodySmall,
             color = scheme.onSurfaceVariant,
             maxLines = 3,
@@ -1110,17 +1306,54 @@ private fun SendingRow(label: String) {
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LoadingIndicator(modifier = Modifier.size(32.dp))
+        com.homycdev.baton.ui.screens.session.BusyGlyph(modifier = Modifier.size(32.dp))
         Spacer(Modifier.width(10.dp))
         Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
+/** Button content; [icon] null in the compact horizontal tier. Labels wrap instead of being cut when stacked. */
 @Composable
-private fun ButtonContent(icon: ImageVector, text: String) {
-    Icon(icon, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
-    Spacer(Modifier.width(ButtonDefaults.IconSpacing))
-    Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun ButtonContent(icon: ImageVector?, text: String, stacked: Boolean = false) {
+    if (icon != null) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+        Spacer(Modifier.width(ButtonDefaults.IconSpacing))
+    }
+    Text(text, maxLines = if (stacked) 2 else 1, overflow = TextOverflow.Ellipsis)
+}
+
+/** How the decision buttons are laid out: a row with icons, a row without, or a full-width stack. */
+private enum class ActionLayout { RowWithIcons, Row, Stack }
+
+/** One button to lay out: its label and what it adds around the text with and without its icon. */
+private class ActionSpec(val label: String, val iconExtra: Dp = 66.dp, val plainExtra: Dp = 48.dp)
+
+/** The chosen layout, and for a row each button's weight: the width its label needs, so none is cut. */
+private class ActionPlan(val layout: ActionLayout, val weights: List<Float>)
+
+/**
+ * Picks the densest layout whose labels fit [available] without being cut (audit M5): a row with
+ * icons, a row without, else a full-width stack.
+ */
+@Composable
+private fun rememberActionPlan(available: Dp, specs: List<ActionSpec>): ActionPlan {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val style: TextStyle = MaterialTheme.typography.labelLarge
+    val labels = specs.map { it.label }
+    return remember(available, labels, style, density) {
+        val texts = with(density) { specs.map { measurer.measure(it.label, style, maxLines = 1, softWrap = false).size.width.toDp() } }
+        val gaps = 8.dp * (specs.size - 1).coerceAtLeast(0)
+        val slack = 4.dp * specs.size
+        fun total(icons: Boolean) = specs.indices.fold(0.dp) { acc, i -> acc + texts[i] + if (icons) specs[i].iconExtra else specs[i].plainExtra } + gaps + slack
+        val layout = when {
+            total(icons = true) <= available -> ActionLayout.RowWithIcons
+            total(icons = false) <= available -> ActionLayout.Row
+            else -> ActionLayout.Stack
+        }
+        val icons = layout == ActionLayout.RowWithIcons
+        ActionPlan(layout, specs.indices.map { i -> (texts[i] + if (icons) specs[i].iconExtra else specs[i].plainExtra).value })
+    }
 }
 
 @Composable
@@ -1129,174 +1362,399 @@ private fun DecisionActions(
     canAlways: Boolean,
     canAllow: Boolean,
     highRisk: Boolean,
+    alwaysLabel: String,
+    alwaysAction: String,
+    agentName: String,
+    canStop: Boolean,
     onDeny: () -> Unit,
+    onDenyWithNote: () -> Unit,
+    onDenyAndStop: () -> Unit,
     onAlways: () -> Unit,
     onAllow: () -> Unit,
     onHoldComplete: () -> Unit,
     onRequestConfirm: () -> Unit,
 ) {
-    val scheme = MaterialTheme.colorScheme
     val denySource = remember { MutableInteractionSource() }
     val alwaysSource = remember { MutableInteractionSource() }
     val allowSource = remember { MutableInteractionSource() }
-    ButtonGroup(
-        overflowIndicator = { menuState -> ButtonGroupDefaults.OverflowIndicator(menuState = menuState) },
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        if (canDeny) {
-            customItem(
-                buttonGroupContent = {
-                    OutlinedButton(
-                        onClick = onDeny,
-                        shapes = ButtonDefaults.shapes(),
-                        modifier = Modifier
-                            .weight(1f)
-                            .animateWidth(denySource)
-                            .heightIn(min = ApprovalButtonHeight),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.onSurface),
-                        interactionSource = denySource,
-                    ) { ButtonContent(Icons.Rounded.Close, "Deny") }
-                },
-                menuContent = { state ->
-                    DropdownMenuItem(
-                        text = { Text("Deny") },
-                        onClick = {
-                            state.dismiss()
-                            onDeny()
-                        },
-                        leadingIcon = { Icon(Icons.Rounded.Close, contentDescription = null) },
-                    )
-                },
-            )
-        }
-        if (canAlways) {
-            customItem(
-                buttonGroupContent = {
-                    FilledTonalButton(
-                        onClick = onAlways,
-                        shapes = ButtonDefaults.shapes(),
-                        modifier = Modifier
-                            .weight(1f)
-                            .animateWidth(alwaysSource)
-                            .heightIn(min = ApprovalButtonHeight),
-                        interactionSource = alwaysSource,
-                    ) { ButtonContent(Icons.Rounded.Autorenew, "Always") }
-                },
-                menuContent = { state ->
-                    DropdownMenuItem(
-                        text = { Text("Always allow") },
-                        onClick = {
-                            state.dismiss()
-                            onAlways()
-                        },
-                        leadingIcon = { Icon(Icons.Rounded.Autorenew, contentDescription = null) },
-                    )
-                },
-            )
-        }
-        if (canAllow) {
-            customItem(
-                buttonGroupContent = {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // Deny carries its menu button; the hold button always shows its ring.
+        val specs = listOfNotNull(
+            ActionSpec("Deny", iconExtra = 100.dp, plainExtra = 78.dp).takeIf { canDeny },
+            ActionSpec(alwaysLabel).takeIf { canAlways },
+            (if (highRisk) ActionSpec("Hold to allow", iconExtra = 60.dp, plainExtra = 60.dp) else ActionSpec("Allow")).takeIf { canAllow },
+        )
+        val plan = rememberActionPlan(maxWidth, specs)
+        val layout = plan.layout
+        val icons = layout == ActionLayout.RowWithIcons
+        var slot = 0
+        val denyWeight = if (canDeny) plan.weights[slot++] else 1f
+        val alwaysWeight = if (canAlways) plan.weights[slot++] else 1f
+        val allowWeight = if (canAllow) plan.weights[slot] else 1f
+        if (layout == ActionLayout.Stack) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (canAllow) {
                     if (highRisk) {
                         HoldToAllowButton(
                             onConfirmed = onHoldComplete,
                             onRequestConfirm = onRequestConfirm,
                             interactionSource = allowSource,
-                            modifier = Modifier
-                                .weight(1.5f)
-                                .animateWidth(allowSource)
-                                .heightIn(min = ApprovalButtonHeight),
+                            stacked = true,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = ApprovalButtonHeight),
                         )
                     } else {
                         Button(
                             onClick = onAllow,
                             shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier
-                                .weight(1f)
-                                .animateWidth(allowSource)
-                                .heightIn(min = ApprovalButtonHeight),
-                            interactionSource = allowSource,
-                        ) { ButtonContent(Icons.Rounded.Check, "Allow") }
+                            modifier = Modifier.fillMaxWidth().heightIn(min = ApprovalButtonHeight),
+                        ) { ButtonContent(Icons.Rounded.Check, "Allow once", stacked = true) }
                     }
-                },
-                menuContent = { state ->
-                    DropdownMenuItem(
-                        text = { Text(if (highRisk) "Allow…" else "Allow") },
-                        onClick = {
-                            state.dismiss()
-                            if (highRisk) onRequestConfirm() else onAllow()
-                        },
-                        leadingIcon = { Icon(Icons.Rounded.Check, contentDescription = null) },
+                }
+                if (canAlways) {
+                    FilledTonalButton(
+                        onClick = onAlways,
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = ApprovalButtonHeight),
+                    ) { ButtonContent(Icons.Rounded.Autorenew, alwaysAction, stacked = true) }
+                }
+                if (canDeny) {
+                    DenySplit(
+                        icon = true,
+                        stacked = true,
+                        agentName = agentName,
+                        canStop = canStop,
+                        interactionSource = denySource,
+                        onDeny = onDeny,
+                        onDenyWithNote = onDenyWithNote,
+                        onDenyAndStop = onDenyAndStop,
+                        modifier = Modifier.fillMaxWidth(),
                     )
-                },
-            )
+                }
+            }
+        } else {
+            ButtonGroup(
+                overflowIndicator = { menuState -> ButtonGroupDefaults.OverflowIndicator(menuState = menuState) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (canDeny) {
+                    customItem(
+                        buttonGroupContent = {
+                            DenySplit(
+                                icon = icons,
+                                stacked = false,
+                                agentName = agentName,
+                                canStop = canStop,
+                                interactionSource = denySource,
+                                onDeny = onDeny,
+                                onDenyWithNote = onDenyWithNote,
+                                onDenyAndStop = onDenyAndStop,
+                                modifier = Modifier.weight(denyWeight).animateWidth(denySource),
+                            )
+                        },
+                        menuContent = { state ->
+                            DropdownMenuItem(
+                                text = { Text("Deny") },
+                                onClick = {
+                                    state.dismiss()
+                                    onDeny()
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.Close, contentDescription = null) },
+                            )
+                        },
+                    )
+                }
+                if (canAlways) {
+                    customItem(
+                        buttonGroupContent = {
+                            FilledTonalButton(
+                                onClick = onAlways,
+                                shapes = ButtonDefaults.shapes(),
+                                contentPadding = if (icons) ButtonDefaults.ButtonWithIconContentPadding else ButtonDefaults.ContentPadding,
+                                modifier = Modifier
+                                    .weight(alwaysWeight)
+                                    .animateWidth(alwaysSource)
+                                    .heightIn(min = ApprovalButtonHeight)
+                                    .semantics { contentDescription = alwaysAction },
+                                interactionSource = alwaysSource,
+                            ) { ButtonContent(if (icons) Icons.Rounded.Autorenew else null, alwaysLabel) }
+                        },
+                        menuContent = { state ->
+                            DropdownMenuItem(
+                                text = { Text(alwaysAction) },
+                                onClick = {
+                                    state.dismiss()
+                                    onAlways()
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.Autorenew, contentDescription = null) },
+                            )
+                        },
+                    )
+                }
+                if (canAllow) {
+                    customItem(
+                        buttonGroupContent = {
+                            if (highRisk) {
+                                HoldToAllowButton(
+                                    onConfirmed = onHoldComplete,
+                                    onRequestConfirm = onRequestConfirm,
+                                    interactionSource = allowSource,
+                                    stacked = false,
+                                    modifier = Modifier
+                                        .weight(allowWeight)
+                                        .animateWidth(allowSource)
+                                        .heightIn(min = ApprovalButtonHeight),
+                                )
+                            } else {
+                                Button(
+                                    onClick = onAllow,
+                                    shapes = ButtonDefaults.shapes(),
+                                    contentPadding = if (icons) ButtonDefaults.ButtonWithIconContentPadding else ButtonDefaults.ContentPadding,
+                                    modifier = Modifier
+                                        .weight(allowWeight)
+                                        .animateWidth(allowSource)
+                                        .heightIn(min = ApprovalButtonHeight),
+                                    interactionSource = allowSource,
+                                ) { ButtonContent(if (icons) Icons.Rounded.Check else null, "Allow") }
+                            }
+                        },
+                        menuContent = { state ->
+                            DropdownMenuItem(
+                                text = { Text(if (highRisk) "Allow…" else "Allow once") },
+                                onClick = {
+                                    state.dismiss()
+                                    if (highRisk) onRequestConfirm() else onAllow()
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.Check, contentDescription = null) },
+                            )
+                        },
+                    )
+                }
+            }
         }
     }
 }
 
+/**
+ * Deny with its options (audit M2): the button denies; the attached menu button offers "Deny and
+ * tell <agent> why…" (a note the agent reads) and "Deny and stop <agent>".
+ */
+@Composable
+private fun DenySplit(
+    icon: Boolean,
+    stacked: Boolean,
+    agentName: String,
+    canStop: Boolean,
+    interactionSource: MutableInteractionSource,
+    onDeny: () -> Unit,
+    onDenyWithNote: () -> Unit,
+    onDenyAndStop: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    var menu by remember { mutableStateOf(false) }
+    val outer = ApprovalButtonHeight / 2
+    Row(modifier.heightIn(min = ApprovalButtonHeight), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedButton(
+            onClick = onDeny,
+            shape = RoundedCornerShape(topStart = outer, bottomStart = outer, topEnd = 6.dp, bottomEnd = 6.dp),
+            contentPadding = if (icon) PaddingValues(start = 16.dp, end = 12.dp) else PaddingValues(start = 20.dp, end = 12.dp),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.onSurface),
+            interactionSource = interactionSource,
+            modifier = Modifier.weight(1f).heightIn(min = ApprovalButtonHeight),
+        ) { ButtonContent(if (icon) Icons.Rounded.Close else null, "Deny", stacked = stacked) }
+        Spacer(Modifier.width(2.dp))
+        Box {
+            OutlinedButton(
+                onClick = { menu = true },
+                shape = RoundedCornerShape(topStart = 6.dp, bottomStart = 6.dp, topEnd = outer, bottomEnd = outer),
+                contentPadding = PaddingValues(0.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.onSurface),
+                modifier = Modifier
+                    .width(DenyMenuWidth)
+                    .heightIn(min = ApprovalButtonHeight)
+                    .semantics { contentDescription = "More ways to deny" },
+            ) {
+                val turn by animateFloatAsState(if (menu) 180f else 0f, MaterialTheme.motionScheme.fastSpatialSpec(), label = "denyMenu")
+                Icon(Icons.Rounded.ArrowDropDown, contentDescription = null, modifier = Modifier.graphicsLayer { rotationZ = turn })
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = RoundedCornerShape(16.dp)) {
+                DropdownMenuItem(
+                    text = { Text("Deny and tell $agentName why…") },
+                    leadingIcon = { Icon(Icons.Rounded.RateReview, contentDescription = null) },
+                    onClick = {
+                        menu = false
+                        onDenyWithNote()
+                    },
+                )
+                if (canStop) {
+                    DropdownMenuItem(
+                        text = { Text("Deny and stop $agentName") },
+                        leadingIcon = { Icon(Icons.Rounded.StopCircle, contentDescription = null) },
+                        colors = MenuDefaults.itemColors(textColor = scheme.error, leadingIconColor = scheme.error),
+                        onClick = {
+                            menu = false
+                            onDenyAndStop()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** "What should Claude do instead?": the denial goes out with this note (PROTOCOL §5.2 `message`). */
+@Composable
+private fun DenyNote(
+    agentName: String,
+    note: String,
+    canStop: Boolean,
+    onNoteChange: (String) -> Unit,
+    onCancel: () -> Unit,
+    onSend: (stop: Boolean) -> Unit,
+) {
+    var alsoStop by rememberSaveable { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = note,
+            onValueChange = onNoteChange,
+            label = { Text("What should $agentName do instead?") },
+            minLines = 2,
+            maxLines = 6,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (canStop) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .toggleable(value = alsoStop, role = Role.Checkbox, onValueChange = { alsoStop = it })
+                    .heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(checked = alsoStop, onCheckedChange = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Also stop $agentName", style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        TwoActions(
+            secondLabel = "Cancel",
+            primaryLabel = "Deny with note",
+            primaryIcon = Icons.AutoMirrored.Rounded.Send,
+            primaryEnabled = note.isNotBlank(),
+            onSecond = onCancel,
+            onPrimary = { onSend(alsoStop) },
+        )
+    }
+}
+
+/** A secondary (outlined) and a primary (filled) button: side by side when they fit, else stacked. */
+@Composable
+private fun TwoActions(
+    secondLabel: String,
+    primaryLabel: String,
+    primaryIcon: ImageVector?,
+    onSecond: () -> Unit,
+    onPrimary: () -> Unit,
+    secondIcon: ImageVector? = null,
+    primaryEnabled: Boolean = true,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val secondSource = remember { MutableInteractionSource() }
+    val primarySource = remember { MutableInteractionSource() }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val plan = rememberActionPlan(
+            maxWidth,
+            listOf(
+                ActionSpec(secondLabel, iconExtra = if (secondIcon != null) 66.dp else 48.dp),
+                ActionSpec(primaryLabel, iconExtra = if (primaryIcon != null) 66.dp else 48.dp),
+            ),
+        )
+        val layout = plan.layout
+        val icons = layout == ActionLayout.RowWithIcons
+        // Each button's share follows what its label needs, so neither is cut.
+        val secondWeight = plan.weights[0]
+        val primaryWeight = plan.weights[1]
+        if (layout == ActionLayout.Stack) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onPrimary,
+                    enabled = primaryEnabled,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = ApprovalButtonHeight),
+                ) { ButtonContent(primaryIcon, primaryLabel, stacked = true) }
+                OutlinedButton(
+                    onClick = onSecond,
+                    shapes = ButtonDefaults.shapes(),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.onSurface),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = ApprovalButtonHeight),
+                ) { ButtonContent(secondIcon, secondLabel, stacked = true) }
+            }
+        } else {
+            ButtonGroup(
+                overflowIndicator = { menuState -> ButtonGroupDefaults.OverflowIndicator(menuState = menuState) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                customItem(
+                    buttonGroupContent = {
+                        OutlinedButton(
+                            onClick = onSecond,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier
+                                .weight(secondWeight)
+                                .animateWidth(secondSource)
+                                .heightIn(min = ApprovalButtonHeight),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.onSurface),
+                            interactionSource = secondSource,
+                        ) { ButtonContent(if (icons) secondIcon else null, secondLabel) }
+                    },
+                    menuContent = { state ->
+                        DropdownMenuItem(text = { Text(secondLabel) }, onClick = { state.dismiss(); onSecond() })
+                    },
+                )
+                customItem(
+                    buttonGroupContent = {
+                        Button(
+                            onClick = onPrimary,
+                            enabled = primaryEnabled,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier
+                                .weight(primaryWeight)
+                                .animateWidth(primarySource)
+                                .heightIn(min = ApprovalButtonHeight),
+                            interactionSource = primarySource,
+                        ) { ButtonContent(if (icons) primaryIcon else null, primaryLabel) }
+                    },
+                    menuContent = { state ->
+                        DropdownMenuItem(text = { Text(primaryLabel) }, enabled = primaryEnabled, onClick = { state.dismiss(); onPrimary() })
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** Dismiss · Send answer. Send stays available: with answers missing it points them out instead. */
 @Composable
 private fun QuestionActions(
     canDismiss: Boolean,
-    ready: Boolean,
     onDismiss: () -> Unit,
     onSend: () -> Unit,
 ) {
-    val scheme = MaterialTheme.colorScheme
-    val dismissSource = remember { MutableInteractionSource() }
-    val sendSource = remember { MutableInteractionSource() }
-    ButtonGroup(
-        overflowIndicator = { menuState -> ButtonGroupDefaults.OverflowIndicator(menuState = menuState) },
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        if (canDismiss) {
-            customItem(
-                buttonGroupContent = {
-                    OutlinedButton(
-                        onClick = onDismiss,
-                        shapes = ButtonDefaults.shapes(),
-                        modifier = Modifier
-                            .weight(1f)
-                            .animateWidth(dismissSource)
-                            .heightIn(min = ApprovalButtonHeight),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.onSurface),
-                        interactionSource = dismissSource,
-                    ) { ButtonContent(Icons.Rounded.Close, "Dismiss") }
-                },
-                menuContent = { state ->
-                    DropdownMenuItem(
-                        text = { Text("Dismiss") },
-                        onClick = {
-                            state.dismiss()
-                            onDismiss()
-                        },
-                    )
-                },
-            )
-        }
-        customItem(
-            buttonGroupContent = {
-                Button(
-                    onClick = onSend,
-                    enabled = ready,
-                    shapes = ButtonDefaults.shapes(),
-                    modifier = Modifier
-                        .weight(1.4f)
-                        .animateWidth(sendSource)
-                        .heightIn(min = ApprovalButtonHeight),
-                    interactionSource = sendSource,
-                ) { ButtonContent(Icons.AutoMirrored.Rounded.Send, "Send answer") }
-            },
-            menuContent = { state ->
-                DropdownMenuItem(
-                    text = { Text("Send answer") },
-                    enabled = ready,
-                    onClick = {
-                        state.dismiss()
-                        onSend()
-                    },
-                )
-            },
+    if (canDismiss) {
+        TwoActions(
+            secondLabel = "Dismiss",
+            secondIcon = Icons.Rounded.Close,
+            primaryLabel = "Send answer",
+            primaryIcon = Icons.AutoMirrored.Rounded.Send,
+            onSecond = onDismiss,
+            onPrimary = onSend,
         )
+    } else {
+        Button(
+            onClick = onSend,
+            shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.fillMaxWidth().heightIn(min = ApprovalButtonHeight),
+        ) { ButtonContent(Icons.AutoMirrored.Rounded.Send, "Send answer", stacked = true) }
     }
 }
 
@@ -1314,9 +1772,6 @@ private fun PlanActions(
     onApprove: () -> Unit,
     onAutoEdit: () -> Unit,
 ) {
-    val scheme = MaterialTheme.colorScheme
-    val leftSource = remember { MutableInteractionSource() }
-    val rightSource = remember { MutableInteractionSource() }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (feedbackOpen) {
             OutlinedTextField(
@@ -1328,44 +1783,13 @@ private fun PlanActions(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
-            ButtonGroup(
-                overflowIndicator = { menuState -> ButtonGroupDefaults.OverflowIndicator(menuState = menuState) },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                customItem(
-                    buttonGroupContent = {
-                        OutlinedButton(
-                            onClick = onCloseFeedback,
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier
-                                .weight(1f)
-                                .animateWidth(leftSource)
-                                .heightIn(min = ApprovalButtonHeight),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.onSurface),
-                            interactionSource = leftSource,
-                        ) { Text("Cancel", maxLines = 1) }
-                    },
-                    menuContent = { state ->
-                        DropdownMenuItem(text = { Text("Cancel") }, onClick = { state.dismiss(); onCloseFeedback() })
-                    },
-                )
-                customItem(
-                    buttonGroupContent = {
-                        Button(
-                            onClick = onSendFeedback,
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier
-                                .weight(1.4f)
-                                .animateWidth(rightSource)
-                                .heightIn(min = ApprovalButtonHeight),
-                            interactionSource = rightSource,
-                        ) { ButtonContent(Icons.AutoMirrored.Rounded.Send, "Send feedback") }
-                    },
-                    menuContent = { state ->
-                        DropdownMenuItem(text = { Text("Send feedback") }, onClick = { state.dismiss(); onSendFeedback() })
-                    },
-                )
-            }
+            TwoActions(
+                secondLabel = "Cancel",
+                primaryLabel = "Send feedback",
+                primaryIcon = Icons.AutoMirrored.Rounded.Send,
+                onSecond = onCloseFeedback,
+                onPrimary = onSendFeedback,
+            )
         } else {
             if (canApprove && canAutoEdit) {
                 FilledTonalButton(
@@ -1374,49 +1798,27 @@ private fun PlanActions(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = ApprovalButtonHeight),
-                ) { ButtonContent(Icons.Rounded.AutoAwesome, "Approve + auto-edit") }
+                ) { ButtonContent(Icons.Rounded.AutoAwesome, "Approve + auto-edit", stacked = true) }
             }
-            ButtonGroup(
-                overflowIndicator = { menuState -> ButtonGroupDefaults.OverflowIndicator(menuState = menuState) },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                if (canKeepPlanning) {
-                    customItem(
-                        buttonGroupContent = {
-                            OutlinedButton(
-                                onClick = onOpenFeedback,
-                                shapes = ButtonDefaults.shapes(),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .animateWidth(leftSource)
-                                    .heightIn(min = ApprovalButtonHeight),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.onSurface),
-                                interactionSource = leftSource,
-                            ) { ButtonContent(Icons.Rounded.EditNote, "Keep planning") }
-                        },
-                        menuContent = { state ->
-                            DropdownMenuItem(text = { Text("Keep planning") }, onClick = { state.dismiss(); onOpenFeedback() })
-                        },
-                    )
-                }
-                if (canApprove) {
-                    customItem(
-                        buttonGroupContent = {
-                            Button(
-                                onClick = onApprove,
-                                shapes = ButtonDefaults.shapes(),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .animateWidth(rightSource)
-                                    .heightIn(min = ApprovalButtonHeight),
-                                interactionSource = rightSource,
-                            ) { ButtonContent(Icons.Rounded.Check, "Approve") }
-                        },
-                        menuContent = { state ->
-                            DropdownMenuItem(text = { Text("Approve") }, onClick = { state.dismiss(); onApprove() })
-                        },
-                    )
-                }
+            when {
+                canKeepPlanning && canApprove -> TwoActions(
+                    secondLabel = "Keep planning",
+                    secondIcon = Icons.Rounded.EditNote,
+                    primaryLabel = "Approve",
+                    primaryIcon = Icons.Rounded.Check,
+                    onSecond = onOpenFeedback,
+                    onPrimary = onApprove,
+                )
+                canApprove -> Button(
+                    onClick = onApprove,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = ApprovalButtonHeight),
+                ) { ButtonContent(Icons.Rounded.Check, "Approve", stacked = true) }
+                canKeepPlanning -> OutlinedButton(
+                    onClick = onOpenFeedback,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = ApprovalButtonHeight),
+                ) { ButtonContent(Icons.Rounded.EditNote, "Keep planning", stacked = true) }
             }
         }
     }
@@ -1431,6 +1833,7 @@ private fun HoldToAllowButton(
     onConfirmed: () -> Unit,
     onRequestConfirm: () -> Unit,
     interactionSource: MutableInteractionSource,
+    stacked: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHaptics.current
@@ -1475,7 +1878,7 @@ private fun HoldToAllowButton(
             }
         },
         shapes = ButtonDefaults.shapes(),
-        modifier = modifier,
+        modifier = modifier.semantics { contentDescription = "Allow, high risk: press and hold" },
         colors = ButtonDefaults.buttonColors(containerColor = scheme.error, contentColor = scheme.onError),
         contentPadding = PaddingValues(start = 10.dp, end = 16.dp),
         interactionSource = interactionSource,
@@ -1493,29 +1896,33 @@ private fun HoldToAllowButton(
             Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(14.dp))
         }
         Spacer(Modifier.width(8.dp))
-        Text(if (hint) "Keep holding" else "Hold to allow", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(if (hint) "Keep holding" else "Hold to allow", maxLines = if (stacked) 2 else 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
-// ----------------------------------------------------------------------------------- question
+// ----------------------------------------------------------------------------------- forms
 
-/** Selections, "Other" toggles and free text per question; survives configuration changes. */
+/**
+ * What the user typed or picked on an approval card: question selections, "Other…" text, plan
+ * feedback and a deny note. Keep it outside the card ([rememberApprovalFormState], or the session
+ * dock's map) so it survives the card leaving composition; it also survives configuration changes.
+ */
 @Stable
-private class QuestionFormState(initial: Map<String, String>) {
+class ApprovalFormState internal constructor(initial: Map<String, String>) {
     private val values = mutableStateMapOf<String, String>().apply { putAll(initial) }
 
-    fun selected(id: String): Set<String> =
+    internal fun selected(id: String): Set<String> =
         values["s:$id"]?.split(Sep)?.filterTo(LinkedHashSet()) { it.isNotEmpty() } ?: emptySet()
 
-    fun otherOn(id: String): Boolean = values["o:$id"] == "1"
+    internal fun otherOn(id: String): Boolean = values["o:$id"] == "1"
 
-    fun text(id: String): String = values["t:$id"].orEmpty()
+    internal fun text(id: String): String = values["t:$id"].orEmpty()
 
-    fun setText(id: String, text: String) {
+    internal fun setText(id: String, text: String) {
         values["t:$id"] = text
     }
 
-    fun toggle(q: ApprovalQuestion, label: String) {
+    internal fun toggle(q: ApprovalQuestion, label: String) {
         val current = selected(q.id)
         val next = when {
             q.multiSelect -> if (label in current) current - label else current + label
@@ -1526,14 +1933,17 @@ private class QuestionFormState(initial: Map<String, String>) {
         if (!q.multiSelect && next.isNotEmpty()) values["o:${q.id}"] = "0"
     }
 
-    fun toggleOther(q: ApprovalQuestion) {
+    internal fun toggleOther(q: ApprovalQuestion) {
         val on = !otherOn(q.id)
         values["o:${q.id}"] = if (on) "1" else "0"
         if (on && !q.multiSelect) values["s:${q.id}"] = ""
     }
 
+    internal fun answered(q: ApprovalQuestion): Boolean =
+        selected(q.id).isNotEmpty() || (otherOn(q.id) && text(q.id).isNotBlank())
+
     /** `{questionId: label | "a, b" | free text}`, or null while any question is unanswered. */
-    fun answers(questions: List<ApprovalQuestion>): Map<String, String>? {
+    internal fun answers(questions: List<ApprovalQuestion>): Map<String, String>? {
         if (questions.isEmpty()) return if (text(FreeTextQuestionId).isBlank()) null else emptyMap()
         val out = LinkedHashMap<String, String>()
         for (q in questions) {
@@ -1546,16 +1956,86 @@ private class QuestionFormState(initial: Map<String, String>) {
         return out
     }
 
-    fun snapshot(): HashMap<String, String> = HashMap(values)
+    /** Send was tapped with questions unanswered: they are pointed out. */
+    internal var showMissing: Boolean
+        get() = values["m"] == "1"
+        set(value) {
+            values["m"] = if (value) "1" else "0"
+        }
+
+    internal var planFeedbackOpen: Boolean
+        get() = values["pf"] == "1"
+        set(value) {
+            values["pf"] = if (value) "1" else "0"
+        }
+
+    internal var planFeedback: String
+        get() = values["pt"].orEmpty()
+        set(value) {
+            values["pt"] = value
+        }
+
+    internal var denyNoteOpen: Boolean
+        get() = values["dn"] == "1"
+        set(value) {
+            values["dn"] = if (value) "1" else "0"
+        }
+
+    internal var denyNote: String
+        get() = values["dt"].orEmpty()
+        set(value) {
+            values["dt"] = value
+        }
+
+    internal fun snapshot(): HashMap<String, String> = HashMap(values)
 
     companion object {
-        const val Sep = "\u001F"
-        val Saver: Saver<QuestionFormState, HashMap<String, String>> = Saver(
+        private const val Sep = "\u001F"
+
+        val Saver: Saver<ApprovalFormState, HashMap<String, String>> = Saver(
             save = { it.snapshot() },
-            restore = { QuestionFormState(it) },
+            restore = { ApprovalFormState(it) },
         )
     }
 }
+
+/** The approval card's own form state, keyed by the approval. */
+@Composable
+fun rememberApprovalFormState(key: String): ApprovalFormState =
+    rememberSaveable(key, saver = ApprovalFormState.Saver) { ApprovalFormState(emptyMap()) }
+
+/**
+ * Form states of several approvals, kept while their cards come and go (the session dock pages
+ * between requests and collapses while you type a message). Saveable.
+ */
+@Stable
+class ApprovalForms internal constructor(private val restored: Map<String, HashMap<String, String>>) {
+    private val forms = HashMap<String, ApprovalFormState>()
+
+    operator fun get(key: String): ApprovalFormState = forms.getOrPut(key) { ApprovalFormState(restored[key] ?: emptyMap()) }
+
+    /** Forget approvals that are no longer pending. */
+    fun retain(keys: Set<String>) {
+        forms.keys.retainAll(keys)
+    }
+
+    internal fun snapshot(): HashMap<String, HashMap<String, String>> {
+        val out = HashMap<String, HashMap<String, String>>()
+        restored.forEach { (k, v) -> out[k] = v }
+        forms.forEach { (k, v) -> out[k] = v.snapshot() }
+        return out
+    }
+
+    companion object {
+        val Saver: Saver<ApprovalForms, HashMap<String, HashMap<String, String>>> = Saver(
+            save = { it.snapshot() },
+            restore = { ApprovalForms(it) },
+        )
+    }
+}
+
+@Composable
+fun rememberApprovalForms(): ApprovalForms = rememberSaveable(saver = ApprovalForms.Saver) { ApprovalForms(emptyMap()) }
 
 // ------------------------------------------------------------------------------------ helpers
 
@@ -1609,8 +2089,11 @@ private fun approvalTitle(approval: Approval): String = approval.title.ifBlank {
     }
 }
 
-private fun alwaysConfirmTitle(approval: Approval): String =
-    if (approval.kind == ApprovalKind.Plan) "Approve and switch to Auto-edit?" else "Always allow this?"
+private fun alwaysConfirmTitle(approval: Approval, scope: RuleScope): String = when {
+    approval.kind == ApprovalKind.Plan -> "Approve and switch to Auto-edit?"
+    scope == RuleScope.Session -> "Allow for this session?"
+    else -> "Always allow this?"
+}
 
 private fun sendingLabel(decision: String, kind: ApprovalKind): String = when (kind) {
     ApprovalKind.Question -> if (decision == Decision.DENY) "Dismissing…" else "Sending answer…"
@@ -1657,4 +2140,5 @@ private fun headAndTail(text: String): String {
 }
 private const val FreeTextQuestionId = "__baton_free_text__"
 private val ApprovalButtonHeight = 48.dp
+private val DenyMenuWidth = 44.dp
 private val PlanPreviewHeight = 280.dp

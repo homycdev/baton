@@ -50,6 +50,9 @@ object SystemIntegration {
     @Volatile
     private var container: AppContainer? = null
 
+    @Volatile
+    private var appContext: Context? = null
+
     /** App-lifetime scope on the main thread for system work (notifications, receivers). */
     internal val scope: CoroutineScope = CoroutineScope(
         SupervisorJob() + Dispatchers.Main.immediate +
@@ -82,6 +85,7 @@ object SystemIntegration {
     fun start(app: Application, container: AppContainer) {
         if (this.container != null) return
         this.container = container
+        this.appContext = app
         BatonNotifications.createChannels(app)
         scope.launch { observeProcessVisibility() }
         scope.launch { computeServiceWanted(container) }
@@ -127,9 +131,25 @@ object SystemIntegration {
         }
     }
 
-    /** "Pause" on the status notification: no background connection until Baton is opened again. */
-    internal fun pauseBackgroundConnection() {
+    /**
+     * "Pause alerts" on the status notification: no background connection until Baton is opened again (or "Resume"
+     * on the notice that says so).
+     */
+    internal fun pauseBackgroundConnection(context: Context) {
         paused.value = true
+        BatonNotifications.post(context, null, BatonNotifications.ID_PAUSED, BatonNotifications.paused(context))
+    }
+
+    /**
+     * "Resume" on the paused notice. A notification action may start the foreground service from the background;
+     * if Android refuses anyway, it starts the next time Baton is opened.
+     */
+    internal fun resumeBackgroundConnection(context: Context) {
+        paused.value = false
+        BatonNotifications.cancel(context, null, BatonNotifications.ID_PAUSED)
+        val c = container ?: return
+        val wanted = c.settings.settings.value.backgroundConnection && c.repository.machines.value.isNotEmpty()
+        if (wanted && !ConnectionService.running.value) ConnectionService.start(context)
     }
 
     internal fun onApprovalDismissed(key: String) {
@@ -143,6 +163,8 @@ object SystemIntegration {
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {
                     paused.value = false
+                    // Opening Baton resumes; the notice may also be left over from before a restart.
+                    appContext?.let { BatonNotifications.cancel(it, null, BatonNotifications.ID_PAUSED) }
                     ForegroundState.setAppVisible(true)
                 }
 

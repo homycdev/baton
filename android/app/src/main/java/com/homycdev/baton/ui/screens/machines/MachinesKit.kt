@@ -86,6 +86,7 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -549,20 +550,21 @@ internal fun CommandChip(command: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** How to install the bridge and get a pairing code (see bridge/README.md). */
+/** How to install the bridge and get a pairing code (README.md "Set up a computer"; the commands live in [BridgeSetup]). */
 @Composable
 internal fun SetupSteps(modifier: Modifier = Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        SetupStep(1, "Install the bridge", "On your computer, in the bridge folder of the Baton repo:") {
-            CommandChip("npm install && npm run build")
-            CommandChip("npm install -g .")
+        SetupStep(1, "Install the bridge", "In a terminal on your computer. ${BridgeSetup.REQUIREMENTS}.") {
+            BridgeSetup.install.forEach { CommandChip(it) }
         }
-        SetupStep(2, "Start it", "The first run shows a pairing QR code. To start the bridge at every login, install it as a service.") {
-            CommandChip("baton")
-            CommandChip("baton service install")
+        SetupStep(2, "Start it", "It shows a pairing QR code. Scan it with this phone.") {
+            CommandChip(BridgeSetup.START)
         }
-        SetupStep(3, "Need a new code?", "Run this while the bridge is running. Codes work once and expire after 10 minutes.") {
-            CommandChip("baton pair")
+        SetupStep(3, "Keep it running", "Once pairing works, stop it with Ctrl+C and let it start at every login.") {
+            CommandChip(BridgeSetup.SERVICE)
+        }
+        SetupStep(4, "Need a new code?", "Run this while the bridge is running. Codes work once and expire after 10 minutes.") {
+            CommandChip(BridgeSetup.NEW_CODE)
         }
     }
 }
@@ -574,14 +576,24 @@ private fun SetupStep(number: Int, title: String, body: String, commands: @Compo
         Box(
             Modifier
                 .size(36.dp)
-                .background(cs.primaryContainer, MaterialShapes.Cookie4Sided.toShape()),
+                .background(cs.primaryContainer, MaterialShapes.Cookie4Sided.toShape())
+                .clearAndSetSemantics { },
             contentAlignment = Alignment.Center,
         ) {
             Text("$number", style = MaterialTheme.typography.labelLarge, color = cs.onPrimaryContainer)
         }
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
+            Text(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier
+                    .padding(top = 6.dp)
+                    .semantics {
+                        heading()
+                        contentDescription = "Step $number: $title"
+                    },
+            )
             Text(body, style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
             commands()
         }

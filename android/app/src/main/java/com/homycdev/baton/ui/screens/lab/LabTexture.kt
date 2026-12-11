@@ -8,9 +8,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
@@ -31,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -109,7 +112,13 @@ internal fun TextureSimulator(
     }
 
     LabCard(modifier) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        // One switch node for TalkBack: the row's text is its label.
+        Row(
+            Modifier
+                .toggleable(value = running, enabled = lab.connected, role = Role.Switch, onValueChange = onRunningChange)
+                .heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Column(Modifier.weight(1f)) {
                 Text("Simulate an agent typing", style = MaterialTheme.typography.titleSmall)
                 Text(
@@ -119,7 +128,7 @@ internal fun TextureSimulator(
                 )
             }
             Spacer(Modifier.width(12.dp))
-            Switch(checked = running, onCheckedChange = onRunningChange, enabled = lab.connected)
+            Switch(checked = running, onCheckedChange = null, enabled = lab.connected)
         }
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {

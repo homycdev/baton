@@ -1,6 +1,8 @@
 package com.homycdev.baton.ui.screens.pair
 
 import com.homycdev.baton.data.repo.BatonException
+import com.homycdev.baton.ui.screens.machines.BridgeSetup
+import com.homycdev.baton.ui.screens.machines.routeLabel
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.PortUnreachableException
@@ -85,7 +87,7 @@ internal fun fingerprintBlocks(fingerprint: String): List<String> =
 internal fun fingerprintSpoken(fingerprint: String): String =
     fingerprintBlocks(fingerprint).joinToString(", ") { block -> block.toList().joinToString(" ") }
 
-internal enum class PairProblemKind { Expired, WrongCode, RateLimited, Unreachable, UnknownHost, Timeout, Identity, InvalidLink, Unknown }
+internal enum class PairProblemKind { Expired, WrongCode, RateLimited, Unreachable, UnknownHost, Timeout, Identity, InvalidLink, PhoneOffline, Unknown }
 
 /** A pairing failure explained for people: what happened, what to do, and a command if it helps. */
 internal data class PairProblem(
@@ -99,12 +101,19 @@ internal data class PairProblem(
 internal fun invalidLinkProblem(): PairProblem = PairProblem(
     kind = PairProblemKind.InvalidLink,
     title = "That isn't a Baton pairing code",
-    body = "Scan the QR code the bridge shows on your computer when you run baton pair.",
-    command = "baton pair",
+    body = "Scan the QR code the bridge shows on your computer when you run ${BridgeSetup.NEW_CODE}.",
+    command = BridgeSetup.NEW_CODE,
+)
+
+/** This phone has no network at all: nothing to do with the computer or the code. */
+internal fun phoneOfflineProblem(): PairProblem = PairProblem(
+    kind = PairProblemKind.PhoneOffline,
+    title = "This phone is offline",
+    body = "Connect to Wi-Fi (the same network as your computer) or mobile data with Tailscale, then try again.",
 )
 
 private fun networkTips(host: String?): List<String> = buildList {
-    add("Is the bridge running on the computer? Start it with baton, or check with baton status.")
+    add("Is the bridge running on the computer? Start it with ${BridgeSetup.START}, or check with ${BridgeSetup.STATUS}.")
     val h = host?.lowercase().orEmpty()
     val tailscale = h.endsWith(".ts.net") || Regex("""^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.""").containsMatchIn(h)
     if (tailscale) {
@@ -116,8 +125,17 @@ private fun networkTips(host: String?): List<String> = buildList {
     add("Does the computer's firewall allow incoming connections to the bridge (port 22866 by default)?")
 }
 
-/** Maps repository/network errors from pairing to a [PairProblem]. [host] is the address that was tried. */
-internal fun describePairingError(error: Throwable, host: String? = null): PairProblem {
+/**
+ * Maps repository/network errors from pairing to a [PairProblem]. [host] is the address that was tried. When
+ * [phoneOffline], a failure to reach the computer is this phone's fault, and the problem says so.
+ */
+internal fun describePairingError(error: Throwable, host: String? = null, phoneOffline: Boolean = false): PairProblem {
+    val problem = describePairingErrorOnline(error, host)
+    val network = problem.kind in setOf(PairProblemKind.Unreachable, PairProblemKind.UnknownHost, PairProblemKind.Timeout)
+    return if (phoneOffline && network) phoneOfflineProblem() else problem
+}
+
+private fun describePairingErrorOnline(error: Throwable, host: String?): PairProblem {
     val chain = generateSequence(error) { it.cause }.take(8).toList()
     val code = (chain.firstOrNull { it is BatonException } as? BatonException)?.code?.lowercase().orEmpty()
     val text = chain.joinToString(" ") { it.message.orEmpty() }.lowercase()
@@ -129,26 +147,26 @@ internal fun describePairingError(error: Throwable, host: String? = null): PairP
         kind = PairProblemKind.Expired,
         title = "That code has expired",
         body = "Pairing codes work once and expire after 10 minutes. Show a new one on your computer and scan it again.",
-        command = "baton pair",
+        command = BridgeSetup.NEW_CODE,
     )
     val rateLimited = PairProblem(
         kind = PairProblemKind.RateLimited,
         title = "Too many tries",
         body = "The bridge paused pairing after several wrong codes. Wait a minute, then show a new code and try again.",
-        command = "baton pair",
+        command = BridgeSetup.NEW_CODE,
     )
     val wrongCode = PairProblem(
         kind = PairProblemKind.WrongCode,
         title = "That code didn't work",
         body = "Check the 8-character code under the QR code. Each code works only once, so if you already used it, show a new one.",
-        command = "baton pair",
+        command = BridgeSetup.NEW_CODE,
     )
     val identity = PairProblem(
         kind = PairProblemKind.Identity,
         title = "The computer's identity didn't match",
         body = "The certificate$where isn't the one from the pairing code, so Baton stopped. Make sure you're pairing " +
             "with the right computer, then show a new code.",
-        command = "baton pair",
+        command = BridgeSetup.NEW_CODE,
     )
     val unknownHost = PairProblem(
         kind = PairProblemKind.UnknownHost,
@@ -195,7 +213,7 @@ internal fun describePairingError(error: Throwable, host: String? = null): PairP
             kind = PairProblemKind.Unknown,
             title = "Pairing didn't work",
             body = message ?: "Something went wrong. Try again with a new code.",
-            command = "baton pair",
+            command = BridgeSetup.NEW_CODE,
         )
         // Transport failures, by exception type.
         chain.any { it is SSLPeerUnverifiedException || it is CertificateException || it is SSLHandshakeException } -> identity
@@ -215,7 +233,23 @@ internal fun describePairingError(error: Throwable, host: String? = null): PairP
             kind = PairProblemKind.Unknown,
             title = "Pairing didn't work",
             body = error.message?.takeIf { it.isNotBlank() } ?: "Something went wrong. Try again with a new code.",
-            command = "baton pair",
+            command = BridgeSetup.NEW_CODE,
         )
     }
+}
+
+// ------------------------------------------------------------------------------- pairing links
+
+/** The addresses of a pairing link with how each is reached ("192.168.1.20 · LAN"), in the order Baton tries them. */
+internal fun linkAddresses(hosts: List<String>): List<String> = hosts.map { it.trim() }.filter { it.isNotEmpty() }.map { h ->
+    val route = routeLabel(h)
+    if (route != null) "$h · $route" else h
+}
+
+/** What the confirmation says about where a link came from. */
+internal fun linkSourceNote(external: Boolean): String = if (external) {
+    "A link from another app or a web page wants to pair Baton with a computer. Pair only if you just showed a " +
+        "pairing code on your own computer, and its fingerprint matches."
+} else {
+    "Check that the fingerprint matches the one your computer shows before you pair."
 }

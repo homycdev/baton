@@ -44,6 +44,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -62,6 +64,11 @@ import com.homycdev.baton.ui.components.shortPath
 import com.homycdev.baton.ui.theme.BatonCode
 import com.homycdev.baton.ui.theme.groupedItemShape
 
+private val TrustSaver: Saver<Map<String, Boolean>, Any> = listSaver(
+    save = { map -> map.map { (path, trusted) -> (if (trusted) "+" else "-") + path } },
+    restore = { saved -> saved.filter { it.isNotEmpty() }.associate { it.substring(1) to (it[0] == '+') } },
+)
+
 private sealed interface FolderLoad {
     data object Loading : FolderLoad
     data class Loaded(val result: FsListResult) : FolderLoad
@@ -70,14 +77,15 @@ private sealed interface FolderLoad {
 
 /**
  * Folder picker on the computer (`fs.list`): breadcrumbs, folders (projects marked), "Use this
- * folder". Back goes up the visited folders, then closes the browser.
+ * folder". Back goes up the visited folders, then closes the browser. [onPick] also gets Claude
+ * Code's trust of the folder when the computer reported it (project folders only).
  */
 @Composable
 internal fun FolderBrowser(
     machineId: String,
     machineName: String,
     startPath: String?,
-    onPick: (String) -> Unit,
+    onPick: (path: String, trusted: Boolean?) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -88,6 +96,8 @@ internal fun FolderBrowser(
     var path by rememberSaveable(machineId) { mutableStateOf(startPath) }
     var history by rememberSaveable(machineId) { mutableStateOf(listOf<String>()) }
     var reload by rememberSaveable { mutableIntStateOf(0) }
+    // Trust of folders seen in listings (`FsEntry.trusted`), to tell the sheet about the one picked.
+    var trustByPath by rememberSaveable(machineId, stateSaver = TrustSaver) { mutableStateOf(emptyMap<String, Boolean>()) }
 
     val load by produceState<FolderLoad>(FolderLoad.Loading, machineId, path, reload) {
         value = FolderLoad.Loading
@@ -98,6 +108,10 @@ internal fun FolderBrowser(
     }
     val loaded = (load as? FolderLoad.Loaded)?.result
     val currentPath = loaded?.path ?: path
+    LaunchedEffect(loaded) {
+        val seen = loaded?.entries.orEmpty().mapNotNull { e -> e.trusted?.let { e.path to it } }
+        if (seen.isNotEmpty()) trustByPath = (trustByPath + seen).entries.toList().takeLast(200).associate { it.key to it.value }
+    }
 
     fun open(target: String) {
         if (target == currentPath) return
@@ -222,7 +236,11 @@ internal fun FolderBrowser(
                         itemsIndexed(folders, key = { _, entry -> entry.path }) { index, entry ->
                             FolderRow(
                                 name = entry.name,
-                                detail = if (entry.isProject) "Project" else null,
+                                detail = when {
+                                    entry.isProject && entry.trusted == false -> "Project · not trusted in Claude Code"
+                                    entry.isProject -> "Project"
+                                    else -> null
+                                },
                                 project = entry.isProject,
                                 up = false,
                                 shape = groupedItemShape(index + offset, rows),
@@ -250,7 +268,7 @@ internal fun FolderBrowser(
             onClick = {
                 if (pickable != null) {
                     haptics.play(HapticSignature.Tick)
-                    onPick(pickable)
+                    onPick(pickable, trustByPath[pickable] ?: trustByPath[pickable.trimEnd('/', '\\')])
                 }
             },
             enabled = pickable != null,

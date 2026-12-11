@@ -8,6 +8,10 @@ import com.homycdev.baton.data.repo.ApprovalEntry
 import com.homycdev.baton.data.repo.BatonException
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.security.SecureConfirm
+import com.homycdev.baton.ui.screens.session.sessionRequestScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The one place approvals are answered from the UI (Home cards, session dock, sheets):
@@ -42,3 +46,22 @@ suspend fun respondToApproval(
     )
     return result
 }
+
+/**
+ * "Deny and stop": once the denial has gone through (the approval left the pending list), interrupt
+ * the session's turn. Runs outside the card's composition, which ends when the approval resolves.
+ * When the denial doesn't go through within a while, nothing is interrupted.
+ */
+fun stopAfterDeny(container: AppContainer, entry: ApprovalEntry) {
+    sessionRequestScope.launch {
+        val resolved = withTimeoutOrNull(StopAfterDenyTimeoutMs) {
+            container.repository.approvals.first { list -> list.none { it.key == entry.key } }
+        }
+        if (resolved != null) {
+            container.repository.interrupt(entry.machineId, entry.approval.sessionId)
+                .onFailure { container.haptics.play(HapticSignature.Alarm) }
+        }
+    }
+}
+
+private const val StopAfterDenyTimeoutMs = 20_000L

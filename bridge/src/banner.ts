@@ -119,7 +119,7 @@ function clock(ts: number): string {
 /** QR code, code and link for `baton pair` / first run. */
 export function renderPairing(p: PairingInfo, st: Style, opts: { qr?: boolean; now?: number } = {}): string {
   const lines: string[] = [];
-  lines.push(`  ${st.bold('Pair your phone')} ${st.dim('— in Baton: Machines › Pair a computer › Scan QR')}`);
+  lines.push(`  ${st.bold('Pair your phone')} ${st.dim('— in Baton: Computers › Pair a computer › Scan QR')}`);
   lines.push('');
   if (opts.qr !== false) {
     for (const l of qr(p.link).split('\n')) lines.push(`    ${l}`);

@@ -20,10 +20,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.WrapText
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -56,6 +59,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
+import com.homycdev.baton.ui.screens.session.LocalRowResize
 import com.homycdev.baton.ui.screens.session.render.DiffChunk
 import com.homycdev.baton.ui.screens.session.render.DiffColors
 import com.homycdev.baton.ui.screens.session.render.DiffDisplay
@@ -87,8 +91,13 @@ fun DiffView(
 
 /**
  * Unified diff ("git diff", "diff -u" or bare +/- lines): per-file header with +/- counts,
- * hunks, coloured lines with +/- signs (never colour alone), optional line numbers, one shared
- * horizontal scroll, and (when [expandable]) "Show all" when longer than [maxLines].
+ * hunks, coloured lines with +/- signs (never colour alone), optional line numbers (of the new
+ * file), one shared horizontal scroll, and (when [expandable]) "Show all" when longer than
+ * [maxLines].
+ *
+ * Long lines scroll sideways; the wrap toggle wraps them instead (line numbers are hidden while
+ * wrapped). [wrap] lets the caller own that choice (null: the view's own toggle, shown when
+ * [showWrapToggle] and a line is long).
  */
 @Composable
 fun DiffView(
@@ -99,10 +108,15 @@ fun DiffView(
     showFileHeaders: Boolean = true,
     textStyle: TextStyle = BatonCode.small,
     expandable: Boolean = true,
+    wrap: Boolean? = null,
+    showWrapToggle: Boolean = true,
 ) {
     val baton = LocalBatonColors.current
     val scheme = MaterialTheme.colorScheme
     val haptics = LocalHaptics.current
+    val resize = LocalRowResize.current
+    var ownWrap by rememberSaveable { mutableStateOf(false) }
+    val wrapped = wrap ?: ownWrap
     val colors = remember(baton, scheme) {
         DiffColors(
             text = scheme.onSurface,
@@ -153,8 +167,18 @@ fun DiffView(
                                 color = scheme.onSurfaceVariant,
                                 modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
                             )
-                            else -> DiffBody(f.chunks, lineNumbers, textStyle)
+                            else -> DiffBody(f.chunks, lineNumbers && !wrapped, textStyle, wrapped)
                         }
+                    }
+                    if (wrap == null && showWrapToggle && display.longestLine > WRAP_TOGGLE_CHARS) {
+                        WrapRow(
+                            wrap = ownWrap,
+                            onWrapChange = {
+                                resize?.beforeResize(collapsing = !it)
+                                ownWrap = it
+                                haptics.play(HapticSignature.Tick)
+                            },
+                        )
                     }
                     if (display.hiddenLines > 0) {
                         when {
@@ -162,6 +186,7 @@ fun DiffView(
                                 text = "Show all ${display.totalLines} lines",
                                 up = false,
                                 onClick = {
+                                    resize?.beforeResize(collapsing = false)
                                     expanded = true
                                     haptics.play(HapticSignature.Tick)
                                 },
@@ -182,6 +207,7 @@ fun DiffView(
                             text = "Show less",
                             up = true,
                             onClick = {
+                                resize?.beforeResize(collapsing = true)
                                 expanded = false
                                 haptics.play(HapticSignature.Tick)
                             },
@@ -280,13 +306,25 @@ private fun DiffFileHeader(file: DiffFile) {
 }
 
 @Composable
-private fun DiffBody(chunks: List<DiffChunk>, lineNumbers: Boolean, textStyle: TextStyle) {
+private fun DiffBody(chunks: List<DiffChunk>, lineNumbers: Boolean, textStyle: TextStyle, wrap: Boolean) {
     val baton = LocalBatonColors.current
     val scheme = MaterialTheme.colorScheme
     val addBg = baton.diffAddBg
     val delBg = baton.diffDelBg
     val hunkBg = baton.diffHunk.copy(alpha = 0.09f)
-    val layouts = remember(chunks) { mutableStateListOf<TextLayoutResult?>().apply { repeat(chunks.size) { add(null) } } }
+    val layouts = remember(chunks, wrap) { mutableStateListOf<TextLayoutResult?>().apply { repeat(chunks.size) { add(null) } } }
+    // Where each diff line starts in its chunk's text (wrapped lines span several layout lines).
+    val lineStarts = remember(chunks) {
+        chunks.map { chunk ->
+            val text = chunk.code.text
+            val starts = IntArray(chunk.types.size)
+            var line = 0
+            for (i in text.indices) {
+                if (text[i] == '\n' && line + 1 < starts.size) starts[++line] = i + 1
+            }
+            starts
+        }
+    }
     val verticalPad = 6.dp
     Row(
         modifier = Modifier
@@ -296,7 +334,9 @@ private fun DiffBody(chunks: List<DiffChunk>, lineNumbers: Boolean, textStyle: T
                 for (ci in chunks.indices) {
                     val layout = layouts.getOrNull(ci) ?: break
                     val types = chunks[ci].types
-                    val n = minOf(layout.lineCount, types.size)
+                    val starts = lineStarts[ci]
+                    val textLength = chunks[ci].code.length
+                    val n = if (wrap) types.size else minOf(layout.lineCount, types.size)
                     for (li in 0 until n) {
                         val color = when (types[li]) {
                             DiffLineType.Add -> addBg
@@ -305,8 +345,15 @@ private fun DiffBody(chunks: List<DiffChunk>, lineNumbers: Boolean, textStyle: T
                             else -> Color.Unspecified
                         }
                         if (color == Color.Unspecified) continue
-                        val top = y + layout.getLineTop(li)
-                        val bottom = y + layout.getLineBottom(li)
+                        val (first, last) = if (wrap) {
+                            val start = starts[li].coerceAtMost(textLength)
+                            val end = (if (li + 1 < starts.size) starts[li + 1] - 1 else textLength).coerceIn(start, textLength)
+                            layout.getLineForOffset(start) to layout.getLineForOffset((end - 1).coerceAtLeast(start))
+                        } else {
+                            li to li
+                        }
+                        val top = y + layout.getLineTop(first)
+                        val bottom = y + layout.getLineBottom(last)
                         drawRect(color = color, topLeft = Offset(0f, top), size = Size(size.width, bottom - top))
                     }
                     y += layout.size.height
@@ -330,14 +377,14 @@ private fun DiffBody(chunks: List<DiffChunk>, lineNumbers: Boolean, textStyle: T
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
+                    .then(if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState()))
                     .padding(start = if (lineNumbers) 2.dp else 12.dp, end = 14.dp, top = verticalPad, bottom = verticalPad),
             ) {
                 chunks.forEachIndexed { ci, chunk ->
                     Text(
                         text = chunk.code,
                         style = textStyle,
-                        softWrap = false,
+                        softWrap = wrap,
                         onTextLayout = { result -> if (ci < layouts.size) layouts[ci] = result },
                     )
                 }
@@ -345,6 +392,35 @@ private fun DiffBody(chunks: List<DiffChunk>, lineNumbers: Boolean, textStyle: T
         }
     }
 }
+
+/** "Wrap long lines" toggle under a diff. */
+@Composable
+private fun WrapRow(wrap: Boolean, onWrapChange: (Boolean) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = if (wrap) "Lines wrapped" else "Long lines scroll sideways",
+            style = MaterialTheme.typography.labelSmall,
+            color = scheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+        IconToggleButton(
+            checked = wrap,
+            onCheckedChange = onWrapChange,
+            colors = IconButtonDefaults.iconToggleButtonColors(
+                contentColor = scheme.onSurfaceVariant,
+                checkedContentColor = scheme.primary,
+            ),
+        ) {
+            Icon(Icons.AutoMirrored.Rounded.WrapText, contentDescription = "Wrap long lines", modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+private const val WRAP_TOGGLE_CHARS = 44
 
 @Composable
 private fun DiffExpander(text: String, up: Boolean, onClick: () -> Unit) {

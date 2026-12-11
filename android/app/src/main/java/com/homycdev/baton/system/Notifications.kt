@@ -52,6 +52,9 @@ internal object NotificationChannels {
 
     /** Ids of earlier channel versions, deleted at startup so their frozen vibrations go away. */
     val STALE = listOf("approvals", "completions", "errors", "status", "approvals.v1", "completions.v1", "errors.v1")
+
+    /** The channels Settings shows switches for (a user can turn each off in Android's settings). */
+    val USER_FACING = listOf(APPROVALS, COMPLETIONS, ERRORS, STATUS)
 }
 
 /** Builders and posting helpers for every notification Baton shows. */
@@ -66,6 +69,7 @@ internal object BatonNotifications {
     const val ID_NOTICE = 3
     const val ID_ERROR = 4
     const val ID_LINK = 5
+    const val ID_PAUSED = 6
     const val ID_STATUS = 42
 
     // Accent colours (DESIGN §2.3, light values; the system adjusts contrast for the dark shade).
@@ -254,16 +258,22 @@ internal object BatonNotifications {
             .setSilent(true)
             .build()
 
-    /** Group summary while two or more requests are shown. */
-    fun approvalSummary(context: Context, entries: List<ApprovalEntry>): Notification {
-        val n = entries.size
-        val title = if (n == 1) "1 request needs you" else "$n requests need you"
+    /**
+     * Group summary while two or more requests are shown. Its title and count come from [StatusSummary.needsTitle]
+     * over everything pending, the same words and number as the status notification and the tile.
+     */
+    fun approvalSummary(context: Context, snapshot: StatusSnapshot): Notification {
+        val title = StatusSummary.needsTitle(snapshot)
+        val publicTitle = StatusSummary.needsPublicTitle(snapshot.needsYou)
         val style = NotificationCompat.InboxStyle().setBigContentTitle(title)
-        entries.take(5).forEach { e ->
-            style.addLine("${e.approval.agent.displayName} · ${e.session?.projectName ?: e.machineName}: ${NotificationText.approvalText(e.approval)}")
-        }
-        if (n > 5) style.setSummaryText("+${n - 5} more")
-        val machines = entries.map { it.machineName }.distinct().filter { it.isNotBlank() }
+        val lines = snapshot.approvals.map { e ->
+            "${e.approval.agent.displayName} · ${e.session?.projectName?.takeIf { it.isNotBlank() } ?: e.machineName}: " +
+                NotificationText.approvalText(e.approval)
+        } + snapshot.waitingElsewhere.map { w -> "${w.session.agent.displayName} · ${StatusSummary.waitingLine(w)}" }
+        lines.take(5).forEach(style::addLine)
+        if (lines.size > 5) style.setSummaryText("+${lines.size - 5} more")
+        val machines = (snapshot.approvals.map { it.machineName } + snapshot.waitingElsewhere.map { it.machineName })
+            .distinct().filter { it.isNotBlank() }
         return NotificationCompat.Builder(context, NotificationChannels.APPROVALS)
             .setSmallIcon(R.drawable.ic_stat_baton)
             .setColor(COLOR_WAITING)
@@ -280,7 +290,7 @@ internal object BatonNotifications {
                 NotificationCompat.Builder(context, NotificationChannels.APPROVALS)
                     .setSmallIcon(R.drawable.ic_stat_baton)
                     .setColor(COLOR_WAITING)
-                    .setContentTitle(title)
+                    .setContentTitle(publicTitle)
                     .setGroup(GROUP_APPROVALS)
                     .build(),
             )
@@ -334,13 +344,13 @@ internal object BatonNotifications {
         when (a.kind) {
             ApprovalKind.Question -> {
                 val q = a.questions?.singleOrNull()
-                if (canAllow && q != null && !q.multiSelect && q.options.size in 1..3) {
+                if (canAllow && canRequireUnlock && q != null && !q.multiSelect && q.options.size in 1..3) {
                     q.options.forEachIndexed { i, option ->
                         b.addAction(
                             respondAction(
                                 context, entry, Decision.ALLOW, option.label.take(40),
                                 answers = mapOf(q.id to option.label), index = i,
-                                icon = R.drawable.system_ic_answer, auth = false,
+                                icon = R.drawable.system_ic_answer, auth = true,
                             ),
                         )
                     }
@@ -359,20 +369,21 @@ internal object BatonNotifications {
         }
     }
 
+    /** Android can make a notification action wait for the device to be unlocked from Android 12 on. */
+    private val canRequireUnlock: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
     /**
-     * With "Confirm risky approvals" on (the default), high-risk allows need the device unlocked
-     * (API 31+). Older releases can't enforce that on an action, so the button opens the session
-     * instead, where the in-app confirmation applies.
+     * Allowing from a notification always asks for the phone to be unlocked first (fingerprint, face or PIN; at once
+     * when it is already unlocked), whatever the risk: anyone can pick up a locked phone. Denying never does.
+     * Before Android 12 an action can't require that, so the button opens the session instead, where the in-app
+     * confirmation applies.
      */
-    private fun allowAction(context: Context, entry: ApprovalEntry, label: String, open: PendingIntent): NotificationCompat.Action {
-        val confirm = SystemIntegration.containerOrNull(context)?.settings?.settings?.value?.confirmHighRisk ?: true
-        val guarded = confirm && entry.approval.risk == Risk.High
-        return if (guarded && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+    private fun allowAction(context: Context, entry: ApprovalEntry, label: String, open: PendingIntent): NotificationCompat.Action =
+        if (!canRequireUnlock) {
             openAction(R.drawable.system_ic_review, "Review", open)
         } else {
-            respondAction(context, entry, Decision.ALLOW, label, icon = R.drawable.system_ic_check, auth = guarded)
+            respondAction(context, entry, Decision.ALLOW, label, icon = R.drawable.system_ic_check, auth = true)
         }
-    }
 
     private fun respondAction(
         context: Context,
@@ -414,10 +425,11 @@ internal object BatonNotifications {
         status: String? = null,
     ): Notification {
         val sessionId = notice.sessionId
+        // A notice about the computer itself opens that computer's screen.
         val content = if (sessionId != null) {
             IntentRoutes.sessionPendingIntent(context, machineId, sessionId)
         } else {
-            IntentRoutes.tabPendingIntent(context, IntentRoutes.TAB_INBOX)
+            IntentRoutes.machinePendingIntent(context, machineId)
         }
         val color = when (notice.kind) {
             NoticeKind.Error -> COLOR_ERROR
@@ -512,7 +524,7 @@ internal object BatonNotifications {
         val content = if (sessionId != null) {
             IntentRoutes.sessionPendingIntent(context, machineId, sessionId)
         } else {
-            IntentRoutes.tabPendingIntent(context, IntentRoutes.TAB_HOME)
+            IntentRoutes.machinePendingIntent(context, machineId)
         }
         return NotificationCompat.Builder(context, NotificationChannels.ERRORS)
             .setSmallIcon(R.drawable.ic_stat_baton)
@@ -530,15 +542,15 @@ internal object BatonNotifications {
             .build()
     }
 
-    /** A computer dropped off (or stopped trusting this phone) while it had work in progress. */
-    fun linkProblem(context: Context, title: String, text: String): Notification =
+    /** A computer dropped off (or stopped trusting this phone) while it had work in progress. Opens that computer. */
+    fun linkProblem(context: Context, machineId: String, title: String, text: String): Notification =
         NotificationCompat.Builder(context, NotificationChannels.ERRORS)
             .setSmallIcon(R.drawable.ic_stat_baton)
             .setColor(COLOR_ERROR)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setContentIntent(IntentRoutes.tabPendingIntent(context, IntentRoutes.TAB_MACHINES))
+            .setContentIntent(IntentRoutes.machinePendingIntent(context, machineId))
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_ERROR)
             .setGroup(GROUP_NOTICES)
@@ -549,13 +561,14 @@ internal object BatonNotifications {
     // ------------------------------------------------------------------------------- status
 
     /**
-     * The foreground-service notification. With [promote] (API 36+, Live Updates on, something in
-     * progress) it requests promotion: status-bar chip text, ProgressStyle for a single plan.
+     * The foreground-service notification. With [promote] (API 36+, Live Updates on, agents working, not unpinned)
+     * it requests promotion: status-bar chip text, ProgressStyle for a single plan, and an Unpin action. Requests
+     * waiting for the user never make it a Live Update (they have their own notifications).
      */
     fun status(context: Context, p: StatusPresentation, promote: Boolean, demo: Boolean): Notification {
         val content = p.focus?.let { IntentRoutes.sessionPendingIntent(context, it.machineId, it.sessionId) }
             ?: IntentRoutes.tabPendingIntent(context, IntentRoutes.TAB_HOME)
-        val color = if (p.needsYou > 0) COLOR_WAITING else COLOR_IRIS
+        val color = if (!p.active && p.needsYou > 0) COLOR_WAITING else COLOR_IRIS
         val b = NotificationCompat.Builder(context, NotificationChannels.STATUS)
             .setSmallIcon(R.drawable.ic_stat_baton)
             .setColor(color)
@@ -580,13 +593,22 @@ internal object BatonNotifications {
             .setForegroundServiceBehavior(
                 if (p.active) NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE else NotificationCompat.FOREGROUND_SERVICE_DEFAULT,
             )
-            .addAction(
+        if (promote) {
+            b.addAction(
                 NotificationCompat.Action.Builder(
-                    R.drawable.system_ic_pause,
-                    "Pause",
-                    NotificationActionReceiver.pausePendingIntent(context),
+                    R.drawable.system_ic_unpin_misc,
+                    "Unpin",
+                    NotificationActionReceiver.unpinPendingIntent(context),
                 ).build(),
             )
+        }
+        b.addAction(
+            NotificationCompat.Action.Builder(
+                R.drawable.system_ic_pause,
+                "Pause alerts",
+                NotificationActionReceiver.pausePendingIntent(context),
+            ).build(),
+        )
         if (demo) b.setSubText("Demo")
         p.chronometerBase?.let { base -> b.setWhen(base).setShowWhen(true).setUsesChronometer(true) }
         val progress = p.progress
@@ -604,6 +626,37 @@ internal object BatonNotifications {
             p.chip?.let(b::setShortCriticalText)
         }
         return b.build()
+    }
+
+    /**
+     * After "Pause alerts": says that nothing arrives in the background now and until when, with a Resume button.
+     * Quiet, on the status channel; opening Baton resumes too and removes it.
+     */
+    fun paused(context: Context): Notification {
+        val text = "Baton isn't connected to your computers in the background, so requests and finished turns " +
+            "won't reach you. It resumes when you open Baton."
+        return NotificationCompat.Builder(context, NotificationChannels.STATUS)
+            .setSmallIcon(R.drawable.ic_stat_baton)
+            .setColor(COLOR_IRIS)
+            .setContentTitle("Alerts are paused")
+            .setContentText("Until you open Baton")
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(IntentRoutes.tabPendingIntent(context, IntentRoutes.TAB_HOME))
+            .setAutoCancel(true)
+            .setShowWhen(true)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addAction(
+                NotificationCompat.Action.Builder(
+                    R.drawable.system_ic_resume_misc,
+                    "Resume",
+                    NotificationActionReceiver.resumePendingIntent(context),
+                ).build(),
+            )
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .build()
     }
 
     private fun progressStyle(context: Context, p: ProgressInfo): NotificationCompat.ProgressStyle {

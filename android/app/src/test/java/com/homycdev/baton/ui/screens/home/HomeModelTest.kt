@@ -343,4 +343,38 @@ class HomeModelTest {
         assertEquals("Fixed snake_case_name and *.kt globs", plainPreview("Fixed snake_case_name and *.kt globs"))
         assertEquals("Plan done keep", plainPreview("## Plan\n- *done*\n- ~~keep~~"))
     }
+
+    @Test
+    fun aFanOutWaitingForAChoiceStandsInForItsFinishedRuns() {
+        val sessions = listOf(
+            session("run1", status = SessionStatus.Idle, unread = true),
+            session("run2", status = SessionStatus.Idle, unread = true),
+            session("solo", status = SessionStatus.Idle, unread = true),
+        )
+        val plain = buildHomeModel(listOf(machine("m1")), sessions, emptyList(), now)
+        assertEquals(3, plain.unread.size)
+        assertEquals(3, plain.needsYou)
+        val model = buildHomeModel(
+            listOf(machine("m1")),
+            sessions,
+            emptyList(),
+            now,
+            fanOutsAwaiting = 1,
+            fanOutSessionKeys = setOf("m1/run1", "m1/run2"),
+        )
+        // One card for the fan-out instead of two "done" cards.
+        assertEquals(listOf("solo"), model.unread.map { it.session.id })
+        assertEquals(2, model.needsYou)
+        assertTrue(model.hasNeedsYou)
+        assertEquals("2 need you", homeSubtitle(model))
+    }
+
+    @Test
+    fun fanOutRunsOfferComparingTheirRuns() {
+        val plain = session("s", status = SessionStatus.Idle)
+        assertFalse(SessionQuickAction.Compare in quickActionsFor(plain))
+        val run = plain.copy(session = plain.session.copy(group = com.homycdev.baton.data.protocol.SessionGroup("g1", "Task", 1, 3)))
+        assertEquals(listOf(SessionQuickAction.Open, SessionQuickAction.Compare), quickActionsFor(run))
+        assertEquals("Compare fan-out runs", SessionQuickAction.Compare.label())
+    }
 }

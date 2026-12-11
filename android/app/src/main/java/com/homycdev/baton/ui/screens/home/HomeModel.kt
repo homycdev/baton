@@ -101,8 +101,10 @@ internal data class HomeModel(
     val onlineMachines: Int,
     val connectingMachines: Int,
     val offlineMachines: Int,
+    /** Finished fan-outs waiting for the user to keep a run (cards in "Needs you"). */
+    val fanOutsAwaiting: Int = 0,
 ) {
-    val needsYou: Int get() = approvals.size + waiting.size + unread.size
+    val needsYou: Int get() = approvals.size + waiting.size + unread.size + fanOutsAwaiting
     val hasNeedsYou: Boolean get() = needsYou > 0
 
     companion object {
@@ -134,11 +136,17 @@ internal fun recentChats(sessions: List<SessionEntry>, limit: Int = RecentChatsL
         )
         .take(limit)
 
+/**
+ * [fanOutsAwaiting] finished fan-outs wait for a choice. Runs of fan-outs shown on Home ([fanOutSessionKeys]) stay out
+ * of the unread list, because the fan-out's own card stands for them (approvals and waiting runs still show).
+ */
 internal fun buildHomeModel(
     machines: List<MachineState>,
     sessions: List<SessionEntry>,
     approvals: List<ApprovalEntry>,
     now: Long,
+    fanOutsAwaiting: Int = 0,
+    fanOutSessionKeys: Set<String> = emptySet(),
 ): HomeModel {
     val sortedApprovals = approvals.sortedWith(
         compareBy<ApprovalEntry>(
@@ -155,7 +163,7 @@ internal fun buildHomeModel(
 
     val unread = sessions
         .filter {
-            it.online && it.unread && it.key !in approvalSessions &&
+            it.online && it.unread && it.key !in approvalSessions && it.key !in fanOutSessionKeys &&
                 it.session.status != SessionStatus.Running && it.session.status != SessionStatus.Waiting
         }
         .sortedWith(
@@ -190,6 +198,7 @@ internal fun buildHomeModel(
         onlineMachines = machines.count { it.link == LinkState.Online },
         connectingMachines = machines.count { it.link == LinkState.Connecting },
         offlineMachines = machines.count { it.link != LinkState.Online && it.link != LinkState.Connecting },
+        fanOutsAwaiting = fanOutsAwaiting,
     )
 }
 

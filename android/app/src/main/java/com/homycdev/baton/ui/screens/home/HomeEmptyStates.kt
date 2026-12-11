@@ -42,8 +42,16 @@ import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.toShape
+import androidx.compose.animation.animateContentSize
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import com.homycdev.baton.ui.screens.machines.BridgeSetup
+import com.homycdev.baton.ui.screens.machines.SetupSteps
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -211,18 +219,47 @@ internal fun NoComputersState(onPair: () -> Unit, onExploreDemo: () -> Unit, mod
             Text("Explore the demo", style = MaterialTheme.typography.titleMedium)
         }
         Spacer(Modifier.height(24.dp))
+        BridgeSetupHint()
+    }
+}
+
+/** "On your computer, install the bridge and run baton start", with the commands one tap away. */
+@Composable
+private fun BridgeSetupHint() {
+    val scheme = MaterialTheme.colorScheme
+    var open by rememberSaveable { mutableStateOf(false) }
+    Column(
+        Modifier
+            .widthIn(max = 420.dp)
+            .fillMaxWidth()
+            .animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec()),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         Text(
             text = buildAnnotatedString {
-                append("On your computer, run ")
+                append("On your computer, install the Baton bridge and run ")
                 withStyle(SpanStyle(fontFamily = BatonCode.small.fontFamily, color = scheme.onSurface)) {
-                    append("npx baton pair")
+                    append(BridgeSetup.START)
                 }
-                append(" and scan the code.")
+                append(". It shows a QR code to scan.")
             },
             style = MaterialTheme.typography.bodySmall,
             color = scheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
+        TextButton(
+            onClick = { open = !open },
+            shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(if (open) "Hide the commands" else "Show the commands")
+        }
+        if (open) {
+            // The same steps as Settings and pairing ([BridgeSetup] is the one source of the commands).
+            SetupSteps(Modifier.fillMaxWidth().padding(top = 8.dp))
+        }
     }
 }
 
@@ -268,7 +305,7 @@ internal fun AllOfflineState(singleName: String?, onRetry: () -> Unit, modifier:
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            HintRow(Icons.Rounded.Terminal, "The Baton bridge is running on the computer (baton start).")
+            HintRow(Icons.Rounded.Terminal, "The Baton bridge is running on the computer (${BridgeSetup.START}).")
             HintRow(Icons.Rounded.Wifi, "Your phone and the computer share a Wi-Fi network or Tailscale.")
         }
         Spacer(Modifier.height(20.dp))

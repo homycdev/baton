@@ -24,7 +24,8 @@ import kotlinx.coroutines.launch
  * Quick Settings tile: a glanceable "1 needs you" / "2 working" / "All quiet". Active (highlighted)
  * while something waits for the user. A tap opens the waiting session when there is exactly one,
  * otherwise the Inbox (or Computers when nothing is paired). Declared with ACTIVE_TILE, so it only
- * listens while shown or when [requestRefresh] asks for an update.
+ * listens while shown or when [requestRefresh] asks for an update. Its add / remove callbacks tell
+ * [QuickSettingsTile] whether it is in Quick Settings (Settings offers to add it otherwise).
  */
 class BatonTileService : TileService() {
 
@@ -32,8 +33,20 @@ class BatonTileService : TileService() {
     private var listening: Job? = null
     private var model: TileModel? = null
 
+    override fun onTileAdded() {
+        super.onTileAdded()
+        QuickSettingsTile.markAdded(this, true)
+    }
+
+    override fun onTileRemoved() {
+        QuickSettingsTile.markAdded(this, false)
+        super.onTileRemoved()
+    }
+
     override fun onStartListening() {
         super.onStartListening()
+        // Only a tile in Quick Settings is ever shown.
+        QuickSettingsTile.markAdded(this, true)
         val container = SystemIntegration.containerOrNull(this) ?: return
         listening?.cancel()
         listening = scope.launch {

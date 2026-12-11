@@ -102,6 +102,9 @@ internal fun effortLabel(effort: String): String = when (effort.lowercase()) {
     else -> effort.replaceFirstChar { it.uppercase() }
 }
 
+/** "High effort", "Extra high effort": an effort level in running text. */
+internal fun effortPhrase(effort: String): String = effortLabel(effort) + " effort"
+
 /** The last path segment ("baton" for "/Users/me/code/baton"). */
 internal fun folderName(path: String): String =
     path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifEmpty { path }
@@ -127,24 +130,11 @@ internal fun describeStartError(error: Throwable, agent: Agent, machineName: Str
     }
 }
 
-/**
- * What the sheet remembers for the rest of the process: last computer and agent, the last folder
- * per computer, and model / mode / effort per computer and agent ("Full auto" is never remembered).
- */
-internal object NewSessionMemory {
-    data class Options(val model: String?, val mode: String?, val effort: String?)
+/** One run of a fan-out that didn't start. */
+internal data class RunFailure(val agent: Agent, val machineName: String, val error: String?)
 
-    var machineId: String? = null
-    var agent: Agent? = null
-    val folders = HashMap<String, String>()
-    private val options = HashMap<String, Options>()
-
-    fun options(machineId: String, agent: Agent): Options? = options["$machineId/${agent.wire}"]
-
-    fun remember(machineId: String, agent: Agent, cwd: String, model: String?, mode: String?, effort: String?) {
-        this.machineId = machineId
-        this.agent = agent
-        folders[machineId] = cwd
-        options["$machineId/${agent.wire}"] = Options(model, mode?.takeUnless { isFullAuto(it) }, effort)
-    }
-}
+/** Shown in the sheet when no run of a fan-out started (it stays open to fix the setup). */
+internal fun noneStartedMessage(failures: List<RunFailure>): String =
+    "None of the runs started.\n" + failures.mapIndexed { i, f ->
+        "Run ${i + 1}, ${f.agent.displayName} on ${f.machineName}: ${f.error?.takeIf { it.isNotBlank() } ?: "didn't start"}"
+    }.joinToString("\n")

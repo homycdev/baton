@@ -11,17 +11,20 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 
 /** Where a pairing attempt is. */
 internal sealed interface PairPhase {
     data object Idle : PairPhase
+
+    /**
+     * A pairing link that didn't come from Baton's own scanner (another app, a web page, a pasted link): the user
+     * checks the computer, its address and its fingerprint before anything is sent.
+     */
+    data class ReviewLink(val link: PairingLink, val external: Boolean) : PairPhase
 
     /** Manual step 1: connecting to read the certificate fingerprint. */
     data class Probing(val host: String, val port: Int) : PairPhase
@@ -39,11 +42,16 @@ internal sealed interface PairPhase {
 /**
  * One pairing attempt, kept outside the composition so rotating the phone neither cancels an
  * in-flight pairing nor re-sends a one-time code.
+ *
+ * Pairing always talks to real computers (the repository routes it there even during the demo), so demo mode stays
+ * as it is until a pairing succeeds: a failed or cancelled attempt changes nothing.
  */
 internal class PairFlow(
     private val repo: BatonRepository,
     private val settings: AppSettingsStore,
     private val scope: CoroutineScope,
+    /** Whether the phone has a network right now (an offline phone gets "This phone is offline", not network tips). */
+    private val phoneOnline: () -> Boolean = { true },
 ) {
     private val _phase = MutableStateFlow<PairPhase>(PairPhase.Idle)
     val phase: StateFlow<PairPhase> = _phase.asStateFlow()
@@ -65,15 +73,27 @@ internal class PairFlow(
         lastAttempt?.invoke() ?: reset()
     }
 
+    /** Show a link for review first: everything that isn't a scan with Baton's own scanner. */
+    fun review(link: PairingLink, external: Boolean) {
+        job?.cancel()
+        lastAttempt = null
+        _phase.value = PairPhase.ReviewLink(link, external)
+    }
+
+    /** The user checked the reviewed link: pair with it. */
+    fun confirmLink() {
+        val review = _phase.value as? PairPhase.ReviewLink ?: return
+        pairLink(review.link)
+    }
+
     fun pairLink(link: PairingLink) {
         lastAttempt = { pairLink(link) }
         val host = link.hosts.firstOrNull()
         launchStep(manual = false, host = host) {
-            prepareForRealPairing()
             _phase.value = PairPhase.Pairing(link.name, host)
             repo.pair(link).fold(
                 onSuccess = { succeed(it) },
-                onFailure = { PairPhase.Failed(describePairingError(it, host), manual = false) },
+                onFailure = { failed(it, host, manual = false) },
             )
         }
     }
@@ -81,11 +101,10 @@ internal class PairFlow(
     fun probe(host: String, port: Int, code: String) {
         lastAttempt = { probe(host, port, code) }
         launchStep(manual = true, host = host) {
-            prepareForRealPairing()
             _phase.value = PairPhase.Probing(host, port)
             repo.probeFingerprint(host, port).fold(
                 onSuccess = { PairPhase.Confirm(host, port, code, it) },
-                onFailure = { PairPhase.Failed(describePairingError(it, host), manual = true) },
+                onFailure = { failed(it, host, manual = true) },
             )
         }
     }
@@ -96,7 +115,7 @@ internal class PairFlow(
             _phase.value = PairPhase.Pairing(null, confirm.host)
             repo.pairManual(confirm.host, confirm.port, confirm.code, confirm.fingerprint).fold(
                 onSuccess = { succeed(it) },
-                onFailure = { PairPhase.Failed(describePairingError(it, confirm.host), manual = true) },
+                onFailure = { failed(it, confirm.host, manual = true) },
             )
         }
     }
@@ -115,6 +134,9 @@ internal class PairFlow(
         scope.cancel()
     }
 
+    private fun failed(error: Throwable, host: String?, manual: Boolean): PairPhase =
+        PairPhase.Failed(describePairingError(error, host, phoneOffline = !phoneOnline()), manual)
+
     private fun launchStep(manual: Boolean, host: String?, block: suspend () -> PairPhase) {
         job?.cancel()
         job = scope.launch {
@@ -123,32 +145,18 @@ internal class PairFlow(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                PairPhase.Failed(describePairingError(e, host), manual)
+                failed(e, host, manual)
             }
         }
     }
 
-    private suspend fun succeed(machine: PairedMachine): PairPhase {
-        // Pairing a computer finishes onboarding (the onboarding "Pair a computer" path ends here).
-        settings.update { if (it.onboardingDone) it else it.copy(onboardingDone = true) }
-        return PairPhase.Success(machine)
-    }
-
     /**
-     * Pairing a real computer leaves demo mode, so the new computer shows up instead of samples.
-     * The repository swaps to the real computers just after the setting changes: wait for that
-     * (bounded) so the pairing call never reaches the demo data.
+     * Pairing a computer finishes onboarding (the onboarding "Pair a computer" path ends here) and leaves demo mode,
+     * so the new computer shows up instead of the samples. Only now: a failed attempt keeps the demo.
      */
-    private suspend fun prepareForRealPairing() {
-        if (!settings.settings.value.demoMode) return
-        val demoMachines = repo.machines.value
-        settings.update { it.copy(demoMode = false) }
-        withTimeoutOrNull(2_000) { settings.settings.first { !it.demoMode } }
-        if (demoMachines.isNotEmpty()) {
-            withTimeoutOrNull(1_500) { repo.machines.first { it != demoMachines } }
-        } else {
-            delay(250)
-        }
+    private suspend fun succeed(machine: PairedMachine): PairPhase {
+        settings.update { if (it.onboardingDone && !it.demoMode) it else it.copy(onboardingDone = true, demoMode = false) }
+        return PairPhase.Success(machine)
     }
 }
 
@@ -156,10 +164,11 @@ internal class PairFlow(
 internal class PairFlows : ViewModel() {
     private val flows = HashMap<String, PairFlow>()
 
-    fun get(id: String, repo: BatonRepository, settings: AppSettingsStore): PairFlow = flows.getOrPut(id) {
-        val parent = viewModelScope.coroutineContext[Job]
-        PairFlow(repo, settings, CoroutineScope(viewModelScope.coroutineContext + SupervisorJob(parent)))
-    }
+    fun get(id: String, repo: BatonRepository, settings: AppSettingsStore, phoneOnline: () -> Boolean = { true }): PairFlow =
+        flows.getOrPut(id) {
+            val parent = viewModelScope.coroutineContext[Job]
+            PairFlow(repo, settings, CoroutineScope(viewModelScope.coroutineContext + SupervisorJob(parent)), phoneOnline)
+        }
 
     fun release(id: String) {
         flows.remove(id)?.close()

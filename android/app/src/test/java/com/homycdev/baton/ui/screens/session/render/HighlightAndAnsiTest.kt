@@ -86,4 +86,25 @@ class HighlightAndAnsiTest {
         assertEquals("link\ndone\nnext", parsed.text)
         assertTrue(parsed.runs.isEmpty())
     }
+
+    @Test
+    fun shellNumbersAreWholeWords() {
+        val t = tokens("claude --resume bbc9e23f-4989-9104-2610a840 && sleep 3 && x=10 && git log -n 5 v1.2.3", "bash")
+        val numbers = t.filter { it.second == TokenKind.Number }.map { it.first }
+        assertEquals(listOf("3", "10", "5"), numbers)
+    }
+
+    @Test
+    fun hashLikeRunsAreNotNumbers() {
+        val t = tokens("val id = 2610a840", "kotlin")
+        assertFalse(t.any { it.second == TokenKind.Number })
+        assertTrue(tokens("val n = 42L", "kotlin").contains("42L" to TokenKind.Number))
+    }
+
+    @Test
+    fun shellKeywordsOnlyAsWholeWords() {
+        val t = tokens("cd ~/.baton/worktrees && git status --git-dir x", "bash")
+        val keywords = t.filter { it.second == TokenKind.Keyword }.map { it.first }
+        assertEquals(listOf("cd", "git"), keywords)
+    }
 }

@@ -1,11 +1,13 @@
 package com.homycdev.baton.ui.screens.session
 
 import com.homycdev.baton.data.protocol.ItemKind
+import com.homycdev.baton.data.protocol.MessageVia
 import com.homycdev.baton.data.protocol.ToolCall
 import com.homycdev.baton.data.protocol.ToolKind
 import com.homycdev.baton.data.protocol.ToolStatus
 import com.homycdev.baton.data.protocol.TranscriptItem
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -33,7 +35,8 @@ class TranscriptRowsTest {
                 item("a1", ItemKind.Assistant, t0 + 6_000),
             ),
         )
-        assertEquals(listOf("time:u1", "u1", "explore:r1", "e1", "r3", "a1"), rows.map { it.key })
+        // The group keeps its first call's key, so the row doesn't flicker when a second call joins it.
+        assertEquals(listOf("time:u1", "u1", "r1", "e1", "r3", "a1"), rows.map { it.key })
         val explore = rows[2] as TranscriptRow.Explore
         assertEquals(2, explore.files)
         assertEquals(1, explore.searches)
@@ -115,5 +118,93 @@ class TranscriptRowsTest {
         val keys = rows.map { it.key }
         assertEquals(listOf("time:x", "x", "x#2", "x#3"), keys)
         assertEquals(keys.size, keys.toSet().size)
+    }
+
+    @Test
+    fun exploreGroupKeepsKeyWhenItGrows() {
+        val one = TranscriptRows.build(listOf(tool("r1", ToolKind.Read, t0)))
+        val two = TranscriptRows.build(listOf(tool("r1", ToolKind.Read, t0), tool("r2", ToolKind.Read, t0 + 1_000)))
+        assertEquals("r1", one.last().key)
+        assertTrue(one.last() is TranscriptRow.Tool)
+        assertEquals("r1", two.last().key)
+        assertTrue(two.last() is TranscriptRow.Explore)
+    }
+
+    @Test
+    fun firstTimeHeaderIsSkippedWhenTheFooterShowsTheStart() {
+        val items = listOf(item("a", ItemKind.User, t0 + 5_000), item("b", ItemKind.Assistant, t0 + 6_000))
+        assertEquals(listOf("time:a", "a", "b"), TranscriptRows.build(items).map { it.key })
+        assertEquals(listOf("a", "b"), TranscriptRows.build(items, sessionStart = t0).map { it.key })
+        // A first item long after the start still gets its own header.
+        val late = listOf(item("a", ItemKind.User, t0 + TranscriptRows.TIME_GAP_MS + 60_000))
+        assertEquals(listOf("time:a", "a"), TranscriptRows.build(late, sessionStart = t0).map { it.key })
+    }
+
+    private fun edit(id: String, path: String, ts: Long, diff: String = "@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n", status: ToolStatus = ToolStatus.Ok) =
+        TranscriptItem(
+            id = id,
+            kind = ItemKind.Tool,
+            ts = ts,
+            tool = ToolCall(name = "Edit", kind = ToolKind.Edit, title = "Edit $path", status = status, diff = diff, path = path),
+        )
+
+    @Test
+    fun finishedTurnsThatChangedFilesGetASummary() {
+        val items = listOf(
+            item("u1", ItemKind.User, t0),
+            edit("e1", "src/a.kt", t0 + 1_000),
+            edit("e2", "src/a.kt", t0 + 2_000),
+            edit("e3", "src/b.kt", t0 + 3_000),
+            item("a1", ItemKind.Assistant, t0 + 65_000),
+            item("u2", ItemKind.User, t0 + 70_000),
+            item("a2", ItemKind.Assistant, t0 + 71_000),
+        )
+        val rows = TranscriptRows.build(items, lastTurnOpen = false)
+        val ends = rows.filterIsInstance<TranscriptRow.TurnEnd>()
+        assertEquals(1, ends.size) // the second turn changed nothing
+        val end = ends.single()
+        assertEquals("turn:a1", end.key)
+        assertEquals(listOf("e1", "e2", "e3"), end.editIds)
+        assertEquals(2, end.files)
+        assertEquals(6, end.added)
+        assertEquals(3, end.removed)
+        assertEquals(65_000L, end.durationMs)
+        // It sits right after the turn's last item.
+        assertEquals("turn:a1", rows[rows.indexOfFirst { it.key == "a1" } + 1].key)
+    }
+
+    @Test
+    fun runningTurnHasNoSummaryYetAndQueuedMessagesDontSplitTurns() {
+        val items = listOf(
+            item("u1", ItemKind.User, t0),
+            edit("e1", "src/a.kt", t0 + 1_000),
+            TranscriptItem(id = "q", kind = ItemKind.User, ts = t0 + 2_000, text = "also this", via = MessageVia.Queued),
+            edit("e2", "src/b.kt", t0 + 3_000),
+        )
+        assertTrue(TranscriptRows.build(items, lastTurnOpen = true).none { it is TranscriptRow.TurnEnd })
+        val closed = TranscriptRows.build(items, lastTurnOpen = false).filterIsInstance<TranscriptRow.TurnEnd>()
+        assertEquals(listOf("e1", "e2"), closed.single().editIds)
+    }
+
+    @Test
+    fun deniedOrFailedEditsChangeNothing() {
+        val items = listOf(
+            item("u1", ItemKind.User, t0),
+            edit("e1", "src/a.kt", t0 + 1_000, status = ToolStatus.Denied),
+            edit("e2", "src/a.kt", t0 + 2_000, status = ToolStatus.Error),
+        )
+        assertFalse(TranscriptRows.build(items, lastTurnOpen = false).any { it is TranscriptRow.TurnEnd })
+    }
+
+    @Test
+    fun notesGoAfterTheItemTheyFollow() {
+        val a = item("a", ItemKind.User, t0)
+        val b = item("b", ItemKind.Assistant, t0 + 1_000)
+        val note1 = item("n1", ItemKind.System, t0 + 2_000)
+        val note2 = item("n2", ItemKind.System, t0 + 3_000)
+        val merged = TranscriptRows.withNotes(listOf(a, b), listOf("a" to note1, "gone" to note2))
+        assertEquals(listOf("a", "n1", "b", "n2"), merged.map { it.id })
+        val same = listOf(a, b)
+        assertTrue(TranscriptRows.withNotes(same, emptyList()) === same)
     }
 }

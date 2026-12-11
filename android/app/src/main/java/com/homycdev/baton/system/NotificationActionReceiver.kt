@@ -27,8 +27,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Handles notification actions: Allow / Deny / question options on approval notifications,
- * inline replies on finished turns, "Pause" on the status notification and dismissals.
- * Never offers "Always allow" — that needs the in-app explanation.
+ * inline replies on finished turns, "Unpin" and "Pause alerts" on the status notification,
+ * "Resume" on the paused notice, and dismissals. Never offers "Always allow" — that needs the
+ * in-app explanation.
  */
 class NotificationActionReceiver : BroadcastReceiver() {
 
@@ -79,7 +80,9 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 }
             }
             ACTION_DISMISSED -> intent.getStringExtra(EXTRA_KEY)?.let(SystemIntegration::onApprovalDismissed)
-            ACTION_PAUSE -> SystemIntegration.pauseBackgroundConnection()
+            ACTION_PAUSE -> SystemIntegration.pauseBackgroundConnection(app)
+            ACTION_RESUME -> SystemIntegration.resumeBackgroundConnection(app)
+            ACTION_UNPIN -> ConnectionService.onUnpin()
             ACTION_STATUS_DISMISSED -> ConnectionService.onStatusDismissed()
         }
     }
@@ -92,6 +95,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
         internal const val ACTION_DISMISSED = "com.homycdev.baton.action.APPROVAL_DISMISSED"
         internal const val ACTION_PAUSE = "com.homycdev.baton.action.PAUSE_BACKGROUND"
         internal const val ACTION_STATUS_DISMISSED = "com.homycdev.baton.action.STATUS_DISMISSED"
+        internal const val ACTION_RESUME = "com.homycdev.baton.action.RESUME_BACKGROUND"
+        internal const val ACTION_UNPIN = "com.homycdev.baton.action.UNPIN_LIVE_UPDATE"
 
         internal const val KEY_REPLY = "baton.reply"
 
@@ -176,6 +181,22 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
+        internal fun resumePendingIntent(context: Context): PendingIntent =
+            PendingIntent.getBroadcast(
+                context,
+                "resume".hashCode(),
+                Intent(context, NotificationActionReceiver::class.java).setAction(ACTION_RESUME),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+        internal fun unpinPendingIntent(context: Context): PendingIntent =
+            PendingIntent.getBroadcast(
+                context,
+                "unpin".hashCode(),
+                Intent(context, NotificationActionReceiver::class.java).setAction(ACTION_UNPIN),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
         internal fun statusDismissedPendingIntent(context: Context): PendingIntent =
             PendingIntent.getBroadcast(
                 context,
@@ -244,6 +265,8 @@ internal object NotificationResponses {
             else BatonNotifications.approvalSending(context, key, req.title, sending),
         )
         val machine = req.machineName.ifBlank { "Your computer" }
+        // The Inbox's record of this answer says it came from a notification.
+        DecisionLog.markNotificationAnswer(key)
         val result = withTimeoutOrNull(RESPOND_TIMEOUT_MS) {
             SystemIntegration.withRepositoryActive {
                 val repo = container.repository
@@ -254,6 +277,7 @@ internal object NotificationResponses {
                 }
             }
         } ?: Result.failure(BatonException(ErrorCodes.TIMEOUT, "$machine didn't answer in time."))
+        if (result.isFailure) DecisionLog.unmarkNotificationAnswer(key)
 
         result.onSuccess {
             BatonNotifications.cancel(context, tag, BatonNotifications.ID_APPROVAL)

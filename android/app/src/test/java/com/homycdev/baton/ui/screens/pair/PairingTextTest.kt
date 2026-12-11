@@ -91,4 +91,32 @@ class PairingTextTest {
         assertEquals(PairProblemKind.Unknown, problem.kind)
         assertEquals("Pairing failed (HTTP 500). Try again.", problem.body)
     }
+
+    @Test
+    fun anOfflinePhoneIsNotTheComputersFault() {
+        val problem = describePairingError(ConnectException("refused"), "192.168.1.20", phoneOffline = true)
+        assertEquals(PairProblemKind.PhoneOffline, problem.kind)
+        assertEquals("This phone is offline", problem.title)
+        // A wrong code is still a wrong code.
+        assertEquals(PairProblemKind.WrongCode, describePairingError(BatonException("invalid_code", "nope"), phoneOffline = true).kind)
+    }
+
+    @Test
+    fun tipsAndCommandsUseTheBridgeCommands() {
+        val tips = describePairingError(ConnectException("refused"), "192.168.1.20").tips
+        assertTrue(tips.first().contains("baton start"))
+        assertTrue(tips.first().contains("baton status"))
+        assertEquals("baton pair", describePairingError(BatonException("expired", "x")).command)
+        assertEquals("baton pair", invalidLinkProblem().command)
+    }
+
+    @Test
+    fun pairingLinksListTheirAddresses() {
+        assertEquals(
+            listOf("192.168.1.20 · LAN", "100.101.2.3 · Tailscale", "studio.local · LAN", "example.com"),
+            linkAddresses(listOf("192.168.1.20", " 100.101.2.3", "studio.local", "example.com", " ")),
+        )
+        assertTrue(linkAddresses(emptyList()).isEmpty())
+        assertTrue(linkSourceNote(external = true).contains("another app"))
+    }
 }

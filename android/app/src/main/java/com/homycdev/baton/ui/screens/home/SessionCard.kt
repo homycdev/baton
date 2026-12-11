@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallSplit
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -94,7 +95,7 @@ import com.homycdev.baton.ui.theme.BatonCode
 import com.homycdev.baton.ui.theme.LocalBatonColors
 import kotlinx.coroutines.launch
 
-internal enum class SessionQuickAction { Open, Interrupt, TakeOver, CopyResume, Rename }
+internal enum class SessionQuickAction { Open, Compare, Interrupt, TakeOver, CopyResume, Rename }
 
 /** Where a session card is shown, which decides what its top line names. */
 internal enum class CardContext {
@@ -114,6 +115,7 @@ internal fun quickActionsFor(entry: SessionEntry): List<SessionQuickAction> {
     val caps = s.capabilities
     return buildList {
         add(SessionQuickAction.Open)
+        if (s.group != null) add(SessionQuickAction.Compare)
         if (entry.online && caps.interrupt && (s.status == SessionStatus.Running || s.status == SessionStatus.Waiting)) {
             add(SessionQuickAction.Interrupt)
         }
@@ -125,6 +127,7 @@ internal fun quickActionsFor(entry: SessionEntry): List<SessionQuickAction> {
 
 internal fun SessionQuickAction.label(): String = when (this) {
     SessionQuickAction.Open -> "Open session"
+    SessionQuickAction.Compare -> "Compare fan-out runs"
     SessionQuickAction.Interrupt -> "Interrupt"
     SessionQuickAction.TakeOver -> "Take over in Baton"
     SessionQuickAction.CopyResume -> "Copy resume command"
@@ -133,6 +136,7 @@ internal fun SessionQuickAction.label(): String = when (this) {
 
 private fun SessionQuickAction.icon(): ImageVector = when (this) {
     SessionQuickAction.Open -> Icons.AutoMirrored.Rounded.OpenInNew
+    SessionQuickAction.Compare -> Icons.AutoMirrored.Rounded.CallSplit
     SessionQuickAction.Interrupt -> Icons.Rounded.StopCircle
     SessionQuickAction.TakeOver -> Icons.Rounded.SwapHoriz
     SessionQuickAction.CopyResume -> Icons.Rounded.ContentCopy
@@ -267,6 +271,7 @@ internal fun SessionCard(
         }
         append(". ").append(badge.label)
         if (entry.viewOnly) append(", view only")
+        session.group?.let { g -> append(", fan-out run ").append(g.index + 1).append(" of ").append(g.size) }
         append(". Updated ").append(relativeTimeLong(session.updatedAt, now))
     }
 
@@ -404,6 +409,10 @@ internal fun SessionCard(
                         Spacer(Modifier.width(12.dp))
                         MetaBadge(Icons.Rounded.Visibility, "View only")
                     }
+                    session.group?.let { g ->
+                        Spacer(Modifier.width(12.dp))
+                        MetaBadge(Icons.AutoMirrored.Rounded.CallSplit, "Run ${g.index + 1} of ${g.size}")
+                    }
                     Spacer(Modifier.weight(1f))
                     Text(
                         text = relativeTime(session.updatedAt, now),
@@ -506,21 +515,24 @@ internal fun RenameSessionDialog(initial: String, onDismiss: () -> Unit, onConfi
 }
 
 /**
- * Runs the long-press quick actions of session cards and chat rows (interrupt, take over, copy the
- * resume command, rename) with snackbar feedback, and hosts the rename dialog. [sessions] is
- * where the rename dialog finds its session.
+ * Runs the long-press quick actions of session cards and chat rows (compare a fan-out's runs,
+ * interrupt, take over, copy the resume command, rename) with snackbar feedback, and hosts the
+ * rename dialog. [sessions] is where the rename dialog finds its session. Without [onOpenFanOut]
+ * "Compare" opens the session itself.
  */
 @Composable
 internal fun rememberSessionQuickActions(
     sessions: List<SessionEntry>,
     snackbar: SnackbarHostState,
     onOpenSession: (machineId: String, sessionId: String) -> Unit,
+    onOpenFanOut: ((groupId: String) -> Unit)? = null,
 ): (SessionEntry, SessionQuickAction) -> Unit {
     val repo = LocalAppContainer.current.repository
     val uiScope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
     var renameKey by rememberSaveable { mutableStateOf<String?>(null) }
     val open by rememberUpdatedState(onOpenSession)
+    val openFanOut by rememberUpdatedState(onOpenFanOut)
 
     renameKey?.let { key ->
         val target = sessions.firstOrNull { it.key == key }
@@ -550,6 +562,11 @@ internal fun rememberSessionQuickActions(
             val name = sessionDisplayTitle(s)
             when (action) {
                 SessionQuickAction.Open -> open(e.machineId, s.id)
+                SessionQuickAction.Compare -> {
+                    val group = s.group?.id
+                    val compare = openFanOut
+                    if (group != null && compare != null) compare(group) else open(e.machineId, s.id)
+                }
                 SessionQuickAction.Interrupt -> launchRequest(
                     uiScope = uiScope,
                     snackbar = snackbar,

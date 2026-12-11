@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
+import com.homycdev.baton.ui.screens.session.LocalRowResize
 import com.homycdev.baton.ui.screens.session.render.CodeLayout
 import com.homycdev.baton.ui.screens.session.render.CodeModel
 import com.homycdev.baton.ui.screens.session.render.CodePalette
@@ -110,6 +111,8 @@ fun CodeBlock(
 ) {
     val palette = rememberCodePalette()
     val haptics = LocalHaptics.current
+    // Inside the transcript: keep the row's header in place while the block grows or shrinks.
+    val resize = LocalRowResize.current
     var expanded by rememberSaveable { mutableStateOf(false) }
     var wrap by rememberSaveable { mutableStateOf(false) }
     val collapsible = maxLines != Int.MAX_VALUE
@@ -131,6 +134,7 @@ fun CodeBlock(
                 showWrapToggle = (model?.longestLine ?: 0) > 44,
                 wrap = wrap,
                 onWrapChange = {
+                    resize?.beforeResize(collapsing = !it)
                     wrap = it
                     haptics.play(HapticSignature.Tick)
                 },
@@ -158,6 +162,7 @@ fun CodeBlock(
                                 text = "Show ${model.hiddenBefore} earlier ${if (model.hiddenBefore == 1) "line" else "lines"}",
                                 expandUp = true,
                                 onClick = {
+                                    resize?.beforeResize(collapsing = false)
                                     expanded = true
                                     haptics.play(HapticSignature.Tick)
                                 },
@@ -181,6 +186,7 @@ fun CodeBlock(
                                 text = "Show all ${model.totalLines} lines",
                                 expandUp = false,
                                 onClick = {
+                                    resize?.beforeResize(collapsing = false)
                                     expanded = true
                                     haptics.play(HapticSignature.Tick)
                                 },
@@ -196,6 +202,7 @@ fun CodeBlock(
                             text = "Show less",
                             expandUp = true,
                             onClick = {
+                                resize?.beforeResize(collapsing = true)
                                 expanded = false
                                 haptics.play(HapticSignature.Tick)
                             },

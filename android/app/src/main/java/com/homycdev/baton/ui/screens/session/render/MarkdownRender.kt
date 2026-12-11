@@ -394,17 +394,22 @@ private fun MdTextBlock(
 
 @Composable
 private fun CaretBar(color: Color) {
-    val transition = rememberInfiniteTransition(label = "caret")
-    val alpha = transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.15f,
-        animationSpec = infiniteRepeatable(tween(durationMillis = 520), RepeatMode.Reverse),
-        label = "caretAlpha",
-    )
+    // A still caret when "Remove animations" is on (audit m16).
+    val alpha = if (com.homycdev.baton.ui.screens.session.LocalReducedMotion.current) {
+        null
+    } else {
+        val transition = rememberInfiniteTransition(label = "caret")
+        transition.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.15f,
+            animationSpec = infiniteRepeatable(tween(durationMillis = 520), RepeatMode.Reverse),
+            label = "caretAlpha",
+        )
+    }
     Box(
         Modifier
             .fillMaxSize()
-            .graphicsLayer { this.alpha = alpha.value }
+            .graphicsLayer { this.alpha = alpha?.value ?: 0.8f }
             .background(color, RoundedCornerShape(2.dp)),
     )
 }

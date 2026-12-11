@@ -1,5 +1,24 @@
 package com.homycdev.baton.ui.screens.onboarding
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.material.icons.rounded.DoNotDisturbOn
+import androidx.compose.material.icons.rounded.FlashlightOn
+import androidx.compose.material.icons.rounded.SpaceDashboard
+import androidx.compose.material.icons.rounded.Wifi
+import com.homycdev.baton.R
+import com.homycdev.baton.system.QuickSettingsTile
+import com.homycdev.baton.system.TileAddResult
+import com.homycdev.baton.system.tileAddMessage
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -112,11 +131,19 @@ private val Pages = listOf(
         "Each kind of event has its own haptic: a knock when an agent needs you, a chime when it's done, " +
             "an alarm when something breaks. You know what happened without looking.",
     ),
+    OnboardingPage(
+        "Check in from Quick Settings",
+        "Add the Baton tile to see whether an agent needs you without opening the app. A tap takes you straight there.",
+    ),
 )
 
+private const val TilePage = 3
+
 /**
- * First run: three hero pages (one inbox, approvals, haptics), then pair a computer or explore
- * the demo. Asks for notification permission (Android 13+) when the user moves on.
+ * First run: four hero pages (one inbox, approvals, haptics, the Quick Settings tile), then pair a
+ * computer or explore the demo. Asks for notification permission (Android 13+) when the user moves
+ * on; the last page offers Android's "Add tile" dialog (Android 13+). Heroes shrink to leave room
+ * for large text; the decorative ones keep their designed text size.
  */
 @Composable
 fun OnboardingScreen(
@@ -186,64 +213,71 @@ fun OnboardingScreen(
                 .fillMaxWidth(),
         ) { page ->
             val offset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue.coerceIn(0f, 1f)
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 28.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Box(
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val scale = heroScale(maxHeight.value, LocalDensity.current.fontScale)
+                Column(
                     Modifier
-                        .heightIn(min = 280.dp)
-                        .fillMaxWidth()
-                        .graphicsLayer {
-                            alpha = lerp(1f, 0.3f, offset)
-                            val scale = lerp(1f, 0.82f, offset)
-                            scaleX = scale
-                            scaleY = scale
-                        },
-                    contentAlignment = Alignment.Center,
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
                 ) {
-                    when (page) {
-                        0 -> ShapeCluster(extent = 240.dp)
-                        1 -> ApprovalHero(active = pagerState.currentPage == 1)
-                        else -> HapticsHero()
-                    }
-                }
-                Spacer(Modifier.height(28.dp))
-                Text(
-                    Pages[page].title,
-                    style = MaterialTheme.typography.headlineMedium,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.semantics { heading() },
-                )
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    Pages[page].body,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.widthIn(max = 460.dp),
-                )
-                if (page == 1 && notifications.needsRuntimeRequest) {
-                    Spacer(Modifier.height(16.dp))
-                    TextButton(
-                        onClick = {
-                            haptics.play(HapticSignature.Tick)
-                            askedNotifications = true
-                            notifications.request(openSettingsIfBlocked = true)
-                        },
-                        shapes = ButtonDefaults.shapes(),
-                        modifier = Modifier.heightIn(min = 48.dp),
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .graphicsLayer {
+                                alpha = lerp(1f, 0.3f, offset)
+                                val s = lerp(1f, 0.82f, offset)
+                                scaleX = s
+                                scaleY = s
+                            },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Allow notifications")
+                        when (page) {
+                            0 -> DecorativeHero(scale) { ShapeCluster(extent = 240.dp) }
+                            1 -> DecorativeHero(scale) { ApprovalHero(active = pagerState.currentPage == 1) }
+                            2 -> HapticsHero(shapeScale = scale)
+                            else -> DecorativeHero(scale) { TileHero(active = pagerState.currentPage == TilePage) }
+                        }
                     }
+                    Spacer(Modifier.height(28.dp))
+                    Text(
+                        Pages[page].title,
+                        style = MaterialTheme.typography.headlineMedium,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        Pages[page].body,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.widthIn(max = 460.dp),
+                    )
+                    if (page == 1 && notifications.needsRuntimeRequest) {
+                        Spacer(Modifier.height(16.dp))
+                        TextButton(
+                            onClick = {
+                                haptics.play(HapticSignature.Tick)
+                                askedNotifications = true
+                                notifications.request(openSettingsIfBlocked = true)
+                            },
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Allow notifications")
+                        }
+                    }
+                    if (page == TilePage) {
+                        Spacer(Modifier.height(16.dp))
+                        AddTileOffer()
+                    }
+                    Spacer(Modifier.height(16.dp))
                 }
-                Spacer(Modifier.height(16.dp))
             }
         }
 
@@ -415,9 +449,9 @@ private fun SwipeTrack(progress: Float, allowed: Boolean) {
 
 private data class HapticSample(val label: String, val icon: ImageVector, val signature: HapticSignature)
 
-/** Page 3: a morphing shape that pulses with sample haptics. */
+/** Page 3: a morphing shape that pulses with sample haptics. Only the shape shrinks; the chips stay full size. */
 @Composable
-private fun HapticsHero() {
+private fun HapticsHero(shapeScale: Float) {
     val cs = MaterialTheme.colorScheme
     val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
@@ -450,7 +484,7 @@ private fun HapticsHero() {
         )
     } else null
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.size(200.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.shrinkBy(shapeScale).size(200.dp), contentAlignment = Alignment.Center) {
             MorphingShape(
                 shapes = remember { listOf(MaterialShapes.SoftBurst, MaterialShapes.Puffy, MaterialShapes.Cookie7Sided, MaterialShapes.Flower) },
                 color = cs.tertiaryContainer,
@@ -496,5 +530,191 @@ private fun HapticsHero() {
             Spacer(Modifier.height(4.dp))
             Text("Tap to feel them", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
         }
+    }
+}
+
+/**
+ * A decorative hero (hidden from TalkBack): drawn at its designed text size whatever the font scale, then shrunk by
+ * [scale] so the page's real text has room.
+ */
+@Composable
+private fun DecorativeHero(scale: Float, content: @Composable () -> Unit) {
+    val density = LocalDensity.current
+    CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale = 1f)) {
+        Box(
+            Modifier
+                .shrinkBy(scale)
+                .heightIn(min = HeroDesignHeight.dp)
+                .clearAndSetSemantics { },
+            contentAlignment = Alignment.Center,
+        ) {
+            content()
+        }
+    }
+}
+
+/** Lays the content out at its own size, then draws and reports it [scale] times as large (centred). */
+private fun Modifier.shrinkBy(scale: Float): Modifier =
+    if (scale >= 1f) {
+        this
+    } else {
+        layout { measurable, constraints ->
+            val placeable = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
+            val width = (placeable.width * scale).roundToInt()
+            val height = (placeable.height * scale).roundToInt()
+            layout(width, height) {
+                placeable.placeWithLayer((width - placeable.width) / 2, (height - placeable.height) / 2) {
+                    scaleX = scale
+                    scaleY = scale
+                }
+            }
+        }
+    }
+
+private data class TileState(val subtitle: String, val active: Boolean)
+
+private val TileStates = listOf(
+    TileState("All quiet", active = false),
+    TileState("2 working", active = false),
+    TileState("1 needs you", active = true),
+)
+
+/** Page 4: a Quick Settings panel whose Baton tile cycles through "All quiet", "2 working" and "1 needs you". */
+@Composable
+private fun TileHero(active: Boolean) {
+    val cs = MaterialTheme.colorScheme
+    val reduced = rememberReducedMotion()
+    var index by remember { mutableIntStateOf(TileStates.lastIndex) }
+    LaunchedEffect(active, reduced) {
+        if (reduced || !active) {
+            index = TileStates.lastIndex
+            return@LaunchedEffect
+        }
+        index = 0
+        while (true) {
+            delay(1_400)
+            index = (index + 1) % TileStates.size
+        }
+    }
+    val state = TileStates[index]
+    Box(Modifier.size(width = 320.dp, height = 280.dp), contentAlignment = Alignment.Center) {
+        MorphingShape(
+            shapes = remember { listOf(MaterialShapes.Cookie12Sided, MaterialShapes.Clover8Leaf) },
+            color = cs.primaryContainer.copy(alpha = 0.45f),
+            stepMillis = 3200,
+            turnMillis = 34_000,
+            modifier = Modifier.size(250.dp),
+        )
+        Surface(shape = RoundedCornerShape(32.dp), color = cs.surfaceContainerHigh, shadowElevation = 6.dp, modifier = Modifier.width(296.dp)) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MockTile(
+                        label = "Baton",
+                        subtitle = state.subtitle,
+                        active = state.active,
+                        icon = { tint -> Icon(painterResource(R.drawable.ic_stat_baton), contentDescription = null, tint = tint, modifier = Modifier.size(20.dp)) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    MockTile(
+                        label = "Internet",
+                        subtitle = "Wi-Fi",
+                        active = false,
+                        icon = { tint -> Icon(Icons.Rounded.Wifi, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp)) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MockTile(
+                        label = "Flashlight",
+                        subtitle = null,
+                        active = false,
+                        icon = { tint -> Icon(Icons.Rounded.FlashlightOn, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp)) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    MockTile(
+                        label = "Do Not Disturb",
+                        subtitle = null,
+                        active = false,
+                        icon = { tint -> Icon(Icons.Rounded.DoNotDisturbOn, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp)) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MockTile(
+    label: String,
+    subtitle: String?,
+    active: Boolean,
+    icon: @Composable (tint: Color) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val motion = MaterialTheme.motionScheme
+    val container by animateColorAsState(if (active) cs.primary else cs.surfaceContainerHighest, motion.defaultEffectsSpec(), label = "tile")
+    val content by animateColorAsState(if (active) cs.onPrimary else cs.onSurface, motion.defaultEffectsSpec(), label = "tile content")
+    Row(
+        modifier
+            .heightIn(min = 60.dp)
+            .background(container, RoundedCornerShape(20.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        icon(content)
+        Spacer(Modifier.width(8.dp))
+        Column {
+            Text(label, style = MaterialTheme.typography.labelLarge, color = content, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (subtitle != null) {
+                Text(subtitle, style = MaterialTheme.typography.labelSmall, color = content.copy(alpha = 0.8f), maxLines = 1)
+            }
+        }
+    }
+}
+
+/** "Add the tile" on Android 13+ (the system dialog), else how to add it by hand; then what happened. */
+@Composable
+private fun AddTileOffer() {
+    val context = LocalContext.current
+    val haptics = LocalHaptics.current
+    val cs = MaterialTheme.colorScheme
+    var message by rememberSaveable { mutableStateOf<String?>(null) }
+    if (QuickSettingsTile.canRequest) {
+        TextButton(
+            onClick = {
+                haptics.play(HapticSignature.Tick)
+                QuickSettingsTile.request(context) { result ->
+                    message = tileAddMessage(result)
+                    if (result == TileAddResult.Added) haptics.play(HapticSignature.Approve)
+                }
+            },
+            shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Icon(Icons.Rounded.SpaceDashboard, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Add to Quick Settings")
+        }
+    } else {
+        Text(
+            "Open Quick Settings, tap the pencil, and drag Baton into your tiles.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = cs.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.widthIn(max = 420.dp),
+        )
+    }
+    message?.let { text ->
+        Text(
+            text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = cs.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .padding(top = 4.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite },
+        )
     }
 }

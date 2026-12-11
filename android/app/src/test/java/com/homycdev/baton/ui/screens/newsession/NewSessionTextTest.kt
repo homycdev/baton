@@ -85,16 +85,21 @@ class NewSessionTextTest {
     }
 
     @Test
-    fun memoryKeepsChoicesButNeverFullAuto() {
-        NewSessionMemory.remember("m1", Agent.Claude, "/Users/me/code/baton", "opus", "bypassPermissions", "high")
-        assertEquals("m1", NewSessionMemory.machineId)
-        assertEquals(Agent.Claude, NewSessionMemory.agent)
-        assertEquals("/Users/me/code/baton", NewSessionMemory.folders["m1"])
-        val options = NewSessionMemory.options("m1", Agent.Claude)
-        assertEquals("opus", options?.model)
-        assertNull(options?.mode)
-        assertEquals("high", options?.effort)
-        assertNull(NewSessionMemory.options("m1", Agent.Codex))
+    fun effortPhrasesAndNoneStartedMessage() {
+        assertEquals("High effort", effortPhrase("high"))
+        assertEquals("Extra high effort", effortPhrase("xhigh"))
+        val message = noneStartedMessage(
+            listOf(
+                RunFailure(Agent.Claude, "Studio", "baton isn't a git repository"),
+                RunFailure(Agent.Codex, "Air", null),
+            ),
+        )
+        assertEquals(
+            "None of the runs started.\n" +
+                "Run 1, Claude on Studio: baton isn't a git repository\n" +
+                "Run 2, Codex on Air: didn't start",
+            message,
+        )
     }
 
     @Test

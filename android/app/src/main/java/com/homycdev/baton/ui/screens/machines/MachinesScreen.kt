@@ -65,6 +65,7 @@ import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
 import com.homycdev.baton.ui.screens.computer.needsYou
 import com.homycdev.baton.ui.screens.computer.rememberComputerRenamer
+import com.homycdev.baton.ui.screens.offline.rememberPhoneOnline
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -96,6 +97,7 @@ fun MachinesScreen(
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     val renamer = rememberComputerRenamer(snackbar)
+    val phoneOnline = rememberPhoneOnline()
     val sorted = remember(machines) {
         machines.sortedWith(
             compareBy<MachineState>(
@@ -134,7 +136,8 @@ fun MachinesScreen(
         topBar = {
             LargeFlexibleTopAppBar(
                 title = { Text("Computers") },
-                subtitle = { Text(linkCountsSummary(machines.map { it.link })) },
+                // When this phone has no network, say so: the computers aren't the problem.
+                subtitle = { Text(computersSubtitle(machines.map { it.link }, phoneOnline)) },
                 actions = {
                     if (machines.isNotEmpty()) {
                         FilledTonalButton(

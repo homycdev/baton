@@ -38,15 +38,17 @@ class StatusSummaryTest {
     }
 
     @Test
-    fun singleApprovalAsksToAllow() {
+    fun aSingleRequestIsAQuietStatusNotALiveUpdate() {
         val waiting = session("s1", SessionStatus.Waiting)
         val approvals = listOf(approval(studio, waiting, ApprovalKind.Command))
         val p = present(listOf(studio), listOf(entry(studio, waiting)), approvals)
-        assertEquals("Allow?", p.chip)
+        assertNull("approvals never get a status-bar chip", p.chip)
+        assertFalse("approvals are never promoted", p.active)
+        assertFalse(StatusSummary.shouldPromote(p, liveUpdates = true, unpinned = null))
         assertEquals("Claude needs you", p.title)
         assertEquals("An agent needs you", p.publicTitle)
+        assertEquals("baton · npm test", p.text)
         assertEquals(SessionRef("m1", "s1"), p.focus)
-        assertTrue(p.active)
         val tile = tile(listOf(studio), listOf(entry(studio, waiting)), approvals)
         assertTrue(tile.active)
         assertEquals("1 needs you", tile.subtitle)
@@ -55,16 +57,17 @@ class StatusSummaryTest {
     }
 
     @Test
-    fun questionsAskForAReplyAndPlansForAReview() {
+    fun questionsAndPlansAreNeverPromotedEither() {
         val waiting = session("s1", SessionStatus.Waiting)
-        val question = present(listOf(studio), listOf(entry(studio, waiting)), listOf(approval(studio, waiting, ApprovalKind.Question)))
-        assertEquals("Reply", question.chip)
-        val plan = present(listOf(studio), listOf(entry(studio, waiting)), listOf(approval(studio, waiting, ApprovalKind.Plan)))
-        assertEquals("Review", plan.chip)
+        for (kind in listOf(ApprovalKind.Question, ApprovalKind.Plan, ApprovalKind.Permissions)) {
+            val p = present(listOf(studio), listOf(entry(studio, waiting)), listOf(approval(studio, waiting, kind)))
+            assertNull(p.chip)
+            assertFalse(p.active)
+        }
     }
 
     @Test
-    fun severalRequestsCountDistinctSessions() {
+    fun severalRequestsAreCountedOneByOneEverywhere() {
         val a = session("s1", SessionStatus.Waiting)
         val b = session("s2", SessionStatus.Waiting, agent = Agent.Codex)
         val approvals = listOf(
@@ -73,13 +76,18 @@ class StatusSummaryTest {
             approval(devbox, b, id = "a3", createdAt = 3),
         )
         val sessions = listOf(entry(studio, a), entry(devbox, b))
-        val p = present(listOf(studio, devbox), sessions, approvals)
-        assertEquals("2 wait", p.chip)
-        assertEquals(2, p.needsYou)
-        assertEquals("2 agents need you", p.title)
+        val snapshot = StatusSummary.snapshot(listOf(studio, devbox), sessions, approvals)
+        val p = StatusSummary.presentation(snapshot)
+        assertNull(p.chip)
+        assertEquals(3, p.needsYou)
+        assertEquals("3 requests need you", p.title)
+        // The approvals group summary uses the same words and the same number.
+        assertEquals(p.title, StatusSummary.needsTitle(snapshot))
+        assertEquals("3 requests need you", p.publicTitle)
+        assertEquals("Claude · baton: npm test", p.text)
         assertNull(p.focus)
         val tile = tile(listOf(studio, devbox), sessions, approvals)
-        assertEquals("2 need you", tile.subtitle)
+        assertEquals("3 need you", tile.subtitle)
         assertEquals(TileTarget.Inbox, tile.target)
         assertNull(tile.session)
     }
@@ -95,6 +103,7 @@ class StatusSummaryTest {
         assertEquals(350, p.progress!!.position)
         assertNull(p.chronometerBase)
         assertEquals(SessionRef("m1", "s1"), p.focus)
+        assertTrue(p.active)
     }
 
     @Test
@@ -108,17 +117,47 @@ class StatusSummaryTest {
     }
 
     @Test
-    fun workingAndWaitingTogether() {
+    fun aLiveUpdateIsAboutTheRunningWorkEvenWhenSomethingWaits() {
         val r1 = session("s1", SessionStatus.Running, updatedAt = 2)
         val r2 = session("s2", SessionStatus.Running, agent = Agent.Codex, updatedAt = 1)
         val w = session("s3", SessionStatus.Waiting)
         val sessions = listOf(entry(studio, r1), entry(devbox, r2), entry(studio, w))
         val p = present(listOf(studio, devbox), sessions, listOf(approval(studio, w)))
-        assertEquals("2 agents working · 1 needs you", p.title)
-        assertEquals("2 agents working · 1 needs you", p.publicTitle)
-        assertEquals("Allow?", p.chip)
+        assertEquals("2 agents working", p.title)
+        assertEquals("2 agents working", p.publicTitle)
+        assertEquals("2 busy", p.chip)
         assertEquals(2, p.working)
+        assertEquals(1, p.needsYou)
+        assertTrue(p.active)
         assertNull(p.progress)
+        assertNull("two running sessions: a tap opens Home", p.focus)
+        assertEquals(setOf(SessionRef("m1", "s1"), SessionRef("m2", "s2")), p.running)
+        // The tile still points at what needs the user.
+        val tile = tile(listOf(studio, devbox), sessions, listOf(approval(studio, w)))
+        assertEquals("1 needs you", tile.subtitle)
+        assertEquals(SessionRef("m1", "s3"), tile.session)
+    }
+
+    @Test
+    fun aRunningPlanKeepsItsProgressWhileAnotherSessionWaits() {
+        val running = session("s1", SessionStatus.Running, progress = SessionProgress(1, 4, "Write tests"))
+        val waiting = session("s2", SessionStatus.Waiting)
+        val p = present(listOf(studio), listOf(entry(studio, running), entry(studio, waiting)), listOf(approval(studio, waiting)))
+        assertEquals("1/4", p.chip)
+        assertEquals(ProgressInfo(1, 4, "Write tests", waiting = false), p.progress)
+        assertEquals(SessionRef("m1", "s1"), p.focus)
+    }
+
+    @Test
+    fun unpinningKeepsTheseSessionsOutOfTheStatusBarUntilAnotherStarts() {
+        val r1 = session("s1", SessionStatus.Running)
+        val p = present(listOf(studio), listOf(entry(studio, r1)))
+        assertTrue(StatusSummary.shouldPromote(p, liveUpdates = true, unpinned = null))
+        assertFalse(StatusSummary.shouldPromote(p, liveUpdates = false, unpinned = null))
+        assertFalse(StatusSummary.shouldPromote(p, liveUpdates = true, unpinned = p.running))
+        val r2 = session("s2", SessionStatus.Running)
+        val more = present(listOf(studio), listOf(entry(studio, r1), entry(studio, r2)))
+        assertTrue(StatusSummary.shouldPromote(more, liveUpdates = true, unpinned = p.running))
     }
 
     @Test
@@ -134,10 +173,22 @@ class StatusSummaryTest {
     fun waitingWithoutAPhoneAnswerableRequestNeedsInput() {
         val w = session("s1", SessionStatus.Waiting, waitingFor = "permission prompt in Terminal")
         val p = present(listOf(studio), listOf(entry(studio, w)))
-        assertEquals("Input", p.chip)
+        assertNull(p.chip)
+        assertFalse(p.active)
         assertEquals(1, p.needsYou)
+        assertEquals("Claude needs you", p.title)
         assertEquals("baton · waiting for permission prompt in Terminal", p.text)
         assertEquals(SessionRef("m1", "s1"), p.focus)
+    }
+
+    @Test
+    fun requestsAndTerminalWaitsAddUp() {
+        val w = session("s1", SessionStatus.Waiting, waitingFor = "permission prompt")
+        val a = session("s2", SessionStatus.Waiting)
+        val snapshot = StatusSummary.snapshot(listOf(studio), listOf(entry(studio, w), entry(studio, a)), listOf(approval(studio, a)))
+        assertEquals(2, snapshot.needsYou)
+        assertEquals("2 requests need you", StatusSummary.needsTitle(snapshot))
+        assertEquals("2 need you", StatusSummary.tile(snapshot).subtitle)
     }
 
     @Test
@@ -147,8 +198,9 @@ class StatusSummaryTest {
                 val sessions = (0 until waiting).map { entry(studio, session("w$it", SessionStatus.Waiting)) } +
                     (0 until running).map { entry(devbox, session("r$it", SessionStatus.Running, progress = SessionProgress(1234, 99999))) }
                 val approvals = (0 until waiting).map { approval(studio, sessions[it].session, id = "a$it") }
-                val chip = present(listOf(studio, devbox), sessions, approvals).chip
-                assertTrue("chip '$chip' for $waiting waiting / $running running", (chip?.length ?: 0) <= 6)
+                val p = present(listOf(studio, devbox), sessions, approvals)
+                assertTrue("chip '${p.chip}' for $waiting waiting / $running running", (p.chip?.length ?: 0) <= 6)
+                if (running == 0) assertNull("no chip without running work", p.chip)
             }
         }
         val crowd = (1..12).map { entry(devbox, session("r$it", SessionStatus.Running)) }

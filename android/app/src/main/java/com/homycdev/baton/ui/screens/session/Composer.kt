@@ -23,7 +23,6 @@ import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,54 +33,40 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
-import androidx.compose.material.icons.rounded.EditNote
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LinkOff
-import androidx.compose.material.icons.rounded.Map
-import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.SuggestionChipDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.toPath
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
@@ -92,10 +77,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
@@ -103,13 +87,13 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -120,10 +104,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
-import com.homycdev.baton.data.protocol.Agent
 import com.homycdev.baton.data.protocol.AgentInfo
 import com.homycdev.baton.data.protocol.Control
-import com.homycdev.baton.data.protocol.ModelOption
 import com.homycdev.baton.data.protocol.Origin
 import com.homycdev.baton.data.protocol.SessionStatus
 import com.homycdev.baton.data.repo.LinkState
@@ -132,29 +114,20 @@ import com.homycdev.baton.data.repo.SessionEntry
 import com.homycdev.baton.haptics.HapticSignature
 import com.homycdev.baton.haptics.LocalHaptics
 import com.homycdev.baton.ui.components.relativeTimeLong
+import com.homycdev.baton.ui.screens.offline.rememberPhoneOnline
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /* The composer (DESIGN §7) and the bars that replace it when the session can't take messages. */
 
-private data class QuickReply(val label: String, val message: String)
-
-private val idleReplies = listOf(
-    QuickReply("Continue", "Continue"),
-    QuickReply("Run the tests", "Run the tests"),
-    QuickReply("Commit this", "Commit this"),
-    QuickReply("Explain", "Explain the changes you just made"),
-)
-
-private val failedReplies = listOf(
-    QuickReply("Try again", "Try again"),
-    QuickReply("What went wrong?", "What went wrong?"),
-)
-
 /**
- * Pill composer on a floating toolbar: text field (up to 6 lines, IME send), mode chip, model
- * menu, mic, and a Send button that morphs into Stop while the agent works. While running,
- * sending steers the current turn. [nudge] = observed session that accepts notes from Baton.
+ * Pill composer: a multi-line field (Enter makes a new line; the button sends), the settings row
+ * (mode · effort · Ultracode · model), mic, and Send. While the agent works the button morphs into
+ * Stop; with a draft typed, Stop stays next to Send (audit M1) and Send queues (Claude) or steers
+ * (Codex) the message. [nudge] = observed session that accepts notes from Baton.
+ *
+ * [lastAssistantText] picks contextual quick replies; [onFocusChange] tells the approval dock
+ * whether the keyboard belongs to this field.
  */
 @Composable
 internal fun SessionComposer(
@@ -164,33 +137,40 @@ internal fun SessionComposer(
     draftState: MutableState<TextFieldValue>,
     actions: SessionActions,
     modifier: Modifier = Modifier,
+    lastAssistantText: String? = null,
+    onFocusChange: (Boolean) -> Unit = {},
+    onTakeOver: (() -> Unit)? = null,
 ) {
     val session = entry.session
     val caps = session.capabilities
     val haptics = LocalHaptics.current
     val scheme = MaterialTheme.colorScheme
-    val agentName = session.agent.displayName
+    val agent = session.agent
     var draft by draftState
     var showModes by remember { mutableStateOf(false) }
+    var showEffort by remember { mutableStateOf(false) }
     var showModels by remember { mutableStateOf(false) }
 
     val running = session.status == SessionStatus.Running
     val hasText = draft.text.isNotBlank()
     val canInterrupt = caps.interrupt && running
-    val showStop = canInterrupt && !hasText
-    val modeChoices = remember(session.agent, agentInfo) { modeChoices(session.agent, agentInfo) }
+    val emptyStop = canInterrupt && !hasText
+    val modeChoices = remember(agent, agentInfo) { modeChoices(agent, agentInfo) }
     val models = agentInfo?.models.orEmpty()
+    val efforts = agentInfo?.efforts.orEmpty()
     val canSetMode = caps.setMode && !nudge
     val canSetModel = caps.setModel && !nudge && models.isNotEmpty()
+    val canSetEffort = caps.setEffort && !nudge && efforts.isNotEmpty()
+    val canUltracode = caps.ultracode && !nudge
+    val ultracodeOn = session.ultracode == true
+    val bigFont = LocalDensity.current.fontScale >= 1.5f
 
     fun submit(text: String) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() || actions.sending) return
+        if (trimmed.isEmpty()) return
         haptics.play(HapticSignature.Press)
         draft = TextFieldValue("")
-        actions.send(trimmed) { failed ->
-            if (draft.text.isEmpty()) draft = TextFieldValue(failed, TextRange(failed.length))
-        }
+        actions.send(trimmed, nudge = nudge)
     }
 
     // Voice input through the system recognizer (hidden when the device has none).
@@ -206,35 +186,13 @@ internal fun SessionComposer(
     }
 
     Column(modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 8.dp)) {
-        if (nudge) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = scheme.surfaceContainerHigh,
-                contentColor = scheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 6.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                        .semantics(mergeDescendants = true) { },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Rounded.Info, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Running in ${originLabel(session.origin)} on ${entry.machineName} \u00B7 nudges arrive as a note from Baton",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-            }
-        }
-        val replies = when (session.status) {
-            SessionStatus.Idle -> idleReplies
-            SessionStatus.Error -> failedReplies
-            else -> emptyList()
-        }
+        if (nudge) NudgeBanner(entry, onTakeOver = onTakeOver?.takeIf { caps.takeover }, takingOver = actions.takingOver)
+
+        // Quick replies go into the field; a second tap on the same chip sends it (audit m8).
+        val replies = remember(session.status, lastAssistantText) { SessionText.quickReplies(session.status, lastAssistantText) }
+        val picked = replies.firstOrNull { it.message == draft.text }
         AnimatedVisibility(
-            visible = !nudge && caps.send && !hasText && replies.isNotEmpty(),
+            visible = !nudge && caps.send && replies.isNotEmpty() && (!hasText || picked != null),
             enter = expandVertically(MaterialTheme.motionScheme.defaultSpatialSpec()) + fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()),
             exit = shrinkVertically(MaterialTheme.motionScheme.defaultSpatialSpec()) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
         ) {
@@ -244,43 +202,66 @@ internal fun SessionComposer(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(replies, key = { it.label }) { reply ->
+                    val isPicked = reply == picked
                     SuggestionChip(
-                        onClick = { submit(reply.message) },
-                        label = { Text(reply.label) },
+                        onClick = {
+                            haptics.play(HapticSignature.Tick)
+                            if (isPicked) submit(reply.message) else draft = TextFieldValue(reply.message, TextRange(reply.message.length))
+                        },
+                        label = {
+                            Text(if (isPicked) "${reply.label} · tap to send" else reply.label)
+                        },
+                        icon = if (isPicked) {
+                            { Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                        } else {
+                            null
+                        },
                         shape = RoundedCornerShape(10.dp),
-                        colors = SuggestionChipDefaults.suggestionChipColors(containerColor = scheme.surfaceContainerLow),
-                        modifier = Modifier.animateItem(),
+                        colors = if (isPicked) {
+                            SuggestionChipDefaults.suggestionChipColors(
+                                containerColor = scheme.primaryContainer,
+                                labelColor = scheme.onPrimaryContainer,
+                                iconContentColor = scheme.onPrimaryContainer,
+                            )
+                        } else {
+                            SuggestionChipDefaults.suggestionChipColors(containerColor = scheme.surfaceContainerLow)
+                        },
+                        modifier = Modifier
+                            .animateItem()
+                            .semantics {
+                                selected = isPicked
+                                if (isPicked) contentDescription = "${reply.label}, in the message field. Tap again to send"
+                            },
                     )
                 }
             }
         }
+
+        val borderWidth by animateFloatAsState(if (ultracodeOn) 1.5f else 1f, MaterialTheme.motionScheme.defaultEffectsSpec(), label = "composerBorder")
         Surface(
             shape = RoundedCornerShape(28.dp),
             color = scheme.surfaceContainerHigh,
             shadowElevation = 3.dp,
-            border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.5f)),
+            border = if (ultracodeOn) BorderStroke(borderWidth.dp, ultracodeBrush()) else BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.5f)),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)) {
-                val placeholder = when {
-                    nudge -> "Nudge (arrives as a note from Baton)…"
-                    running -> "Steer $agentName…"
-                    else -> "Message $agentName…"
-                }
+                val placeholder = SessionText.placeholder(agent, nudge, running)
                 val textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface)
                 BasicTextField(
                     value = draft,
                     onValueChange = { draft = it },
                     textStyle = textStyle,
                     cursorBrush = SolidColor(scheme.primary),
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { submit(draft.text) }),
+                    // Enter makes a new line; only the button sends (audit m7).
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Default),
                     minLines = 1,
                     maxLines = 6,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 44.dp)
                         .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp)
+                        .onFocusChanged { onFocusChange(it.isFocused) }
                         .semantics { if (draft.text.isEmpty()) contentDescription = placeholder },
                     decorationBox = { inner ->
                         Box(contentAlignment = Alignment.CenterStart) {
@@ -298,47 +279,61 @@ internal fun SessionComposer(
                     },
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    // Left group takes the free space; the mode chip shrinks first (large fonts).
-                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    // Settings scroll sideways rather than squeeze at large font sizes.
+                    ChipRow(Modifier.weight(1f)) {
                         if (canSetMode) {
-                            val current = modeChoices.firstOrNull { it.id == session.mode }
                             ModeChip(
-                                label = modeLabel(session.agent, session.mode, modeChoices),
-                                choice = current,
+                                label = modeLabel(agent, session.mode, modeChoices),
+                                choice = modeChoices.firstOrNull { it.id == session.mode },
                                 onClick = {
                                     haptics.play(HapticSignature.Tick)
                                     showModes = true
                                 },
-                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
+                        if (canSetEffort) {
+                            EffortChip(
+                                efforts = efforts,
+                                current = session.effort ?: agentInfo?.defaultEffort,
+                                onClick = {
+                                    haptics.play(HapticSignature.Tick)
+                                    showEffort = true
+                                },
+                            )
+                        }
+                        if (canUltracode) {
+                            UltracodeChip(
+                                on = ultracodeOn,
+                                busy = actions.ultracodeBusy,
+                                onToggle = { on ->
+                                    haptics.play(HapticSignature.Tick)
+                                    actions.setUltracode(on)
+                                },
                             )
                         }
                         if (canSetModel) {
-                            Box {
-                                IconButton(onClick = {
+                            ModelChip(
+                                models = models,
+                                current = session.model,
+                                expanded = showModels,
+                                onOpen = {
                                     haptics.play(HapticSignature.Tick)
                                     showModels = true
-                                }) {
-                                    Icon(Icons.Rounded.Tune, contentDescription = "Model", tint = scheme.onSurfaceVariant)
-                                }
-                                ModelMenu(
-                                    expanded = showModels,
-                                    models = models,
-                                    current = session.model,
-                                    onDismiss = { showModels = false },
-                                    onPick = { model ->
-                                        showModels = false
-                                        if (model.id != session.model) actions.setModel(model)
-                                    },
-                                )
-                            }
+                                },
+                                onDismiss = { showModels = false },
+                                onPick = { model ->
+                                    showModels = false
+                                    if (model.id != session.model) actions.setModel(model)
+                                },
+                            )
                         }
                     }
-                    if (speechAvailable) {
+                    if (speechAvailable && !(running && hasText)) {
                         IconButton(onClick = {
                             haptics.play(HapticSignature.Tick)
                             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                .putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk to $agentName")
+                                .putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk to ${agent.displayName}")
                             try {
                                 speechLauncher.launch(intent)
                             } catch (e: ActivityNotFoundException) {
@@ -348,28 +343,42 @@ internal fun SessionComposer(
                             Icon(Icons.Rounded.Mic, contentDescription = "Dictate", tint = scheme.onSurfaceVariant)
                         }
                     }
+                    // Stop stays one tap away while a draft is typed (audit M1).
                     AnimatedVisibility(
-                        visible = running && hasText && !nudge,
+                        visible = canInterrupt && hasText,
+                        enter = fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()) + expandHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
+                        exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()) + shrinkHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
+                    ) {
+                        FilledTonalIconButton(
+                            onClick = actions::interrupt,
+                            enabled = !actions.stopping,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = scheme.inverseSurface.copy(alpha = 0.12f),
+                                contentColor = scheme.onSurface,
+                            ),
+                        ) {
+                            Icon(Icons.Rounded.Stop, contentDescription = "Stop ${agent.displayName}")
+                        }
+                    }
+                    AnimatedVisibility(
+                        visible = running && hasText && !nudge && !bigFont,
                         enter = fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()) + expandHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
                         exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()) + shrinkHorizontally(MaterialTheme.motionScheme.fastSpatialSpec()),
                     ) {
                         Text(
-                            text = "Steer",
+                            text = SessionText.busyVerb(agent),
                             style = MaterialTheme.typography.labelLarge,
                             color = scheme.primary,
-                            modifier = Modifier.padding(end = 8.dp),
+                            modifier = Modifier.padding(start = 4.dp, end = 6.dp),
                         )
                     }
                     SendStopButton(
-                        stop = showStop,
-                        enabled = if (showStop) true else hasText && !actions.sending,
-                        sendLabel = when {
-                            nudge -> "Send nudge"
-                            running -> "Steer"
-                            else -> "Send"
-                        },
+                        stop = emptyStop,
+                        enabled = if (emptyStop) !actions.stopping else hasText,
+                        sendLabel = SessionText.sendLabel(agent, nudge, running),
+                        stopLabel = "Stop ${agent.displayName}",
                         onClick = {
-                            if (showStop) actions.interrupt() else submit(draft.text)
+                            if (emptyStop) actions.interrupt() else submit(draft.text)
                         },
                     )
                 }
@@ -379,15 +388,78 @@ internal fun SessionComposer(
 
     if (showModes) {
         ModeSheet(
-            agent = session.agent,
+            agent = agent,
             choices = modeChoices,
             currentId = session.mode,
+            canSetMode = canSetMode,
+            ultracode = if (canUltracode) ultracodeOn else null,
+            onUltracode = { on ->
+                haptics.play(HapticSignature.Tick)
+                actions.setUltracode(on)
+            },
             onDismiss = { showModes = false },
             onPick = { choice ->
                 showModes = false
-                if (choice.id != session.mode) actions.setMode(choice, agentName)
+                if (choice.id != session.mode) actions.setMode(choice, agent.displayName)
             },
         )
+    }
+    if (showEffort) {
+        EffortSheet(
+            agent = agent,
+            efforts = efforts,
+            current = session.effort,
+            defaultEffort = agentInfo?.defaultEffort,
+            onDismiss = { showEffort = false },
+            onPick = { effort ->
+                showEffort = false
+                if (effort != session.effort) actions.setEffort(effort)
+            },
+        )
+    }
+}
+
+/** Observed session that takes nudges: where it runs, its real status, and Take over (audit m11). */
+@Composable
+private fun NudgeBanner(entry: SessionEntry, onTakeOver: (() -> Unit)?, takingOver: Boolean) {
+    val scheme = MaterialTheme.colorScheme
+    val session = entry.session
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = scheme.surfaceContainerHigh,
+        contentColor = scheme.onSurfaceVariant,
+        modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 6.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = if (session.origin == Origin.Cli) Icons.Rounded.Terminal else Icons.Rounded.Campaign,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(
+                Modifier
+                    .weight(1f)
+                    .padding(vertical = 6.dp)
+                    .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            ) {
+                Text(
+                    text = SessionText.observedTitle(session.origin, session.agent, entry.machineName),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = scheme.onSurface,
+                )
+                Text(
+                    text = SessionText.observedStatus(session.agent, session.status, session.origin) + ". Messages arrive as a note from Baton.",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+            if (onTakeOver != null) {
+                TextButton(onClick = onTakeOver, enabled = !takingOver) { BusyLabel(takingOver, "Take over") }
+            }
+        }
     }
 }
 
@@ -413,160 +485,9 @@ private fun isSpeechRecognizerAvailable(context: Context): Boolean {
     return matches.isNotEmpty()
 }
 
-private fun modeIcon(choice: ModeChoice?): ImageVector = when {
-    choice == null -> Icons.Rounded.Tune
-    choice.fullAuto -> Icons.Rounded.Bolt
-    choice.id == "plan" -> Icons.Rounded.Map
-    choice.id == "acceptEdits" || choice.id == "on-request" || choice.id == "on-failure" -> Icons.Rounded.EditNote
-    choice.id == "default" || choice.id == "untrusted" -> Icons.Rounded.Shield
-    else -> Icons.Rounded.Tune
-}
-
-@Composable
-private fun modeColors(choice: ModeChoice?): Pair<Color, Color> {
-    val scheme = MaterialTheme.colorScheme
-    return when {
-        choice == null -> scheme.secondaryContainer to scheme.onSecondaryContainer
-        choice.fullAuto -> scheme.errorContainer to scheme.onErrorContainer
-        choice.id == "plan" -> scheme.tertiaryContainer to scheme.onTertiaryContainer
-        choice.id == "acceptEdits" || choice.id == "on-request" || choice.id == "on-failure" -> scheme.primaryContainer to scheme.onPrimaryContainer
-        else -> scheme.secondaryContainer to scheme.onSecondaryContainer
-    }
-}
-
-@Composable
-private fun ModeChip(label: String, choice: ModeChoice?, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    val (container, content) = modeColors(choice)
-    val animatedContainer by animateColorAsState(container, MaterialTheme.motionScheme.defaultEffectsSpec(), label = "modeChip")
-    val animatedContent by animateColorAsState(content, MaterialTheme.motionScheme.defaultEffectsSpec(), label = "modeChipContent")
-    Row(
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .padding(horizontal = 4.dp)
-            .clip(CircleShape)
-            .background(animatedContainer)
-            .clickable(role = Role.Button, onClickLabel = "Change mode", onClick = onClick)
-            .semantics(mergeDescendants = true) { contentDescription = "Mode: $label" }
-            .heightIn(min = 34.dp)
-            .padding(start = 10.dp, end = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(modeIcon(choice), contentDescription = null, tint = animatedContent, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge,
-            color = animatedContent,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        Icon(Icons.Rounded.ExpandMore, contentDescription = null, tint = animatedContent, modifier = Modifier.size(18.dp))
-    }
-}
-
-@Composable
-private fun ModelMenu(
-    expanded: Boolean,
-    models: List<ModelOption>,
-    current: String?,
-    onDismiss: () -> Unit,
-    onPick: (ModelOption) -> Unit,
-) {
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss, shape = RoundedCornerShape(16.dp)) {
-        Text(
-            text = "Model",
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { heading() },
-        )
-        models.forEach { model ->
-            val selected = model.id == current || (current.isNullOrBlank() && model.isDefault == true)
-            DropdownMenuItem(
-                text = {
-                    Column {
-                        Text(model.label.ifBlank { model.id }, style = MaterialTheme.typography.bodyLarge)
-                        val description = model.description
-                        if (!description.isNullOrBlank()) {
-                            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
-                        }
-                    }
-                },
-                leadingIcon = { Icon(Icons.Rounded.Memory, contentDescription = null) },
-                trailingIcon = if (selected) {
-                    { Icon(Icons.Rounded.Check, contentDescription = "Current", tint = MaterialTheme.colorScheme.primary) }
-                } else {
-                    null
-                },
-                onClick = { onPick(model) },
-                modifier = Modifier.semantics { this.selected = selected },
-            )
-        }
-    }
-}
-
-@Composable
-private fun ModeSheet(
-    agent: Agent,
-    choices: List<ModeChoice>,
-    currentId: String?,
-    onDismiss: () -> Unit,
-    onPick: (ModeChoice) -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 16.dp)) {
-            Text(
-                text = "How should ${agent.displayName} work?",
-                style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 4.dp).semantics { heading() },
-            )
-            Text(
-                text = "Applies to this session from the next step.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = scheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 12.dp),
-            )
-            choices.forEach { choice ->
-                val selected = choice.id == currentId || (currentId.isNullOrBlank() && choice == choices.first())
-                val (container, content) = modeColors(choice)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(role = Role.RadioButton, onClick = { onPick(choice) })
-                        .semantics { this.selected = selected }
-                        .heightIn(min = 64.dp)
-                        .padding(horizontal = 24.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.size(40.dp).background(container, CircleShape), contentAlignment = Alignment.Center) {
-                        Icon(modeIcon(choice), contentDescription = null, tint = content, modifier = Modifier.size(20.dp))
-                    }
-                    Spacer(Modifier.width(16.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(choice.label, style = MaterialTheme.typography.titleMedium, fontWeight = if (selected) FontWeight.SemiBold else null)
-                        val description = choice.description
-                        if (!description.isNullOrBlank()) {
-                            Text(description, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
-                        }
-                        if (choice.fullAuto) {
-                            Text("Asks for your fingerprint or PIN first", style = MaterialTheme.typography.labelMedium, color = scheme.error)
-                        }
-                    }
-                    if (selected) {
-                        Spacer(Modifier.width(12.dp))
-                        Icon(Icons.Rounded.Check, contentDescription = "Current mode", tint = scheme.primary)
-                    }
-                }
-            }
-        }
-    }
-}
-
 /** Send ↔ Stop: Circle ↔ MaterialShapes.Square morph with an icon crossfade (DESIGN §5). */
 @Composable
-private fun SendStopButton(stop: Boolean, enabled: Boolean, sendLabel: String, onClick: () -> Unit) {
+private fun SendStopButton(stop: Boolean, enabled: Boolean, sendLabel: String, stopLabel: String, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
     val morph = remember { Morph(MaterialShapes.Circle, MaterialShapes.Square) }
@@ -599,7 +520,7 @@ private fun SendStopButton(stop: Boolean, enabled: Boolean, sendLabel: String, o
             }
             .drawBehind { drawRect(container.value) }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = if (stop) "Stop" else sendLabel },
+            .semantics { contentDescription = if (stop) stopLabel else sendLabel },
         contentAlignment = Alignment.Center,
     ) {
         AnimatedContent(
@@ -679,7 +600,7 @@ private fun InfoBar(
 @Composable
 private fun BusyLabel(busy: Boolean, label: String) {
     if (busy) {
-        LoadingIndicator(modifier = Modifier.size(20.dp), color = LocalContentColor.current)
+        BusyGlyph(modifier = Modifier.size(20.dp), color = LocalContentColor.current)
         Spacer(Modifier.width(8.dp))
     }
     Text(label)
@@ -695,15 +616,27 @@ internal fun OfflineComposerBar(
 ) {
     val link = machine?.link ?: LinkState.Offline
     val lastSeen = machine?.lastSeen?.takeIf { it > 0 }?.let { relativeTimeLong(it) }
-    when (link) {
-        LinkState.Connecting -> InfoBar(
+    val phoneOnline = rememberPhoneOnline()
+    when {
+        // The phone has no network at all: say so instead of blaming the computer (audit m12).
+        !phoneOnline && link != LinkState.Unauthorized -> InfoBar(
+            icon = Icons.Rounded.CloudOff,
+            title = "This phone is offline",
+            body = buildString {
+                append("Showing the last known state of $machineName")
+                if (lastSeen != null) append(" from ").append(lastSeen)
+                append(". Messages and approvals resume when the phone is back online.")
+            },
+            modifier = modifier,
+        )
+        link == LinkState.Connecting -> InfoBar(
             icon = Icons.Rounded.CloudSync,
-            title = "Reconnecting to $machineName\u2026",
+            title = "Reconnecting to $machineName…",
             body = "Showing the last known state. Messages and approvals resume once it's back.",
             modifier = modifier,
-            trailing = { LoadingIndicator(modifier = Modifier.size(28.dp)) },
+            trailing = { BusyGlyph(modifier = Modifier.size(28.dp)) },
         )
-        LinkState.Unauthorized -> InfoBar(
+        link == LinkState.Unauthorized -> InfoBar(
             icon = Icons.Rounded.LinkOff,
             title = "$machineName no longer trusts this phone",
             body = "Pair it again from Computers to control its sessions.",
@@ -724,7 +657,7 @@ internal fun OfflineComposerBar(
     }
 }
 
-/** Observed session without nudge support: view only, with Take over. */
+/** Observed session without nudge support: view only, with Take over (audit m11 wording). */
 @Composable
 internal fun ObservedComposerBar(
     entry: SessionEntry,
@@ -734,18 +667,26 @@ internal fun ObservedComposerBar(
     modifier: Modifier = Modifier,
 ) {
     val session = entry.session
-    val where = originLabel(session.origin)
+    val where = SessionText.originName(session.origin, session.agent)
     InfoBar(
         icon = if (session.origin == Origin.Cli) Icons.Rounded.Terminal else Icons.Rounded.Visibility,
-        title = "Running in $where on ${entry.machineName}",
-        body = if (canTakeOver) {
-            "You're watching. Take over to send messages and answer approvals from your phone."
+        title = SessionText.observedTitle(session.origin, session.agent, entry.machineName),
+        body = SessionText.observedStatus(session.agent, session.status, session.origin) + ". " + if (canTakeOver) {
+            "Take over to send messages and answer approvals from your phone."
         } else {
-            "You're watching. Reply from $where on the computer."
+            "You're watching; reply in $where on the computer."
         },
         modifier = modifier,
         actions = if (canTakeOver) {
-            { FilledTonalButton(onClick = onTakeOver, enabled = !takingOver) { BusyLabel(takingOver, "Take over") } }
+            {
+                FilledTonalButton(onClick = onTakeOver, enabled = !takingOver) {
+                    if (!takingOver) {
+                        Icon(Icons.AutoMirrored.Rounded.Login, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    BusyLabel(takingOver, "Take over")
+                }
+            }
         } else {
             null
         },

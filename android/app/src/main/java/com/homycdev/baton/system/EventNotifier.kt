@@ -31,8 +31,11 @@ import kotlinx.coroutines.launch
  *
  * Approvals mirror the pending list: one notification per request (alerting once, silent when the
  * app is on screen, skipped while that session is open), cancelled the moment it is answered
- * anywhere, grouped when several, and re-alerted once after ~10 minutes. Finished / failed turns
- * go to their channels unless the user is watching the session or the app is in front.
+ * anywhere, grouped when several (the group summary counts everything pending, like the status
+ * notification and the tile), and re-alerted once after ~10 minutes. Finished / failed turns go to
+ * their channels unless the user is watching the session or the app is in front.
+ *
+ * Every answered request is also written to [DecisionLog] for the Inbox.
  *
  * Confined to the main thread (all entry points run on [scope], which is Main.immediate).
  */
@@ -55,6 +58,12 @@ internal class EventNotifier(
     }
 
     private val tracked = LinkedHashMap<String, Tracked>()
+
+    /**
+     * Requests that just left the pending list, kept briefly: the list often updates before the
+     * `approval.resolved` event that says how the request ended, and the Inbox wants its details.
+     */
+    private val recentlyGone = LinkedHashMap<String, Pair<ApprovalEntry, Long>>()
     private var pending: List<ApprovalEntry> = emptyList()
     private var pendingKeys: Set<String> = emptySet()
     /** The repository [pending] came from. */
@@ -62,6 +71,7 @@ internal class EventNotifier(
     private var sessions: List<SessionEntry> = emptyList()
     private var machines: List<MachineState> = emptyList()
     private var summaryKeys: List<String> = emptyList()
+    private var summaryTitle: String? = null
     private val linkJobs = HashMap<String, Job>()
 
     private val settings: AppSettings get() = container.settings.settings.value
@@ -77,18 +87,25 @@ internal class EventNotifier(
                 reconcile()
             }
         }
-        scope.launch { repositories.flatMapLatest { it.sessions }.collect { sessions = it } }
+        scope.launch {
+            repositories.flatMapLatest { it.sessions }.collect {
+                sessions = it
+                // Sessions waiting in a terminal count in the summary too.
+                if (summaryKeys.isNotEmpty()) updateSummary()
+            }
+        }
+        // Each repository (demo or real) has its own history.
+        scope.launch {
+            repositories.collect {
+                recentlyGone.clear()
+                DecisionLog.clear()
+            }
+        }
         scope.launch { repositories.flatMapLatest { it.machines }.collect { machines = it } }
         scope.launch { ForegroundState.appVisible.drop(1).collect { reconcile() } }
         scope.launch { ForegroundState.watching.collect(::onWatching) }
         scope.launch {
             container.settings.settings.map { it.notifyApprovals }.distinctUntilChanged().drop(1).collect { reconcile() }
-        }
-        scope.launch {
-            // "Confirm risky approvals" decides whether Allow needs an unlock: refresh shown requests quietly.
-            container.settings.settings.map { it.confirmHighRisk }.distinctUntilChanged().drop(1).collect {
-                tracked.values.filter { it.posted }.forEach { t -> post(t, alert = false) }
-            }
         }
         scope.launch {
             while (true) {
@@ -129,11 +146,20 @@ internal class EventNotifier(
     private fun onEvent(event: RepoEvent) {
         when (event) {
             is RepoEvent.ApprovalRequested -> onApprovalRequested(event.entry)
-            is RepoEvent.ApprovalResolved -> forget("${event.machineId}/${event.approvalId}")
+            is RepoEvent.ApprovalResolved -> onApprovalResolved(event)
             is RepoEvent.NoticeReceived -> onNotice(event)
             is RepoEvent.LinkChanged -> onLinkChanged(event)
             is RepoEvent.StreamingTick, is RepoEvent.SessionStatusChanged -> Unit
         }
+    }
+
+    private fun onApprovalResolved(event: RepoEvent.ApprovalResolved) {
+        val key = "${event.machineId}/${event.approvalId}"
+        val now = System.currentTimeMillis()
+        recentlyGone.entries.removeAll { now - it.value.second > GONE_TTL_MS }
+        val entry = tracked[key]?.entry ?: recentlyGone.remove(key)?.first
+        if (entry != null) DecisionLog.record(entry, event.decision, event.resolvedBy, now)
+        forget(key)
     }
 
     private fun onApprovalRequested(entry: ApprovalEntry) {
@@ -199,7 +225,10 @@ internal class EventNotifier(
     }
 
     private fun forget(key: String) {
-        tracked.remove(key)
+        tracked.remove(key)?.let { t ->
+            recentlyGone[key] = t.entry to System.currentTimeMillis()
+            while (recentlyGone.size > GONE_LIMIT) recentlyGone.remove(recentlyGone.keys.first())
+        }
         // Always cancel: the notification may come from before a process restart.
         BatonNotifications.cancel(context, BatonNotifications.approvalTag(key), BatonNotifications.ID_APPROVAL)
         BatonNotifications.cancel(context, BatonNotifications.errorTag(key), BatonNotifications.ID_ERROR)
@@ -214,12 +243,21 @@ internal class EventNotifier(
                 if (summaryKeys.isNotEmpty()) {
                     BatonNotifications.cancel(context, null, BatonNotifications.ID_APPROVAL_SUMMARY)
                     summaryKeys = emptyList()
+                    summaryTitle = null
                 }
             }
             // Keep the summary while one child remains: cancelling a summary cancels its children.
-            (shown.size >= 2 || summaryKeys.isNotEmpty()) && keys != summaryKeys -> {
-                if (BatonNotifications.post(context, null, BatonNotifications.ID_APPROVAL_SUMMARY, BatonNotifications.approvalSummary(context, shown))) {
+            shown.size >= 2 || summaryKeys.isNotEmpty() -> {
+                // One count for the whole shade: everything pending, worded like the status notification.
+                val live = StatusSummary.snapshot(machines, sessions, pending)
+                // Through a connection blip the shown requests stay, though their computer isn't in the list.
+                val snapshot = if (live.approvals.size >= shown.size) live
+                else live.copy(approvals = shown.sortedBy { it.approval.createdAt })
+                val title = StatusSummary.needsTitle(snapshot)
+                if (keys == summaryKeys && title == summaryTitle) return
+                if (BatonNotifications.post(context, null, BatonNotifications.ID_APPROVAL_SUMMARY, BatonNotifications.approvalSummary(context, snapshot))) {
                     summaryKeys = keys
+                    summaryTitle = title
                 }
             }
         }
@@ -317,8 +355,9 @@ internal class EventNotifier(
                     context, BatonNotifications.linkTag(id), BatonNotifications.ID_LINK,
                     BatonNotifications.linkProblem(
                         context,
+                        machineId = id,
                         title = "${event.machineName} no longer accepts this phone",
-                        text = "Pair again from Computers to reconnect.",
+                        text = "Pair again to reconnect.",
                     ),
                 )
             }
@@ -340,6 +379,7 @@ internal class EventNotifier(
                         context, BatonNotifications.linkTag(id), BatonNotifications.ID_LINK,
                         BatonNotifications.linkProblem(
                             context,
+                            machineId = id,
                             title = "${event.machineName} went offline",
                             text = "${if (inProgress == 1) "A session was" else "$inProgress sessions were"} in progress there. Baton keeps trying to reconnect.",
                         ),
@@ -382,5 +422,7 @@ internal class EventNotifier(
         const val REALERT_CHECK_MS = 30_000L
         const val LINK_GRACE_MS = 60_000L
         const val STALE_SWEEP_DELAY_MS = 4_000L
+        const val GONE_TTL_MS = 2 * 60_000L
+        const val GONE_LIMIT = 50
     }
 }

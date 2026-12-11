@@ -44,6 +44,8 @@ internal class DiffDisplay(
     val shownLines: Int,
     val additions: Int,
     val deletions: Int,
+    /** Characters in the longest shown line (decides whether a wrap toggle is worth showing). */
+    val longestLine: Int = 0,
 ) {
     val hiddenLines: Int get() = totalLines - shownLines
 }
@@ -58,24 +60,31 @@ internal fun buildDiffDisplay(parsed: ParsedDiff, limit: Int, colors: DiffColors
     val total = parsed.lineCount
     var budget = limit.coerceAtLeast(1)
     var shown = 0
+    var longest = 0
     val files = ArrayList<DiffDisplayFile>(parsed.files.size)
     for (file in parsed.files) {
         if (budget <= 0) break
         val take = min(budget, file.lines.size)
         val lines = file.lines.subList(0, take)
+        for (line in lines) longest = max(longest, line.text.length + 2)
         budget -= take
         shown += take
         files += DiffDisplayFile(file, buildChunks(lines, colors))
     }
-    return DiffDisplay(files, total, shown, parsed.additions, parsed.deletions)
+    return DiffDisplay(files, total, shown, parsed.additions, parsed.deletions, longest)
 }
 
-private fun numberFor(line: DiffLine): Int? = when (line.type) {
+/**
+ * The gutter shows line numbers of the new file only (blank for removed lines), so it reads
+ * 4 5 _ _ 6 7 instead of mixing old and new numbering (audit m6).
+ */
+internal fun diffGutterNumber(line: DiffLine): Int? = when (line.type) {
     DiffLineType.Add -> line.newNumber
-    DiffLineType.Del -> line.oldNumber
     DiffLineType.Context -> line.newNumber ?: line.oldNumber
     else -> null
 }
+
+private fun numberFor(line: DiffLine): Int? = diffGutterNumber(line)
 
 private fun buildChunks(lines: List<DiffLine>, colors: DiffColors): List<DiffChunk> {
     if (lines.isEmpty()) return emptyList()
