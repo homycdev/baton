@@ -121,7 +121,9 @@ fun BatonAppRoot(pendingRoutes: Flow<Route>, modifier: Modifier = Modifier) {
                     is RepoEvent.NoticeReceived -> when (event.notice.kind) {
                         NoticeKind.TurnComplete -> HapticSignature.Chime
                         NoticeKind.Error -> HapticSignature.Alarm
-                        else -> null
+                        NoticeKind.NeedsInput, NoticeKind.Info -> HapticSignature.Message
+                        NoticeKind.SessionStarted -> HapticSignature.Spark
+                        NoticeKind.SessionEnded -> null
                     }
                     is RepoEvent.LinkChanged -> when {
                         event.from == LinkState.Online && event.to != LinkState.Online -> HapticSignature.Disconnect

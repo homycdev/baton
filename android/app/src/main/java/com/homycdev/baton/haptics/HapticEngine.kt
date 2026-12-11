@@ -4,8 +4,9 @@ import androidx.compose.runtime.staticCompositionLocalOf
 
 /**
  * Baton's haptic vocabulary. Each signature is designed to be recognisable without looking at the
- * phone. The engine picks the richest implementation the device supports (Android 16 envelope
- * effects → composition primitives → amplitude waveforms → predefined effects).
+ * phone. The engine picks the richest implementation the device supports (Android 17 QPR2
+ * timelines → Android 16 envelope effects → composition primitives → amplitude waveforms →
+ * predefined effects → on/off).
  */
 enum class HapticSignature(val label: String, val description: String) {
     Tick("Tick", "Selection changed — chips, tabs, toggles"),
@@ -21,6 +22,7 @@ enum class HapticSignature(val label: String, val description: String) {
     Texture("Texture", "Feather-light tick while an agent is typing"),
     Disconnect("Disconnect", "Falling — a computer went offline"),
     Reconnect("Reconnect", "Rising — a computer is back"),
+    Message("Message", "A new message in a session you follow"),
 }
 
 /** What the device's vibrator can do (shown in the Haptics Lab). */
@@ -36,7 +38,10 @@ data class HapticCapabilities(
     val maxFrequencyHz: Float?,
     /** Supported VibrationEffect.Composition primitive names, e.g. "CLICK", "THUD". */
     val primitives: List<String>,
-    /** Which tier the engine uses: "Envelope", "Primitives", "Waveform", "Predefined", "Basic", "None". */
+    /**
+     * Which tier the engine uses: "Timeline", "Envelope", "Primitives", "Waveform", "Predefined",
+     * "Basic", "None".
+     */
     val tier: String,
     val apiLevel: Int,
 )

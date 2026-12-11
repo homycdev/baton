@@ -58,6 +58,12 @@ internal class DefaultAppContainer(app: Application) : AppContainer {
                     haptics.intensity = intensity
                 }
         }
+        appScope.launch(Dispatchers.Main.immediate) {
+            settingsStore.settings
+                .map { it.streamingTexture }
+                .distinctUntilChanged()
+                .collect { on -> (haptics as? HapticsEngineImpl)?.textureEnabled = on }
+        }
     }
 
     private companion object {

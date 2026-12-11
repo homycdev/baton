@@ -39,16 +39,19 @@ import com.homycdev.baton.ui.nav.IntentRoutes
  */
 internal object NotificationChannels {
     /** HIGH importance, Knock vibration: approvals, questions, plans, "needs input". */
-    const val APPROVALS = "approvals.v1"
+    const val APPROVALS = "approvals.v2"
 
     /** DEFAULT importance, Chime vibration: finished turns. */
-    const val COMPLETIONS = "completions.v1"
+    const val COMPLETIONS = "completions.v2"
 
     /** DEFAULT importance, Alarm vibration: failed turns, computers that dropped off, send failures. */
-    const val ERRORS = "errors.v1"
+    const val ERRORS = "errors.v2"
 
     /** LOW importance, silent: the background-connection / Live Update status notification. */
     const val STATUS = "status.v1"
+
+    /** Ids of earlier channel versions, deleted at startup so their frozen vibrations go away. */
+    val STALE = listOf("approvals", "completions", "errors", "status", "approvals.v1", "completions.v1", "errors.v1")
 }
 
 /** Builders and posting helpers for every notification Baton shows. */
@@ -128,6 +131,9 @@ internal object BatonNotifications {
             setShowBadge(false)
             enableVibration(false)
             setSound(null, null)
+        }
+        for (stale in NotificationChannels.STALE) {
+            if (nm.getNotificationChannel(stale) != null) runCatching { nm.deleteNotificationChannel(stale) }
         }
         try {
             nm.createNotificationChannels(listOf(approvals, completions, errors, status))
