@@ -107,9 +107,19 @@ export function parseTailscaleStatus(json: string): TailscaleInfo | null {
   return { dnsName: dns && /^[A-Za-z0-9.-]+$/.test(dns) ? dns : undefined, ips };
 }
 
+/**
+ * Environment for the probes. The macOS Tailscale executable acts as the CLI or opens the app
+ * depending on terminal variables (TERM, SHLVL, …), which a launchd service does not have;
+ * TAILSCALE_BE_CLI=1 always picks the CLI, so the periodic address check never launches the app.
+ * Other tools ignore it.
+ */
+export function probeEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...base, TAILSCALE_BE_CLI: '1' };
+}
+
 function run(cmd: string, args: string[], timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
+    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env: probeEnv() }, (err, stdout) => {
       if (err) reject(err);
       else resolve(String(stdout));
     });

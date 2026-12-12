@@ -54,6 +54,13 @@ export const HOOK_HOLD_MS = 3_580_000;
 /** How often fan-out records of sessions that are long gone are forgotten. */
 const META_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
+/** How often MachineInfo.hosts is re-read (Tailscale coming up, a new Wi-Fi address). */
+const HOSTS_REFRESH_MS = 60_000;
+
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
 /** Claude Code's workspace trust, read only (adapters/claude/trust.ts). */
 export interface TrustChecker {
   isTrusted(dir: string): Promise<boolean>;
@@ -70,7 +77,8 @@ export interface CodexAdapterLike extends AgentAdapter {
 export interface HookFunctions {
   install(opts: HookInstallOptions): Promise<HookInstallResult>;
   uninstall(): Promise<boolean>;
-  installed(): boolean;
+  /** Whether hooks relaying through `scriptPath` (this bridge's relay) are in place. */
+  installed(opts?: { scriptPath?: string }): boolean;
 }
 
 export interface BridgeOptions {
@@ -113,7 +121,7 @@ export interface BridgeEvents {
 const DEFAULT_HOOKS: HookFunctions = {
   install: (opts) => installClaudeHooks(opts),
   uninstall: () => uninstallClaudeHooks(),
-  installed: () => claudeHooksInstalled(),
+  installed: (opts) => claudeHooksInstalled(undefined, opts),
 };
 
 function osKind(): OsKind {
@@ -164,6 +172,10 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
   private configStore?: ConfigStore;
   private metaStore?: SessionMetaStore;
   private metaPruneTimer?: NodeJS.Timeout;
+  /** Addresses phones can reach this bridge on (MachineInfo.hosts), refreshed in the background. */
+  private hostList: string[] = [];
+  private hostsTimer?: NodeJS.Timeout;
+  private hostsRefresh?: Promise<void>;
   private readonly trust: TrustChecker | undefined;
   /** Devices being revoked: refused even while config.json cannot be written. */
   private readonly revoked = new Set<string>();
@@ -271,6 +283,10 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
     const bound = await this.server.listen();
     log.info(`listening on ${this.insecure ? 'http' : 'https'}://${formatHostForUrl(opts.host ?? '0.0.0.0')}:${bound}`);
 
+    await this.refreshHosts();
+    this.hostsTimer = setInterval(() => void this.refreshHosts(), HOSTS_REFRESH_MS);
+    this.hostsTimer.unref();
+
     await this.initAdapters();
 
     if (opts.mdns !== false) {
@@ -299,6 +315,7 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
       agents: { claude: this.agentInfo(this.claude), codex: this.agentInfo(this.codex) },
       away: this.presence.isAway(),
       hooksInstalled: this.hooksInstalled(),
+      hosts: [...this.hostList],
     };
   }
 
@@ -483,6 +500,8 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
     log.info('shutting down');
     if (this.metaPruneTimer) clearInterval(this.metaPruneTimer);
     this.metaPruneTimer = undefined;
+    if (this.hostsTimer) clearInterval(this.hostsTimer);
+    this.hostsTimer = undefined;
     this.presence.stop();
     await this.mdns?.stop().catch((e: unknown) => log.debug('mDNS stop failed', e));
     // Held hook requests get "no decision" so Claude Code's own dialogs carry on.
@@ -602,11 +621,32 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
 
   private hooksInstalled(): boolean {
     try {
-      return this.hooks.installed();
+      return this.hooks.installed({ scriptPath: this.paths.hookScript });
     } catch (e) {
       log.debug('could not read Claude Code hook state', e);
       return false;
     }
+  }
+
+  /**
+   * Re-read the addresses phones can use (one run at a time). A change, such as Tailscale coming up
+   * or a new Wi-Fi address, reaches connected phones as `machine.updated`; they keep the list so the
+   * computer stays reachable when they leave the local network.
+   */
+  refreshHosts(): Promise<void> {
+    if (this.hostsRefresh) return this.hostsRefresh;
+    this.hostsRefresh = this.hosts()
+      .then((hosts) => {
+        if (this.stopping || sameList(hosts, this.hostList)) return;
+        this.hostList = hosts;
+        log.debug(`reachable at ${hosts.join(', ')}`);
+        this.broadcastMachine();
+      })
+      .catch((e: unknown) => log.debug('could not list this computer\'s addresses', e))
+      .finally(() => {
+        this.hostsRefresh = undefined;
+      });
+    return this.hostsRefresh;
   }
 
   /** Broadcast `machine.updated` when anything in MachineInfo changed since the last broadcast. */
@@ -639,6 +679,8 @@ export class Bridge extends EventEmitter<BridgeEvents> implements BridgeContext 
     if (!rec) return;
     const stillConnected = this.server?.connectedDeviceIds().has(deviceId) ?? false;
     this.emit(connected ? 'connected' : 'disconnected', summarize(rec, connected || stillConnected));
+    // A phone that just (re)connected gets current addresses without waiting for the next refresh.
+    if (connected) void this.refreshHosts();
   }
 }
 

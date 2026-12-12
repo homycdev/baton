@@ -196,11 +196,13 @@ logs/bridge.log     log of the login service
 
 ## Remote access with Tailscale
 
-To use Baton away from home, install [Tailscale](https://tailscale.com) on the computer and on the
-phone, and sign both in to the same tailnet. The bridge finds its Tailscale address and MagicDNS name
-by itself and puts them in the pairing QR code, so the app can fall back to them when the LAN
-address does not work. If you pair while Tailscale is off, pair again after turning it on, so the
-phone learns the new addresses.
+To use Baton away from home (mobile data, another Wi-Fi), install [Tailscale](https://tailscale.com)
+on the computer and on the phone, and sign both in to the same tailnet. Nothing is exposed to the
+internet and no router ports are opened. The bridge finds its Tailscale address and MagicDNS name by
+itself, puts them in the pairing QR code, and keeps telling connected phones its current addresses
+(re-checked every minute), so the app falls back to them when the LAN address does not work.
+Turning Tailscale on after pairing is fine: the phone picks up the new addresses the next time it
+connects, for example while it is still on your Wi-Fi.
 
 To accept connections only over Tailscale, start the bridge with
 `baton start --host <tailscale-ip>`.

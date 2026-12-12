@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import type os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   candidateHosts,
@@ -8,8 +10,11 @@ import {
   lanAddresses,
   mdnsHostName,
   parseTailscaleStatus,
+  probeEnv,
+  probeTailscale,
   type InterfaceMap,
 } from '../../net.js';
+import { tempDir } from './helpers.js';
 
 function v4(address: string, internal = false): os.NetworkInterfaceInfo {
   return { address, family: 'IPv4', internal, netmask: '255.255.255.0', mac: '00:00:00:00:00:01', cidr: `${address}/24` };
@@ -102,5 +107,21 @@ describe('net', () => {
     assert.equal(mdnsHostName('studio'), 'studio.local');
     assert.equal(mdnsHostName('x', 'Bonjour-Name'), 'Bonjour-Name.local');
     assert.equal(mdnsHostName('bad_name'), null);
+  });
+
+  it('asks Tailscale in CLI mode, so a service without a terminal never opens the app', { skip: process.platform === 'win32' }, async () => {
+    assert.equal(probeEnv({ PATH: '/usr/bin' }).TAILSCALE_BE_CLI, '1');
+    const { dir, cleanup } = tempDir('bts-');
+    // Like the macOS executable: without TAILSCALE_BE_CLI (or a terminal) it would launch the app.
+    const status = JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'mac.tail1234.ts.net.', TailscaleIPs: ['100.101.102.103', 'fd7a:115c:a1e0::1'] } });
+    fs.writeFileSync(path.join(dir, 'tailscale'), `#!/bin/sh\n[ "$TAILSCALE_BE_CLI" = 1 ] || exit 3\nprintf '%s\\n' '${status}'\n`, { mode: 0o755 });
+    const before = process.env.PATH;
+    process.env.PATH = `${dir}${path.delimiter}${before ?? ''}`;
+    try {
+      assert.deepEqual(await probeTailscale(5000), { dnsName: 'mac.tail1234.ts.net', ips: ['100.101.102.103'] });
+    } finally {
+      process.env.PATH = before;
+      cleanup();
+    }
   });
 });

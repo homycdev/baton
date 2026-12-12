@@ -131,6 +131,49 @@ describe('codex adapter: shared mode', () => {
     }
   });
 
+  it('stops a server that only starts draining on the first SIGTERM (codex does)', { skip: needsSocket }, async () => {
+    const h = await startHarness({ threads: [], drainOnSigterm: true }, {}, true);
+    let sharedPid: number | undefined;
+    try {
+      const shared = await h.env.control.waitProcess(1, 'shared', 10_000);
+      sharedPid = shared.pid;
+      await shared.waitCall('initialize');
+      await waitFor(() => h.adapter.info().available, 8000, 'available');
+      const started = Date.now();
+      await h.adapter.setSharedServer(false);
+      await waitFor(() => !alive(shared.pid), 6000, 'shared server stopped');
+      assert.ok(Date.now() - started < 5000, 'within the bridge shutdown budget');
+      assert.equal(fs.existsSync(pidFileOf(h)), false, 'pidfile removed');
+    } finally {
+      await h.dispose();
+      await killLeftover(sharedPid);
+    }
+  });
+
+  it('lets a running turn finish when the bridge stops: one SIGTERM, no escalation', { skip: needsSocket }, async () => {
+    const h = await startHarness({ threads: [], drainOnSigterm: true }, {}, true);
+    let sharedPid: number | undefined;
+    try {
+      const shared = await h.env.control.waitProcess(1, 'shared', 10_000);
+      sharedPid = shared.pid;
+      await shared.waitCall('initialize');
+      await waitFor(() => h.adapter.info().available, 8000, 'available');
+      const s = await h.adapter.start({ cwd: '/work/solo', prompt: 'a long turn' });
+      await shared.waitCall('turn/start');
+      await waitFor(() => h.hub.getSession(s.id)?.status === 'running', 5000, 'running');
+      // The bridge stops while the turn is still running.
+      const started = Date.now();
+      await h.adapter.dispose();
+      assert.ok(Date.now() - started < 1400, 'no wait for a second signal');
+      await tick(100);
+      assert.ok(alive(shared.pid), 'draining: codex finishes the turn, then exits by itself');
+      assert.equal(fs.existsSync(pidFileOf(h)), true, 'pidfile kept so a bridge started meanwhile can adopt it');
+    } finally {
+      await h.dispose();
+      await killLeftover(sharedPid);
+    }
+  });
+
   it('re-attaches to a running shared server after a bridge restart (pidfile adoption)', { skip: needsSocket }, async () => {
     const h = await startHarness({ threads: [threadFixture(T1)] }, {}, true);
     let sharedPid: number | undefined;

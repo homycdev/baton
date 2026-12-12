@@ -4,6 +4,7 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -11,6 +12,7 @@ import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -65,7 +67,9 @@ object LenientIntSerializer : KSerializer<Int> {
 
 /**
  * A list that decodes element by element and drops elements that fail, so one malformed session,
- * item or approval costs only itself. Encoding is unchanged.
+ * item or approval costs only itself. Encoding is unchanged. Any runtime failure counts: the tree
+ * decoder can also fail with other exceptions (a primitive read from an object throws
+ * IndexOutOfBoundsException), and none of them may take the whole hello down.
  */
 open class SkippingListSerializer<T>(private val element: KSerializer<T>) : KSerializer<List<T>> {
     private val delegate = ListSerializer(element)
@@ -79,9 +83,7 @@ open class SkippingListSerializer<T>(private val element: KSerializer<T>) : KSer
         return array.mapNotNull { node ->
             try {
                 decoder.json.decodeFromJsonElement(element, node)
-            } catch (_: SerializationException) {
-                null
-            } catch (_: IllegalArgumentException) {
+            } catch (_: RuntimeException) {
                 null
             }
         }
@@ -92,3 +94,17 @@ object SessionListSerializer : SkippingListSerializer<Session>(Session.serialize
 object ApprovalListSerializer : SkippingListSerializer<Approval>(Approval.serializer())
 object TranscriptItemListSerializer : SkippingListSerializer<TranscriptItem>(TranscriptItem.serializer())
 object ProjectListSerializer : SkippingListSerializer<Project>(Project.serializer())
+
+/** Addresses (MachineInfo.hosts): JSON strings only; anything else in the list is dropped. */
+object HostListSerializer : KSerializer<List<String>> {
+    private val delegate = ListSerializer(String.serializer())
+    override val descriptor: SerialDescriptor = delegate.descriptor
+
+    override fun serialize(encoder: Encoder, value: List<String>) = delegate.serialize(encoder, value)
+
+    override fun deserialize(decoder: Decoder): List<String> {
+        if (decoder !is JsonDecoder) return delegate.deserialize(decoder)
+        val array = decoder.decodeJsonElement() as? JsonArray ?: return emptyList()
+        return array.mapNotNull { node -> (node as? JsonPrimitive)?.takeIf { it.isString }?.content }
+    }
+}

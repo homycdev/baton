@@ -42,6 +42,8 @@ interface Seed {
   config?: Json;
   /** Behave like an older server whose model/list has no `includeHidden`. */
   rejectIncludeHidden?: boolean;
+  /** Shared mode: like codex, treat the first SIGTERM as a graceful drain that never finishes. */
+  drainOnSigterm?: boolean;
 }
 
 const savedSettings = new Map<string, Json>();
@@ -539,7 +541,14 @@ if (!listen) {
       }
       process.exit(0);
     };
-    process.on('SIGTERM', shutdown);
+    let terms = 0;
+    process.on('SIGTERM', () => {
+      if (seed.drainOnSigterm && terms++ === 0) {
+        process.stderr.write('fake codex app-server (shared) draining\n');
+        return;
+      }
+      shutdown();
+    });
     process.on('SIGINT', shutdown);
   });
 }

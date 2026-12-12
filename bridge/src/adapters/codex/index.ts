@@ -680,7 +680,9 @@ export class CodexAdapter implements AgentAdapter {
       servers.map(async (s) => {
         let stopProcess = false;
         if (s.kind === 'shared' && s.owned && s.isReady) stopProcess = await this.nothingElseAttached(s).catch(() => false);
-        await s.dispose({ stopProcess }).catch((e: unknown) => log.debug('codex: dispose failed', e));
+        // A running turn may finish: codex drains on one SIGTERM, and only a second one aborts it.
+        const drainOnly = stopProcess && this.serverBusy(s);
+        await s.dispose({ stopProcess, drainOnly }).catch((e: unknown) => log.debug('codex: dispose failed', e));
       }),
     );
   }

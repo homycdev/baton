@@ -4,7 +4,7 @@
  * timestamped backup, writes atomically, and aborts on a file it cannot parse.
  */
 import { randomBytes } from 'node:crypto';
-import { constants as fsc, promises as fs, readFileSync } from 'node:fs';
+import { constants as fsc, existsSync, promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BatonError } from '../../protocol.js';
@@ -342,7 +342,12 @@ export async function writeRelayScript(scriptPath: string, socketPath: string): 
   await atomicWrite(abs, relayScript(socketPath), 0o755);
 }
 
-/** Synchronous check used by status displays. */
+/**
+ * Synchronous check used by status displays. With `m.scriptPath`, only entries that run that very
+ * relay count, and only while it exists: entries left by an earlier install location (another
+ * BATON_HOME, a moved bridge) relay to a bridge that is gone, so they read as "not installed" and the
+ * next install replaces them (mergeHooks treats every `baton-hook` entry as ours).
+ */
 export function hooksInstalledSync(claudeHome: string, m: OwnershipMatcher = {}): boolean {
   let parsed: unknown;
   try {
@@ -353,5 +358,12 @@ export function hooksInstalledSync(claudeHome: string, m: OwnershipMatcher = {})
   if (!isRecord(parsed) || !isRecord(parsed.hooks)) return false;
   const groups = parsed.hooks.PermissionRequest;
   if (!Array.isArray(groups)) return false;
-  return groups.some((g) => isRecord(g) && Array.isArray(g.hooks) && g.hooks.some((h) => isBatonHandler(h, m)));
+  const live = (h: unknown): boolean => {
+    if (!isBatonHandler(h, m)) return false;
+    if (!m.scriptPath) return true;
+    const target = isRecord(h) && typeof h.command === 'string' ? commandTarget(h.command, m.homeDir) : undefined;
+    return target !== undefined && path.resolve(target) === path.resolve(m.scriptPath);
+  };
+  if (!groups.some((g) => isRecord(g) && Array.isArray(g.hooks) && g.hooks.some(live))) return false;
+  return !m.scriptPath || existsSync(m.scriptPath);
 }

@@ -15,6 +15,7 @@ import com.homycdev.baton.data.net.NearbyBridge
 import com.homycdev.baton.data.net.NetworkMonitor
 import com.homycdev.baton.data.net.NsdDiscovery
 import com.homycdev.baton.data.net.PairingClient
+import com.homycdev.baton.data.net.mergeLearnedHosts
 import com.homycdev.baton.data.net.normalizeHost
 import com.homycdev.baton.data.net.probeCertificateFingerprint
 import com.homycdev.baton.data.protocol.Approval
@@ -334,8 +335,8 @@ internal class BatonRepositoryImpl(
     )
 
     override fun candidateHosts(machine: PairedMachine): List<String> {
-        val learned = nsd.addressesFor(machine.id, machine.fingerprint)
-        return (listOfNotNull(machine.lastHost) + machine.hosts + learned)
+        val nearby = nsd.addressesFor(machine.id, machine.fingerprint)
+        return (listOfNotNull(machine.lastHost) + machine.hosts + machine.learnedHosts + nearby)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
@@ -697,11 +698,16 @@ internal class BatonRepositoryImpl(
 
     // ==================================================================================== machine info
 
-    /** Keep the stored pairing in sync with what the bridge reports (name unless renamed, OS, good host). */
+    /**
+     * Keep the stored pairing in sync with what the bridge reports (name unless renamed, OS, good host,
+     * and its addresses: a computer that joined Tailscale after pairing stays reachable off Wi-Fi).
+     */
     private fun followMachineInfo(rt: MachineRuntime, info: MachineInfo, workingHost: String?) {
         var updated = rt.paired
         if (workingHost != null && updated.lastHost != workingHost) updated = updated.copy(lastHost = workingHost)
         if (updated.os != info.os) updated = updated.copy(os = info.os)
+        val learned = mergeLearnedHosts(info.hosts, updated.learnedHosts, updated.hosts)
+        if (learned != updated.learnedHosts) updated = updated.copy(learnedHosts = learned)
         if (!rt.nameCustom && info.name.isNotBlank() && updated.name != info.name) updated = updated.copy(name = info.name)
         if (updated == rt.paired) return
         val renamed = updated.name != rt.paired.name
@@ -717,7 +723,13 @@ internal class BatonRepositoryImpl(
         scope.launch {
             try {
                 store.update(snapshot.id) {
-                    it.copy(name = snapshot.name, nameCustom = custom, lastHost = snapshot.lastHost, os = snapshot.os)
+                    it.copy(
+                        name = snapshot.name,
+                        nameCustom = custom,
+                        lastHost = snapshot.lastHost,
+                        os = snapshot.os,
+                        learnedHosts = snapshot.learnedHosts,
+                    )
                 }
             } catch (e: BatonException) {
                 Log.w(TAG, "Couldn't persist ${snapshot.name}: ${e.message}")
@@ -1405,10 +1417,11 @@ internal class BatonRepositoryImpl(
             info.hostname.isNotBlank() -> info.hostname
             else -> workingHost
         }
+        val pairedHosts = hosts.ifEmpty { listOf(workingHost) }
         val paired = PairedMachine(
             id = info.id,
             name = name,
-            hosts = hosts.ifEmpty { listOf(workingHost) },
+            hosts = pairedHosts,
             port = port,
             fingerprint = fingerprint,
             token = response.token,
@@ -1416,6 +1429,8 @@ internal class BatonRepositoryImpl(
             pairedAt = existing?.paired?.pairedAt ?: System.currentTimeMillis(),
             lastHost = workingHost,
             os = info.os,
+            // The pairing response lists the bridge's addresses too (e.g. Tailscale for a hand-typed LAN pairing).
+            learnedHosts = mergeLearnedHosts(info.hosts, existing?.paired?.learnedHosts.orEmpty(), pairedHosts),
         )
         store.upsert(paired, customName, existing?.pendingName)
         // Re-read after the suspension: the set of machines may have changed meanwhile.

@@ -35,6 +35,11 @@ data class PairedMachine(
     val pairedAt: Long,
     val lastHost: String? = null,
     val os: OsKind? = null,
+    /**
+     * Addresses the bridge reported after pairing (MachineInfo.hosts, e.g. Tailscale turned on
+     * later), tried after [hosts]. Kept apart so learning never pushes out what pairing saved.
+     */
+    val learnedHosts: List<String> = emptyList(),
 )
 
 enum class LinkState { Connecting, Online, Offline, Unauthorized, Error }

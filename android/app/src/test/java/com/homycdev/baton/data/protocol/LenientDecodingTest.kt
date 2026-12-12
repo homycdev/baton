@@ -88,6 +88,18 @@ class LenientDecodingTest {
     }
 
     @Test
+    fun machineAddressesDecodeLeniently() {
+        val info = BatonJson.decodeFromString(
+            MachineInfo.serializer(),
+            """{"id":"m","name":"Mac","hosts":["192.168.1.39",{"host":"x"},null,42,["y"],"100.101.102.103","mac.tail1234.ts.net"]}""",
+        )
+        // A malformed entry costs only itself, never the hello.
+        assertEquals(listOf("192.168.1.39", "100.101.102.103", "mac.tail1234.ts.net"), info.hosts)
+        assertEquals(emptyList<String>(), BatonJson.decodeFromString(MachineInfo.serializer(), """{"id":"m"}""").hosts)
+        assertEquals(emptyList<String>(), BatonJson.decodeFromString(MachineInfo.serializer(), """{"id":"m","hosts":"oops"}""").hosts)
+    }
+
+    @Test
     fun trustAndAgentOptionsDecode() {
         val project = BatonJson.decodeFromString(Project.serializer(), """{"path":"/p","name":"p","trusted":false}""")
         assertEquals(false, project.trusted)

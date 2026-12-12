@@ -51,8 +51,9 @@ baton service install
 
 To update later: `git pull`, then `npm install && npm run build` in `bridge/`, then `baton service install`.
 
-Outside your home network, install Tailscale on the computer and the phone; the bridge advertises its Tailscale
-address automatically. More in [bridge/README.md](bridge/README.md).
+Outside your home network (mobile data), install Tailscale on the computer and the phone and sign both in to the
+same account; the bridge advertises its Tailscale address automatically, also to phones paired before Tailscale was
+on. More in [bridge/README.md](bridge/README.md#remote-access-with-tailscale).
 
 ### Optional, per computer
 

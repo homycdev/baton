@@ -267,6 +267,13 @@ export interface MachineInfo {
   agents: { claude: AgentInfo; codex: AgentInfo };
   away: boolean;
   hooksInstalled: boolean;
+  /**
+   * Addresses this bridge can be reached on, best first: private LAN IPv4s, Tailscale 100.x and the
+   * MagicDNS name, then `<hostname>.local` (the pairing link's list, re-read every minute and on each
+   * connect). Phones add them to the paired computer, so one that joins Tailscale after pairing stays
+   * reachable over mobile data without pairing again. Older bridges omit it.
+   */
+  hosts?: string[];
 }
 
 export type AwayMode = 'auto' | 'on' | 'off';

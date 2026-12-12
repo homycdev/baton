@@ -149,14 +149,64 @@ export async function loginShellPath(run: CommandRunner = defaultRunner): Promis
   return process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin';
 }
 
+/**
+ * Whether links in `dir` may vanish: per-shell or per-boot places such as fnm's multishell links
+ * (`…/fnm_multishells/<pid>_<time>/bin`, under $XDG_RUNTIME_DIR on Linux), /run/user and temp folders.
+ */
+export function isEphemeralDir(dir: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const d = path.resolve(dir);
+  if (d.split(path.sep).includes('fnm_multishells')) return true;
+  const roots = [env.XDG_RUNTIME_DIR, '/run/user', os.tmpdir(), '/tmp', '/private/tmp', '/var/folders', '/private/var/folders'];
+  return roots.some((r) => !!r && path.isAbsolute(r) && (d === path.resolve(r) || d.startsWith(path.resolve(r) + path.sep)));
+}
+
+/**
+ * A path to the running node binary that survives upgrades. Homebrew runs node from a versioned
+ * directory (`/opt/homebrew/Cellar/node/25.1.0_1/bin/node`) that the next `brew upgrade` deletes,
+ * which would leave the service unable to start; a PATH entry that resolves to the same binary
+ * keeps working. A real directory (`/opt/homebrew/bin`) is preferred; a linked one counts when it
+ * lasts (Homebrew's keg-only `/opt/homebrew/opt/node@22/bin`, Nix profiles) but not when it is
+ * ephemeral (fnm's per-shell links, gone after a reboot). Shims and other nodes on PATH are skipped,
+ * and `execPath` is kept when it is on PATH itself (nvm) or nothing matches.
+ */
+export function stableNodePath(
+  execPath: string,
+  pathEnv: string,
+  realpath: (p: string) => string = (p) => fs.realpathSync(p),
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  let target: string;
+  try {
+    target = realpath(execPath);
+  } catch {
+    return execPath;
+  }
+  let linked: string | undefined;
+  for (const entry of pathEnv.split(':')) {
+    if (!path.isAbsolute(entry)) continue;
+    const dir = path.resolve(entry);
+    const candidate = path.join(dir, 'node');
+    if (candidate === execPath) return execPath;
+    try {
+      if (realpath(candidate) !== target) continue;
+      if (realpath(dir) === dir) return candidate;
+      if (!linked && !isEphemeralDir(dir, env)) linked = candidate;
+    } catch {
+      /* no node in this directory */
+    }
+  }
+  return linked ?? execPath;
+}
+
 export async function buildServiceSpec(opts: {
   cliPath: string;
   logFile: string;
   batonHome?: string;
   run?: CommandRunner;
 }): Promise<ServiceSpec> {
-  const nodePath = process.execPath;
-  const pathEnv = ensureInPath(await loginShellPath(opts.run), path.dirname(nodePath));
+  const loginPath = await loginShellPath(opts.run);
+  const nodePath = stableNodePath(process.execPath, loginPath);
+  const pathEnv = ensureInPath(loginPath, path.dirname(nodePath));
   return {
     nodePath,
     cliPath: opts.cliPath,
@@ -197,6 +247,37 @@ async function must(run: CommandRunner, cmd: string, args: string[]): Promise<Co
   return res;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * (Re)load the LaunchAgent from `file`. `launchctl bootout` returns before the running instance is
+ * gone, and a `bootstrap` issued meanwhile fails with "5: Input/output error", which leaves no bridge
+ * running at all. So wait until the label is unloaded (at most `timeoutMs`), and retry the bootstrap
+ * twice before giving up.
+ */
+export async function reloadLaunchAgent(
+  file: string,
+  run: CommandRunner = defaultRunner,
+  opts: { target?: string; pollMs?: number; timeoutMs?: number } = {},
+): Promise<void> {
+  const target = opts.target ?? uidTarget();
+  const service = `${target}/${SERVICE_LABEL}`;
+  const pollMs = opts.pollMs ?? 200;
+  await run('launchctl', ['bootout', service]); // not loaded yet is fine
+  const deadline = Date.now() + (opts.timeoutMs ?? 15_000);
+  while (Date.now() < deadline && (await run('launchctl', ['print', service])).code === 0) await sleep(pollMs);
+  let res = await run('launchctl', ['bootstrap', target, file]);
+  for (let attempt = 1; res.code !== 0 && attempt < 3; attempt++) {
+    await sleep(pollMs * 5);
+    res = await run('launchctl', ['bootstrap', target, file]);
+  }
+  if (res.code !== 0) {
+    throw new Error(`launchctl bootstrap ${target} ${file} failed: ${(res.stderr || res.stdout).trim() || `exit ${res.code}`}`);
+  }
+}
+
 /** Write the unit and (re)load it. Returns the unit file path. */
 export async function installService(spec: ServiceSpec, run: CommandRunner = defaultRunner): Promise<string> {
   ensureDirSync(path.dirname(spec.logFile), 0o700);
@@ -204,9 +285,7 @@ export async function installService(spec: ServiceSpec, run: CommandRunner = def
     const file = launchAgentPath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
     writeFileAtomicSync(file, launchdPlist(spec), 0o644);
-    const target = uidTarget();
-    await run('launchctl', ['bootout', `${target}/${SERVICE_LABEL}`]); // not loaded yet is fine
-    await must(run, 'launchctl', ['bootstrap', target, file]);
+    await reloadLaunchAgent(file, run);
     return file;
   }
   if (process.platform === 'linux') {

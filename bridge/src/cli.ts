@@ -370,7 +370,8 @@ async function cmdHooks(args: string[], paths: BatonPaths): Promise<Exit> {
   const client = controlClient(paths);
 
   if (sub === 'status') {
-    const installed = claudeHooksInstalled();
+    // Same check as the bridge: only entries that run this BATON_HOME's relay count.
+    const installed = claudeHooksInstalled(undefined, { scriptPath: paths.hookScript });
     const running = await client.isRunning();
     out('');
     out(`    ${st.dim('Hooks        ')}${installed ? st.ok('installed in ~/.claude/settings.json') : st.dim('not installed')}`);

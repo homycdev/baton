@@ -224,9 +224,10 @@ export class CodexServer {
 
   /**
    * Close the connection. Private: the child is terminated (running turns are lost). Shared: the
-   * listening process is stopped only with `stopProcess` and only if Baton spawned it.
+   * listening process is stopped only with `stopProcess` and only if Baton spawned it; with
+   * `drainOnly` it gets one SIGTERM, which codex takes as "finish the running turns, then exit".
    */
-  async dispose(opts: { stopProcess?: boolean } = {}): Promise<void> {
+  async dispose(opts: { stopProcess?: boolean; drainOnly?: boolean } = {}): Promise<void> {
     if (this.state === 'disposed') return;
     this.state = 'disposed';
     this.connectSeq++;
@@ -240,7 +241,7 @@ export class CodexServer {
     if (this.kind === 'private') {
       await this.killChild();
     } else if (opts.stopProcess && this.owned) {
-      await this.stopSharedProcess();
+      await this.stopSharedProcess(!opts.drainOnly);
     }
   }
 
@@ -547,22 +548,49 @@ export class CodexServer {
     log.info(`${this.label}: started codex app-server --listen unix:// (pid ${child.pid ?? '?'})`);
   }
 
-  private async stopSharedProcess(): Promise<void> {
+  /**
+   * Stop the shared server Baton spawned (callers checked that nothing else is attached). Codex
+   * takes the first SIGTERM as a graceful drain that can wait indefinitely, so a second SIGTERM
+   * follows and SIGKILL is the last resort; the pid is re-checked before each signal. About 3.5 s at
+   * most, inside the bridge's 5 s shutdown budget. Without `escalate` (a turn is still running) it
+   * sends the first SIGTERM only: codex exits by itself once the turn is done, and the pidfile stays
+   * so a bridge started meanwhile can adopt it.
+   */
+  private async stopSharedProcess(escalate = true): Promise<void> {
     const pid = this.pid;
     if (!pid || !this.owned) return;
     if (!(await isCodexListener(pid))) {
       this.removePidFile();
       return;
     }
-    log.info(`${this.label}: stopping the shared codex app-server (pid ${pid})`);
-    try {
-      process.kill(pid, 'SIGTERM');
-    } catch (e) {
-      log.debug(`${this.label}: SIGTERM failed`, e);
+    if (!escalate) {
+      log.info(`${this.label}: asking the shared codex app-server (pid ${pid}) to exit once its running turns finish`);
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch (e) {
+        log.debug(`${this.label}: SIGTERM failed`, e);
+      }
+      this.owned = false;
+      return;
     }
-    const deadline = Date.now() + 8000;
-    while (Date.now() < deadline && processAlive(pid)) await sleep(100);
-    if (processAlive(pid)) log.warn(`${this.label}: pid ${pid} did not exit after SIGTERM; leaving it running`);
+    log.info(`${this.label}: stopping the shared codex app-server (pid ${pid})`);
+    const steps: readonly (readonly [NodeJS.Signals, number])[] = [
+      ['SIGTERM', 1500],
+      ['SIGTERM', 1500],
+      ['SIGKILL', 500],
+    ];
+    for (const [i, [signal, waitMs]] of steps.entries()) {
+      if (i > 0 && !(await isCodexListener(pid))) break;
+      try {
+        process.kill(pid, signal);
+      } catch (e) {
+        log.debug(`${this.label}: ${signal} failed`, e);
+      }
+      const deadline = Date.now() + waitMs;
+      while (Date.now() < deadline && processAlive(pid)) await sleep(100);
+      if (!processAlive(pid)) break;
+    }
+    if (processAlive(pid)) log.warn(`${this.label}: pid ${pid} did not exit; leaving it running`);
     else this.removePidFile();
     this.owned = false;
   }

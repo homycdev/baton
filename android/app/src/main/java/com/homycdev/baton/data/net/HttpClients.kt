@@ -91,3 +91,25 @@ internal fun normalizeHost(input: String): String {
     if (host.count { it == ':' } == 1) host = host.substringBefore(':')
     return host.trim().trimEnd('.')
 }
+
+/** Most learned addresses kept for one paired computer (the addresses saved at pairing are extra). */
+internal const val MAX_LEARNED_HOSTS = 8
+
+/**
+ * A paired computer's learned addresses once its bridge reported [reported] (MachineInfo.hosts, best
+ * first): those first, then earlier learned ones it no longer reports (a laptop away from home keeps
+ * its home address), at most [max]. Addresses saved at pairing ([paired]) are left out: they are kept
+ * separately and never dropped, so learning can't push out an address typed in by hand. Blank entries
+ * are ignored, and [learned] comes back unchanged when nothing usable was reported (older bridges).
+ */
+internal fun mergeLearnedHosts(
+    reported: List<String>,
+    learned: List<String>,
+    paired: List<String> = emptyList(),
+    max: Int = MAX_LEARNED_HOSTS,
+): List<String> {
+    val fresh = reported.map(::normalizeHost).filter { it.isNotEmpty() }
+    if (fresh.isEmpty()) return learned
+    val saved = paired.toSet()
+    return (fresh + learned).distinct().filterNot { it in saved }.take(max)
+}

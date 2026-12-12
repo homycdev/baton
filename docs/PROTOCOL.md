@@ -261,7 +261,12 @@ interface MachineInfo {
   protocol: 1;
   agents: { claude: AgentInfo; codex: AgentInfo };
   away: boolean;              // computed now
-  hooksInstalled: boolean;    // Claude hooks present in ~/.claude/settings.json
+  hooksInstalled: boolean;    // this bridge's relay is wired into ~/.claude/settings.json (entries left by
+                              // an earlier install location count as not installed; installing replaces them)
+  hosts?: string[];           // addresses to reach this bridge, best first (LAN, Tailscale 100.x + MagicDNS,
+                              // .local), re-read every minute and on each connect; a change is broadcast as
+                              // machine.updated. Phones merge it into the paired computer (reported first,
+                              // earlier ones after, at most 8), so joining Tailscale later needs no re-pairing
 }
 
 interface BridgeSettings {

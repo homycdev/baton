@@ -6,6 +6,7 @@ import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { claudeHooksInstalled, installClaudeHooks, uninstallClaudeHooks } from '../../adapters/claude/index.js';
 import { commandTarget, hookCommand, hookEventsFor, relayScript } from '../../adapters/claude/hooks-install.js';
+import { main } from '../../cli.js';
 import { BatonError } from '../../protocol.js';
 import { tempDir } from './helpers.js';
 
@@ -139,6 +140,25 @@ describe('hook install', () => {
     assert.equal(s.hooks.Stop[0].hooks[0].command, '"$HOME/.baton/bin/baton-hook" Stop');
   });
 
+  it('counts only entries that run this bridge\'s relay as installed', async () => {
+    const f = fixture(t.dir, 'moved');
+    // Entries written by a bridge that ran from another BATON_HOME (its relay is gone).
+    const old = path.join(f.home, 'tmp-home', 'bin', 'baton-hook');
+    fs.writeFileSync(f.settings, JSON.stringify({ hooks: { PermissionRequest: [{ hooks: [{ type: 'command', command: `"${old}" PermissionRequest`, timeout: 3600 }] }] } }));
+    const mine = { scriptPath: f.script, homeDir: f.home };
+    assert.equal(claudeHooksInstalled(f.claudeHome), true, 'without a script path any relay counts (uninstall still finds them)');
+    assert.equal(claudeHooksInstalled(f.claudeHome, mine), false, 'a relay at another location is not this bridge\'s');
+
+    await installClaudeHooks({ scriptPath: f.script, socketPath: f.socket, cliVersions: ['2.1.132'], homeDir: f.home, now: NOW }, f.claudeHome);
+    const s = readSettings(f);
+    assert.equal(s.hooks.PermissionRequest.length, 1, 'the stale entry was replaced');
+    assert.equal(s.hooks.PermissionRequest[0].hooks[0].command, '"$HOME/.baton/bin/baton-hook" PermissionRequest');
+    assert.equal(claudeHooksInstalled(f.claudeHome, mine), true);
+
+    fs.unlinkSync(f.script);
+    assert.equal(claudeHooksInstalled(f.claudeHome, mine), false, 'entries whose relay was deleted do not work');
+  });
+
   it('builds and parses hook commands for paths inside and outside home', () => {
     assert.equal(hookCommand('/home/u/.baton/bin/baton-hook', 'Stop', '/home/u'), '"$HOME/.baton/bin/baton-hook" Stop');
     assert.equal(hookCommand('/opt/baton/bin/baton-hook', 'Stop', '/home/u'), '"/opt/baton/bin/baton-hook" Stop');
@@ -146,6 +166,38 @@ describe('hook install', () => {
     assert.equal(commandTarget('"$HOME/.baton/bin/baton-hook" Stop', '/home/u'), '/home/u/.baton/bin/baton-hook');
     assert.equal(commandTarget('/opt/x/baton-hook Stop', '/home/u'), '/opt/x/baton-hook');
     assert.equal(commandTarget('"/opt/we\\"ird/baton-hook" Stop', '/home/u'), '/opt/we"ird/baton-hook');
+  });
+});
+
+describe('baton hooks status', () => {
+  it('reports entries that run another install location\'s relay as not installed, like the bridge', async () => {
+    const t = tempDir('bth-');
+    const claudeHome = path.join(t.dir, 'claude');
+    fs.mkdirSync(claudeHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(claudeHome, 'settings.json'),
+      JSON.stringify({ hooks: { PermissionRequest: [{ hooks: [{ type: 'command', command: '"/elsewhere/bin/baton-hook" PermissionRequest', timeout: 3600 }] }] } }),
+    );
+    const prev = { home: process.env.BATON_HOME, claude: process.env.CLAUDE_CONFIG_DIR };
+    process.env.BATON_HOME = path.join(t.dir, 'baton');
+    process.env.CLAUDE_CONFIG_DIR = claudeHome;
+    const write = process.stdout.write.bind(process.stdout);
+    let text = '';
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      text += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      assert.equal(await main(['hooks', 'status']), 0);
+    } finally {
+      process.stdout.write = write;
+      if (prev.home === undefined) delete process.env.BATON_HOME;
+      else process.env.BATON_HOME = prev.home;
+      if (prev.claude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prev.claude;
+      t.cleanup();
+    }
+    assert.match(text, /Hooks\s+not installed/);
   });
 });
 

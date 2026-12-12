@@ -33,6 +33,8 @@ internal data class StoredMachine(
     val os: OsKind? = null,
     /** Renamed on this phone while the computer was offline: send with `machine.rename` when it's back ("" = host name). */
     val pendingName: String? = null,
+    /** Addresses learned from the bridge after pairing (PairedMachine.learnedHosts). */
+    val learnedHosts: List<String> = emptyList(),
 )
 
 @Serializable
@@ -105,6 +107,7 @@ internal class PairedMachineStore(context: Context, private val cipher: TokenCip
             lastHost = machine.lastHost,
             os = machine.os,
             pendingName = pendingName,
+            learnedHosts = machine.learnedHosts,
         )
         write { current -> current.copy(machines = current.machines.filterNot { it.id == machine.id } + stored) }
     }
@@ -141,6 +144,7 @@ internal class PairedMachineStore(context: Context, private val cipher: TokenCip
         pairedAt = pairedAt,
         lastHost = lastHost,
         os = os,
+        learnedHosts = learnedHosts,
     )
 
     private companion object {

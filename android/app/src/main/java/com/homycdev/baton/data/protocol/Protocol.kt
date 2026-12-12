@@ -455,6 +455,13 @@ data class MachineInfo(
     val agents: MachineAgents = MachineAgents(),
     val away: Boolean = false,
     val hooksInstalled: Boolean = false,
+    /**
+     * Where the bridge can be reached, best first (LAN, Tailscale 100.x and MagicDNS, `.local`).
+     * Merged into the paired computer so one that joins Tailscale after pairing stays reachable over
+     * mobile data. Empty from bridges that predate it.
+     */
+    @Serializable(with = HostListSerializer::class)
+    val hosts: List<String> = emptyList(),
 )
 
 @Serializable
